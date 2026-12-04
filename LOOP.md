@@ -468,13 +468,13 @@ infra repo (Ansible/Terraform/Docker/CLI) MUST apply four neutralizations, or
 the engine's CI footprint pollutes pipelines it does not own:
 
 - [ ] **Neutralize `default:` per job.** The engine's `default:` (the
-      `boucle-agents` image, the ~200-line `before_script`, and
-      `interruptible: true`) is deep-merged into the pipeline and applies to
-      EVERY job — including pre-existing consumer jobs. GitLab's `default:`
-      cannot be un-inherited globally, so EVERY pre-existing job MUST carry
-      `inherit: {default: false}`. Without it, a boucle webhook can cancel a
-      running `terraform apply` / `ansible-playbook`. Every NEW job added to
-      the shim MUST do the same; the generated shim documents the contract.
+      `boucle-agents` image and the ~200-line `before_script`) is deep-merged
+      into the pipeline and applies to EVERY job — including pre-existing
+      consumer jobs. GitLab's `default:` cannot be un-inherited globally, so
+      EVERY pre-existing job MUST carry `inherit: {default: false}`. Without
+      it, a consumer job runs the agent image and bootstraps an unused
+      toolchain. Every NEW job added to the shim MUST do the same; the
+      generated shim documents the contract.
 - [ ] **Gate every schedule on a variable.** The doctor schedule fires every
       10 minutes (144×/day). A consumer job gated on a bare
       `$CI_PIPELINE_SOURCE == "schedule"` would run on every one of those
@@ -562,12 +562,12 @@ comment prints the exact `gh variable set` commands (fail-open, documented
 deviation).
 
 **What is NOT applied automatically.** The variables cannot neutralize the
-engine's inherited `default:` (`boucle-agents` image + `interruptible: true`).
-That contract lives in the root shim (`inherit: default: false` on every
-pre-existing job, see §Non-site consumer (infra)) and only
-`bin/setup --profile infra` regenerates it. The determination comment warns
-about this; a confirmed infra profile SHOULD run `bin/setup --profile infra`
-once to fully harden the shim.
+engine's inherited `default:` (`boucle-agents` image + its ~200-line
+`before_script`). That contract lives in the root shim (`inherit:
+default: false` on every pre-existing job, see §Non-site consumer (infra))
+and only `bin/setup --profile infra` regenerates it. The determination
+comment warns about this; a confirmed infra profile SHOULD run
+`bin/setup --profile infra` once to fully harden the shim.
 
 #### Doctor cron (`BOUCLE_DOCTOR_CRON`)
 

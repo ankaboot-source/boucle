@@ -7,7 +7,7 @@
 # render_root_shim function with awk (same technique as test/setup.bats) and
 # assert the generated root-shim YAML. The acceptance criterion is ground
 # truth: a pre-existing consumer job must inherit neither the boucle-agents
-# image nor `interruptible: true` — the shim ships the
+# image nor the engine's ~200-line before_script — the shim ships the
 # `inherit: default: false` contract, and the profile must not declare a
 # leaking `image:`/`interruptible:` key.
 
