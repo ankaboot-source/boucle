@@ -672,6 +672,53 @@ heal_consumer_root() {
   fi
 }
 
+# stage_engine_sync <path>...
+# Stage the engine sync paths, failing LOUDLY. `bin/update` runs
+# `set -uo pipefail` with no `-e`, so a failing `git add` does NOT abort the
+# script: it leaves the new content UNSTAGED, and publish_engine_sync would
+# then read "nothing staged" as "content already matches upstream", push the
+# old HEAD and record the marker anyway (issue #260). Staging is therefore
+# checked explicitly.
+stage_engine_sync() {
+  # shellcheck disable=SC2086 # word-splitting is intentional: callers pass space-separated path lists.
+  if ! git add "$@" 2> /dev/null; then
+    echo "[boucle] ERROR: staging the engine sync FAILED — nothing committed, BOUCLE_VERSION untouched so the next pipeline retries." >&2
+    return 1
+  fi
+}
+
+# publish_engine_sync <upstream> <current> <commit-message>
+# Commit the staged engine sync, push it, and only THEN record the new
+# BOUCLE_VERSION. The marker is the version the next pipeline reads through
+# get_current_version, so it must never move ahead of the content it names
+# (issue #260): writing it before the commit/push turned a transient push
+# failure into a permanent freeze — needs_update kept comparing the freshly
+# written marker against upstream, answered "up to date", and the consumer
+# stayed on stale engine content behind a green signal.
+#
+# Returns 0 when the content is published (or already matches upstream and
+# the push succeeds), 1 when the commit or push failed — in both failure
+# cases the marker is left at <current> so the next pipeline retries.
+publish_engine_sync() {
+  local upstream="$1" current="$2" commit_message="$3"
+  if git diff --cached --quiet 2> /dev/null; then
+    echo "[boucle] engine content already matches $upstream — nothing to commit"
+  elif ! git commit -m "$commit_message" > /dev/null 2>&1; then
+    echo "[boucle] ERROR: the engine-sync commit FAILED — BOUCLE_VERSION left at $current so a later pipeline retries." >&2
+    return 1
+  fi
+  configure_git_push
+  if push_update; then
+    # Write the marker ONLY after the content is published. Writing it
+    # before the push is what turned a transient push failure into a
+    # permanent freeze (issue #260).
+    forge_ci_var_set "BOUCLE_VERSION" "$upstream" 2> /dev/null || true
+    return 0
+  fi
+  echo "[boucle] update to $upstream committed locally but NOT published — BOUCLE_VERSION stays at $current, so the next pipeline retries." >&2
+  return 1
+}
+
 # ── Main ──────────────────────────────────────────────────────────────
 
 main() {
@@ -723,6 +770,7 @@ main() {
   # is set by `git submodule add` (done by bin/setup), so the next run
   # derives the version from there.
   if [ -z "$current" ]; then
+    # Baseline only: no engine content is written on this run — nothing to publish before recording.
     # Record the new version in the forge Variable so the next run sees it.
     # This replaces the old .boucle-version file write. The forge Variable
     # persists across CI runs (GitHub Actions Variables, GitLab CI/CD Variables).
@@ -801,10 +849,6 @@ main() {
     git config user.email "${BOUCLE_BOT_EMAIL:-boucle-bot@boucle.local}"
     git config user.name "${BOUCLE_BOT_USERNAME:-up-bot}"
     git update-index --cacheinfo 160000 "$submodule_sha" "$ENGINE_DIR"
-    # Record the new version in the forge Variable so the next run sees it.
-    # This replaces the old .boucle-version file write. The forge Variable
-    # persists across CI runs (GitHub Actions Variables, GitLab CI/CD Variables).
-    forge_ci_var_set "BOUCLE_VERSION" "$upstream" 2> /dev/null || true
     # Propagate engine-owned docs to the consumer root (submodule files
     # are not readable by agents at the parent root — AGENTS.md etc. must
     # be copied out). The CI checkout materializes .boucle/ so the docs
@@ -813,15 +857,11 @@ main() {
     # Transition: untrack .jcode/prompt-overlay.md (was tracked empty, now
     # runtime-only — see untrack_prompt_overlay).
     overlay_untracked=$(untrack_prompt_overlay)
-    # shellcheck disable=SC2086
-    git add $propagated_files $overlay_untracked 2> /dev/null || true
-    git commit -m "chore(boucle): auto-update submodule to $upstream" > /dev/null 2>&1 || true
-    configure_git_push
-    if push_update; then
-      echo "[boucle] submodule updated to $upstream"
-    else
-      echo "[boucle] submodule pointer committed locally at $upstream but NOT published — this consumer stays on $current until a later pipeline pushes it" >&2
+    # shellcheck disable=SC2086 # word-splitting is intentional: space-separated path lists.
+    if ! stage_engine_sync $propagated_files $overlay_untracked; then
+      return 0
     fi
+    publish_engine_sync "$upstream" "$current" "chore(boucle): auto-update submodule to $upstream"
     return 0
   fi
 
@@ -840,11 +880,6 @@ main() {
   # runtime-only — see untrack_prompt_overlay).
   overlay_untracked=$(untrack_prompt_overlay)
 
-  # Record the new version in the forge Variable so the next run sees it.
-  # This replaces the old .boucle-version file write. The forge Variable
-  # persists across CI runs (GitHub Actions Variables, GitLab CI/CD Variables).
-  forge_ci_var_set "BOUCLE_VERSION" "$upstream" 2> /dev/null || true
-
   # Commit and push
   # Force bot identity — NEVER preserve the clone's inherited identity.
   # On a CI runner the clone inherits the human's git config, so a
@@ -858,15 +893,11 @@ main() {
   for path in $SYNC_PATHS; do
     add_paths="$add_paths $ENGINE_DIR/$path"
   done
-  # shellcheck disable=SC2086 # word-splitting is intentional: add_paths is a space-separated list.
-  git add $add_paths $propagated_files $overlay_untracked
-  git commit -m "chore(boucle): auto-update to $upstream" > /dev/null 2>&1 || true
-  configure_git_push
-  if push_update; then
-    echo "[boucle] updated to $upstream"
-  else
-    echo "[boucle] update to $upstream committed locally but NOT published — this consumer stays on $current until a later pipeline pushes it" >&2
+  # shellcheck disable=SC2086 # word-splitting is intentional: space-separated path lists.
+  if ! stage_engine_sync $add_paths $propagated_files $overlay_untracked; then
+    return 0
   fi
+  publish_engine_sync "$upstream" "$current" "chore(boucle): auto-update to $upstream"
   return 0
 }
 
