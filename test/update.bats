@@ -870,3 +870,200 @@ setup() {
   assert_equal "origin HEAD:refs/heads/trunk" "$(tail -n 1 "$log")"
   unset -f git
 }
+
+# ── publish_engine_sync (marker after publish, issue #260) ────────────
+# BOUCLE_VERSION is the version the NEXT pipeline reads through
+# get_current_version. Writing it before the commit/push means a failed
+# push leaves the marker claiming a version whose content was never
+# published: needs_update then answers "up to date" forever and the
+# consumer freezes on stale engine content behind a green signal.
+
+@test "publish_engine_sync writes BOUCLE_VERSION only after a successful push (#260)" {
+  local log="$BATS_TEST_TMPDIR/publish-ok.log" push_line marker_line
+  git() {
+    printf 'git %s\n' "$*" >> "$log"
+    case "$1" in
+      diff) return 1 ;; # staged changes exist
+      commit) return 0 ;;
+    esac
+    return 0
+  }
+  push_update() {
+    printf 'push_update\n' >> "$log"
+    return 0
+  }
+  configure_git_push() { printf 'configure_git_push\n' >> "$log"; }
+  forge_ci_var_set() { printf 'forge_ci_var_set %s %s\n' "$1" "$2" >> "$log"; }
+  export -f git push_update configure_git_push forge_ci_var_set
+  run publish_engine_sync "newsha" "oldsha" "chore(boucle): auto-update to newsha"
+  assert_success
+  # The marker is written exactly once, with the NEW version.
+  assert_equal "1" "$(grep -c '^forge_ci_var_set BOUCLE_VERSION newsha$' "$log")"
+  # And the log proves the push happened BEFORE the marker write.
+  push_line=$(grep -n '^push_update$' "$log" | cut -d: -f1)
+  marker_line=$(grep -n '^forge_ci_var_set BOUCLE_VERSION newsha$' "$log" | cut -d: -f1)
+  [ -n "$push_line" ] || fail "push_update was never called"
+  [ -n "$marker_line" ] || fail "BOUCLE_VERSION was never written"
+  [ "$push_line" -lt "$marker_line" ] \
+    || fail "marker written before push (push line $push_line, marker line $marker_line)"
+  unset -f git push_update configure_git_push forge_ci_var_set
+}
+
+@test "publish_engine_sync never writes BOUCLE_VERSION when the push fails (#260)" {
+  local log="$BATS_TEST_TMPDIR/publish-push-fail.log"
+  git() {
+    printf 'git %s\n' "$*" >> "$log"
+    case "$1" in
+      diff) return 1 ;; # staged changes exist
+      commit) return 0 ;;
+    esac
+    return 0
+  }
+  push_update() {
+    printf 'push_update\n' >> "$log"
+    return 1
+  }
+  configure_git_push() { printf 'configure_git_push\n' >> "$log"; }
+  forge_ci_var_set() { printf 'forge_ci_var_set %s %s\n' "$1" "$2" >> "$log"; }
+  export -f git push_update configure_git_push forge_ci_var_set
+  run publish_engine_sync "newsha" "oldsha" "chore(boucle): auto-update to newsha"
+  assert_failure
+  assert_output --partial "NOT published"
+  assert_output --partial "BOUCLE_VERSION stays at oldsha"
+  assert_equal "0" "$(grep -c '^forge_ci_var_set' "$log" || true)"
+  unset -f git push_update configure_git_push forge_ci_var_set
+}
+
+@test "publish_engine_sync never writes BOUCLE_VERSION nor pushes when the commit fails (#260)" {
+  local log="$BATS_TEST_TMPDIR/publish-commit-fail.log"
+  git() {
+    printf 'git %s\n' "$*" >> "$log"
+    case "$1" in
+      diff) return 1 ;; # staged changes exist
+      commit) return 1 ;; # commit fails
+    esac
+    return 0
+  }
+  push_update() {
+    printf 'push_update\n' >> "$log"
+    return 0
+  }
+  configure_git_push() { printf 'configure_git_push\n' >> "$log"; }
+  forge_ci_var_set() { printf 'forge_ci_var_set %s %s\n' "$1" "$2" >> "$log"; }
+  export -f git push_update configure_git_push forge_ci_var_set
+  run publish_engine_sync "newsha" "oldsha" "chore(boucle): auto-update to newsha"
+  assert_failure
+  assert_output --partial "engine-sync commit FAILED"
+  assert_equal "0" "$(grep -c '^forge_ci_var_set' "$log" || true)"
+  assert_equal "0" "$(grep -c '^push_update$' "$log" || true)"
+  unset -f git push_update configure_git_push forge_ci_var_set
+}
+
+@test "publish_engine_sync skips the commit when nothing is staged but still pushes (#260)" {
+  local log="$BATS_TEST_TMPDIR/publish-nothing-staged.log"
+  git() {
+    printf 'git %s\n' "$*" >> "$log"
+    case "$1" in
+      diff) return 0 ;; # nothing staged
+      commit) return 0 ;;
+    esac
+    return 0
+  }
+  push_update() {
+    printf 'push_update\n' >> "$log"
+    return 0
+  }
+  configure_git_push() { printf 'configure_git_push\n' >> "$log"; }
+  forge_ci_var_set() { printf 'forge_ci_var_set %s %s\n' "$1" "$2" >> "$log"; }
+  export -f git push_update configure_git_push forge_ci_var_set
+  run publish_engine_sync "newsha" "oldsha" "chore(boucle): auto-update to newsha"
+  assert_success
+  assert_output --partial "engine content already matches newsha — nothing to commit"
+  assert_equal "0" "$(grep -c '^git commit' "$log" || true)"
+  assert_equal "1" "$(grep -c '^push_update$' "$log")"
+  assert_equal "1" "$(grep -c '^forge_ci_var_set BOUCLE_VERSION newsha$' "$log")"
+  unset -f git push_update configure_git_push forge_ci_var_set
+}
+
+# ── stage_engine_sync (failed git add is not "up to date", issue #260) ─
+
+@test "stage_engine_sync surfaces the git reason when git add exits non-zero (#260)" {
+  local log="$BATS_TEST_TMPDIR/stage-fail.log"
+  git() {
+    printf 'git %s\n' "$*" >> "$log"
+    printf '%s\n' "fatal: /root/.boucle/lib/foo.sh: No such file or directory" >&2
+    return 1
+  }
+  export -f git
+  run stage_engine_sync bin lib
+  assert_failure
+  assert_output --partial "staging the engine sync FAILED"
+  assert_output --partial "BOUCLE_VERSION untouched"
+  # The reason git gave must reach the log, not be swallowed.
+  assert_output --partial "No such file or directory"
+  assert_output --partial "git said:"
+  assert_equal "git add bin lib" "$(cat "$log")"
+  unset -f git
+}
+
+@test "stage_engine_sync truncates a huge git error to keep the log sane (#260)" {
+  local long_msg leading="LEADING-PART:" out_len
+  long_msg="${leading}$(printf 'x%.0s' $(seq 1 5000))"
+  git() {
+    printf '%s\n' "$long_msg" >&2
+    return 1
+  }
+  export -f git
+  run stage_engine_sync bin
+  assert_failure
+  # The leading part survives; the multi-KB tail is cut to a sane length.
+  assert_output --partial "$leading"
+  out_len=${#output}
+  [ "$out_len" -lt 2000 ] || fail "captured output not truncated: ${out_len} bytes"
+  [ "$out_len" -lt "${#long_msg}" ] || fail "captured output not shorter than the raw stderr (${out_len} vs ${#long_msg})"
+  unset -f git
+}
+
+@test "stage_engine_sync succeeds quietly when git add exits 0 (#260)" {
+  local log="$BATS_TEST_TMPDIR/stage-ok.log"
+  git() {
+    printf 'git %s\n' "$*" >> "$log"
+    return 0
+  }
+  export -f git
+  run stage_engine_sync bin lib
+  assert_success
+  assert_output ""
+  assert_equal "git add bin lib" "$(cat "$log")"
+  unset -f git
+}
+
+@test "a failed git add keeps BOUCLE_VERSION unreached end to end (#260)" {
+  # bin/update runs set -uo pipefail with NO -e: without the explicit
+  # staging check the failed git add would fall through to
+  # publish_engine_sync, which reads an empty index as "content already
+  # matches upstream", pushes the old HEAD and records the marker — the
+  # exact freeze #260 eliminates. The guard mirrors main()'s control flow.
+  local log="$BATS_TEST_TMPDIR/stage-guard.log"
+  guard() {
+    if ! stage_engine_sync bin; then
+      return 0
+    fi
+    publish_engine_sync "newsha" "oldsha" "chore(boucle): auto-update to newsha"
+  }
+  git() {
+    case "$1" in
+      add) return 1 ;; # staging fails
+    esac
+    return 0
+  }
+  push_update() { printf 'push_update\n' >> "$log"; return 0; }
+  configure_git_push() { printf 'configure_git_push\n' >> "$log"; }
+  forge_ci_var_set() { printf 'forge_ci_var_set %s %s\n' "$1" "$2" >> "$log"; }
+  export -f guard git push_update configure_git_push forge_ci_var_set
+  run guard
+  assert_success # fail-open: the pipeline continues
+  assert_output --partial "staging the engine sync FAILED"
+  [ ! -e "$log" ] || fail "publish path was reached after a failed git add: $(cat "$log")"
+  unset -f guard git push_update configure_git_push forge_ci_var_set
+}
