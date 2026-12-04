@@ -458,20 +458,24 @@
   - DO NOT "preserve" such a literal with a `shellcheck disable=SC2016` comment on the assumption that the literal was intended. When the reviewer job was ported from `.gitlab-ci.yml` into `lib/boucle-ci/reviewer.sh`,
     the literal `$CI_DEFAULT_BRANCH` was copied as `$BOUCLE_DEFAULT_BRANCH` and locked in with a SC2016 disable — cementing the bug in BOTH engine copies instead of fixing it.
 57:
-  title: A closed non-merged MR is NEVER a completion signal
+  title: Neither a merged nor a closed MR is a completion signal
   ✅:
-  - 'DO: in the reviewer "no open MR" guard, distinguish three cases: (1) a MERGED MR exists → `boucle:done` + close (unchanged); (2) a CLOSED (not merged) MR exists AND the issue carries `boucle:review`
-    or `boucle:approval` → `boucle:done` + close (unchanged — this is the original issue-#34 loop-breaker); (3) a CLOSED (not merged) MR exists while the issue is queued for work (`boucle:todo`/`boucle:working`)
-    → post an informational note and exit 0 WITHOUT touching the issue — the worker will create a fresh MR on its next run.'
-  - 'DO: keep the guard IDENTICAL in every engine copy (`lib/boucle-ci/reviewer.sh` + the inline reviewer job in `.gitlab-ci.yml`) — a fix in one copy alone leaves the bug live on the other (a consumer
-    runs whichever copy its engine uses).'
+  - 'DO: in the reviewer "no open MR" guard, distinguish three cases: (1) a MERGED MR exists → post a note, set `boucle:merging` and chain to `post-merge`, letting deploy + e2e decide whether the issue is
+    finished; (2) a CLOSED (not merged) MR exists AND the issue carries `boucle:review` or `boucle:approval` → `boucle:done` + close (this is the original issue-#34 loop-breaker); (3) a CLOSED (not merged)
+    MR exists while the issue is queued for work (`boucle:todo`/`boucle:working`) → post an informational note and exit 0 WITHOUT touching the issue — the worker will create a fresh MR on its next run.'
+  - 'DO: route a merged MR to the gate that can judge coverage, the way every other component already does for the same case (doctor, merger, catchup). A recovery path that settles an issue must not run on
+    weaker evidence than the gate it replaces — and it must still move the issue off its triggering label, or the doctor re-triggers the same role forever.'
+  - 'DO: keep the guard in the single shared stage file that both forges invoke. Do not re-inline a per-CI-file copy of it — divergent copies are how one engine kept the bug after the other was fixed.'
   ❌:
   - 'DO NOT transition an issue to `boucle:done` + close it just because a CLOSED (but NOT merged) MR exists on its branch. The reviewer "no open MR" guard treats any closed MR as "work done" — but a human
     closes MRs for RECOVERY too: a zombie/empty MR (0 commits, rebase-conflicted branch, worker drowned in a destructive reset) is closed so the loop can start fresh. On a consumer repo, the human closed
     such a zombie MR, the issue was re-queued (`boucle:todo`), and 2 minutes later the reviewer guard fired — "no open MR found, but a closed MR exists" → `boucle:done` + issue closed. The recovery was
     undone, the loop was killed, and only a manual reopen + re-queue (again) restored it.'
-  - DO NOT assume a closed MR implies the human rejected the work and wants the issue archived. "Closed" is ambiguous between "reviewed and discarded" and "stale garbage in the way of a fresh start" — only
-    a MERGE or a review-state issue (boucle:review / boucle:approval) legitimizes the done-transition.
+  - 'DO NOT treat a MERGED MR as proof the issue is finished either. A merge says the code landed; it says nothing about how much of the scope landed. A multi-objective issue delivered over several MRs gets
+    closed after the first merge cycle, silently dropping every remaining objective, and the only trace left on the issue is a note that reads like a success. Scope coverage is adjudicated by the reviewer
+    verdict, the mechanical obligations gate and the e2e criterion-by-criterion check — never by the mere existence of an MR in some state.'
+  - 'DO NOT assume a closed MR implies the human rejected the work and wants the issue archived. "Closed" is ambiguous between "reviewed and discarded" and "stale garbage in the way of a fresh start" — a
+    review-state label (`boucle:review` / `boucle:approval`) is what legitimizes the done-transition for a closed MR, while a MERGE legitimizes chaining to post-merge, not closing.'
 58:
   title: Never draft verdicts in fixed shared temp paths
   ✅:
@@ -1184,3 +1188,18 @@
   - 'DO emit every documented field ALWAYS: the value when one was measured, an explicit null plus a reason when none was (`telemetry_gap`: `cost_unavailable`, `tokens_unavailable`, `model_unavailable`, `no_runs`, `verdict_missing`, `no_health_data`). Never a fabricated zero, never an absent key.'
   - 'DO publish a coverage row when there is nothing to summarise — identity and terminal state, every measurement null, one marker saying so (`coverage: no-data`) — so the run stays countable. Readers that average MUST skip it by that marker, never by `// 0`.'
   - 'DO reconcile coverage where the numbers are read: compare the rows a window produced against the work that window closed, print the ratio, and name the ids that have no row. A gap the reader has to infer is a gap the reader will get wrong.'
+124:
+  title: A listmonk campaign is only done when sent == to_send — the finished status lies after a container restart
+  ❌:
+  - 'DO NOT treat a listmonk campaign as fully delivered because its status reads finished. When the listmonk container restarts mid-send, the campaign resumes on boot and is marked finished within milliseconds — every remaining subscriber is silently dropped: zero errors, zero bounces, a healthy-looking status. Observed on a consumer POC: 666 messages sent of 4659, the remaining 3993 abandoned without a single trace.'
+  - 'DO NOT monitor a campaign send by polling the status alone (running/finished) — the counters carry the truth, the status does not.'
+  ✅:
+  - 'DO read the counters, not the status: after a campaign reaches finished, verify sent == to_send (GET /api/campaigns/{id}) before calling the send done, and treat any gap as an incident — investigate or re-send.'
+  - 'DO treat a frozen sent counter on a still-running campaign as a hung worker: a container restart usually follows, and it will finish the campaign prematurely.'
+125:
+  title: A bare push refspec follows the configured upstream, not its own name
+  ❌:
+  - 'DO NOT push a feature branch with a bare refspec (git push origin <branch>) when the branch was created from a remote-tracking ref (git worktree add -b, git switch -c <start>): branch.autoSetupMerge silently configures the new branch''s upstream to that remote branch, and with push.default=upstream the push lands on the upstream branch — observed pushing a worker branch straight to the consumer''s master, triggering a deploy that bypassed review.'
+  ✅:
+  - 'DO push new branches with an explicit destination refspec (git push origin <branch>:refs/heads/<branch>) — it cannot be redirected by branch config — and verify the remote refs with ls-remote after the first push.'
+  - 'DO check the inherited upstream right after creating a branch from a remote-tracking ref (git config --get-regexp ^branch\.<name>) and unset branch.<name>.merge when it points at a protected branch.'
