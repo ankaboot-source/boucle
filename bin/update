@@ -673,18 +673,21 @@ heal_consumer_root() {
 }
 
 # stage_engine_sync <path>...
-# Stage the engine sync paths, failing LOUDLY. `bin/update` runs
-# `set -uo pipefail` with no `-e`, so a failing `git add` does NOT abort the
-# script: it leaves the new content UNSTAGED, and publish_engine_sync would
+# Stage the engine sync paths, failing LOUDLY and with the reason. `bin/update`
+# runs `set -uo pipefail` with no `-e`, so a failing `git add` does NOT abort
+# the script: it leaves the new content UNSTAGED, and publish_engine_sync would
 # then read "nothing staged" as "content already matches upstream", push the
 # old HEAD and record the marker anyway (issue #260). Staging is therefore
-# checked explicitly.
+# checked explicitly, and git's own diagnostic is surfaced (truncated) instead
+# of being swallowed — an undiagnosable staging failure is the same freeze.
 stage_engine_sync() {
-  # shellcheck disable=SC2086 # word-splitting is intentional: callers pass space-separated path lists.
-  if ! git add "$@" 2> /dev/null; then
+  local add_err
+  add_err=$(git add "$@" 2>&1) || {
     echo "[boucle] ERROR: staging the engine sync FAILED — nothing committed, BOUCLE_VERSION untouched so the next pipeline retries." >&2
+    [ -n "$add_err" ] && echo "[boucle] git said: ${add_err:0:900}" >&2
     return 1
-  fi
+  }
+  return 0
 }
 
 # publish_engine_sync <upstream> <current> <commit-message>
