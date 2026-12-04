@@ -11,20 +11,34 @@
 # ── Auto-cancel stale pipelines ─────────────────────────────────────────
 # When a webhook storm creates many trigger pipelines in quick succession
 # (e.g. 14 issue events in 15 seconds), old pipelines accumulate in
-# waiting_for_resource and saturate the shared runners, blocking the deploy
-# pipeline. Two mechanisms:
-#   1. Project setting: auto_cancel_pending_pipelines=enabled (API or
-#      Settings → CI/CD → General pipelines) — cancels pending pipelines
-#      when a new one starts on the same ref.
-#   2. interruptible: true on every job (set in default: below) — allows
-#      running jobs to be cancelled mid-execution when superseded.
+# pending/waiting_for_resource and saturate the shared runners, blocking the
+# deploy pipeline. Mechanism:
+#   Project setting: auto_cancel_pending_pipelines=enabled (API or
+#   Settings → CI/CD → General pipelines) — cancels PENDING pipelines when a
+#   new one starts on the same ref. Written by bin/setup §7b.
+#
 # NOTE: workflow:auto_cancel is intentionally NOT used — it cancels ALL
 # prior pipelines on the same ref, including the deploy pipeline (push
 # source) when a trigger pipeline arrives. The project setting alone is
-# sufficient: it cancels pending pipelines without touching running ones.
-# Without these, a no-op dispatch that takes 40s to start + 2s to no-op
-# can block the runner pool for minutes, starving real work (deploy,
-# worker, reviewer).
+# sufficient.
+#
+# interruptible is deliberately FALSE everywhere (GitLab's default; set
+# explicitly in default: below so a future "helpful" default change cannot
+# silently re-enable cancellation). GitLab auto-cancels under the default
+# `conservative` mode: a job that has NOT started yet is always considered
+# interruptible regardless of its configuration, so queued/pending no-op
+# dispatches are still auto-cancelled by newer pipelines — the storm
+# saturation above stays solved without interruptible: true.
+# (https://docs.gitlab.com/ci/yaml/#interruptible)
+#
+# interruptible: true was tried and REVERTED (#255): it lets a RUNNING job
+# be cancelled mid-execution by ANY newer pipeline on the same ref — an
+# unrelated site push, another issue's webhook, an eyes-award ack. Killing a
+# dispatch mid-run silently drops the issue from the loop (no .boucle-issue
+# artifact, nothing to recover until the next doctor sweep), and killing a
+# 30-min worker/triage wastes all the runner time it already spent. Real
+# boucle work runs to completion; stale PENDING pipelines are still
+# cancelled.
 
 stages:
   - check
@@ -282,13 +296,16 @@ default:
   # because it cannot install the browser and diagram toolchain, which is why
   # every job below pins `tags: []`.
   image: docker.io/ankabootops/boucle-agents:latest
-  # interruptible: true allows a running job to be cancelled when a newer
-  # pipeline supersedes it (combined with workflow:auto_cancel above and the
-  # project setting auto_cancel_pending_pipelines=enabled). Without this, a
-  # webhook storm of no-op dispatches saturates the runner pool — each job
-  # runs to completion (~40s) even though it will no-op, blocking real work
-  # (deploy, worker, reviewer) for minutes.
-  interruptible: true
+  # interruptible: false (GitLab's default, set explicitly) — once a job
+  # STARTS, it runs to completion: an unrelated pipeline on the same ref
+  # (site push, another issue's webhook) must never cancel in-flight boucle
+  # work (#255 — a running dispatch killed mid-flight silently dropped the
+  # issue from the loop until the next doctor sweep). Webhook-storm
+  # protection is unaffected: GitLab's conservative auto-cancel treats
+  # not-yet-started jobs as interruptible regardless of this setting, so
+  # QUEUED no-op dispatches are still cancelled by newer pipelines before
+  # they run (see the block comment at the top of this file).
+  interruptible: false
   # No `tags:` at the default level: each job declares its own `tags: []`,
   # which means "a runner with NO tags" — the instance's shared docker
   # runners. A fresh install therefore needs no runner of its own; see README
