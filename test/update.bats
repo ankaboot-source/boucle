@@ -987,10 +987,11 @@ setup() {
 
 # ── stage_engine_sync (failed git add is not "up to date", issue #260) ─
 
-@test "stage_engine_sync fails loudly when git add exits non-zero (#260)" {
+@test "stage_engine_sync surfaces the git reason when git add exits non-zero (#260)" {
   local log="$BATS_TEST_TMPDIR/stage-fail.log"
   git() {
     printf 'git %s\n' "$*" >> "$log"
+    printf '%s\n' "fatal: /root/.boucle/lib/foo.sh: No such file or directory" >&2
     return 1
   }
   export -f git
@@ -998,7 +999,28 @@ setup() {
   assert_failure
   assert_output --partial "staging the engine sync FAILED"
   assert_output --partial "BOUCLE_VERSION untouched"
+  # The reason git gave must reach the log, not be swallowed.
+  assert_output --partial "No such file or directory"
+  assert_output --partial "git said:"
   assert_equal "git add bin lib" "$(cat "$log")"
+  unset -f git
+}
+
+@test "stage_engine_sync truncates a huge git error to keep the log sane (#260)" {
+  local long_msg leading="LEADING-PART:" out_len
+  long_msg="${leading}$(printf 'x%.0s' $(seq 1 5000))"
+  git() {
+    printf '%s\n' "$long_msg" >&2
+    return 1
+  }
+  export -f git
+  run stage_engine_sync bin
+  assert_failure
+  # The leading part survives; the multi-KB tail is cut to a sane length.
+  assert_output --partial "$leading"
+  out_len=${#output}
+  [ "$out_len" -lt 2000 ] || fail "captured output not truncated: ${out_len} bytes"
+  [ "$out_len" -lt "${#long_msg}" ] || fail "captured output not shorter than the raw stderr (${out_len} vs ${#long_msg})"
   unset -f git
 }
 
