@@ -508,7 +508,7 @@ probing a URL; asked, default `true`), a neutral `BOUCLE_BUILD_CMD`, and offers
 `BOUCLE_UPDATE_DISABLE=true` (no engine self-update commits). It also generates
 a root shim whose header carries the `inherit: {default: false}` contract every
 pre-existing job MUST honour, so no job inherits the `boucle-agents` image or
-`interruptible: true`.
+the engine's ~200-line `before_script`.
 
 Interactive installs are asked which profile to use; non-interactive installs
 default to `site` (unchanged behaviour), so pass `--profile infra` explicitly

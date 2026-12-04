@@ -232,9 +232,9 @@ If you confirm, boucle applies the infra preset through the forge API:
 - Or reply with a line `profile: infra` (or `profile: site`) to override.
 
 > ⚠️ These variables do NOT neutralize the engine's inherited `default:`
-> (the boucle-agents image and `interruptible: true` leak into your own
-> jobs). Full hardening requires running `bin/setup --profile infra` once,
-> which regenerates the root shim with the `inherit: default: false`
+> (the boucle-agents image and its ~200-line before_script leak into your
+> own jobs). Full hardening requires running `bin/setup --profile infra`
+> once, which regenerates the root shim with the `inherit: default: false`
 > contract on every job.
 
 <!-- boucle:needs-info v=1 reason=profile -->
