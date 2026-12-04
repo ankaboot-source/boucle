@@ -265,7 +265,7 @@ push_update() {
   # that feature branch.
   default_branch="${BOUCLE_DEFAULT_BRANCH:-}"
   if [ -z "$default_branch" ]; then
-    default_branch="$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##')"
+    default_branch="$(git symbolic-ref --short refs/remotes/origin/HEAD 2> /dev/null | sed 's#^origin/##')"
   fi
   if [ -n "$default_branch" ]; then
     push_spec="HEAD:refs/heads/$default_branch"
