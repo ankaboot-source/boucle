@@ -227,7 +227,10 @@ filters them before counting), while the retro keeps the heartbeat in its
 last-row timestamp and out of its blackout/coverage counts. `bin/doctor`
 reports the switch, the branch and the last-row age; a window that closes
 issues while the branch has never carried an issue row escalates as
-`metrics_blackout=never-populated` instead of only warning in the digest.
+`metrics_blackout=never-populated` instead of only warning in the digest,
+unless an in-window heartbeat proves the push path works and the terminal hook
+is present at the synced engine tip — then the window is `wired-mid-window`,
+the fix is already in code, and only a second row-less window escalates.
 
 **A failed publish is itself measured.** Because the path is fail-open, a
 failed write would otherwise leave only a stderr `WARN` in an ephemeral job
