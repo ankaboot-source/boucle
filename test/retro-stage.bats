@@ -931,3 +931,95 @@ digest_run() {
   refute_output --partial "9990"
   refute_output --partial "6001"
 }
+
+# ── Digest: coverage denominator + partial warning (#175 / #224 / #251 / #253) ──
+# The coverage denominator counts DELIVERY issues only (boucle:report /
+# boucle:retro / boucle:board are bookkeeping), a shell row (runs = 0) is NOT
+# usable coverage, and a PARTIAL collapse warns instead of rendering silent.
+
+@test "digest: a bookkeeping-only window is 0/0 — no blackout, bookkeeping counted (#175)" {
+  WORK="$TMP/bookkeeping-only-work"
+  : > "$TMP/bookkeeping-metrics.jsonl"
+  digest_work "$WORK" "$TMP/bookkeeping-metrics.jsonl"
+
+  # GitLab payload: labels are bare strings.
+  run digest_run "$WORK" "$TMP/bookkeeping.md" \
+    '[{"iid":501,"title":"Loop report","closed_at":"2026-10-03T00:00:00Z","labels":["boucle:report"]}]'
+  assert_success
+  # A bookkeeping-only window is quiet, not blind: the terminal banner and its
+  # machine marker MUST stay absent.
+  refute_output --partial "metrics_blackout="
+  run cat "$TMP/bookkeeping.md"
+  assert_output --partial "metrics_coverage: 0/0"
+  assert_output --partial "bookkeeping: 1 of 1 closed issue(s) excluded from coverage"
+  refute_output --partial "WARNING: metrics blackout"
+  refute_output --partial "blackout"
+  # The raw consumer IID is never printed — renumbered, even when excluded (S3).
+  refute_output --partial "501"
+}
+
+@test "digest: a shell row is not usable coverage and a partial window warns (#224/#251/#253)" {
+  WORK="$TMP/shell-work"
+  printf '%s\n' \
+    '{"schema":3,"timestamp":"2026-10-02T10:00:00Z","issue":"801","terminal":"done","runs":0,"coverage":"partial","telemetry_gap":["no_runs","model_unavailable","tokens_unavailable","cost_unavailable"]}' \
+    > "$TMP/shell-metrics.jsonl"
+  digest_work "$WORK" "$TMP/shell-metrics.jsonl"
+
+  run digest_run "$WORK" "$TMP/shell.md" \
+    '[{"iid":802,"title":"Unmeasured","closed_at":"2026-10-04T00:00:00Z","labels":[]},{"iid":801,"title":"Shell","closed_at":"2026-10-03T00:00:00Z","labels":[]}]'
+  assert_success
+  # A row exists, so this is NOT the total-collapse banner: it is the partial
+  # warning the banner used to leave silent.
+  refute_output --partial "metrics_blackout="
+  run cat "$TMP/shell.md"
+  assert_output --partial "metrics_coverage: 0/2"
+  assert_output --partial "shell rows: 1 (not counted)"
+  assert_output --partial "coverage_warning: 2 of 2 delivery issue(s) lack a usable metrics row"
+  assert_output --partial "1 shell row(s) present but not counted"
+  refute_output --partial "WARNING: metrics blackout"
+  refute_output --partial "blackout"
+  refute_output --partial "801"
+  refute_output --partial "802"
+}
+
+@test "digest: a fully covered window emits no coverage warning (#175)" {
+  WORK="$TMP/full-work"
+  printf '%s\n' \
+    '{"schema":3,"timestamp":"2026-10-02T10:00:00Z","issue":"901","terminal":"done","runs":1,"coverage":"complete","telemetry_gap":[]}' \
+    '{"schema":3,"timestamp":"2026-10-03T10:00:00Z","issue":"902","terminal":"done","runs":2,"coverage":"complete","telemetry_gap":[]}' \
+    > "$TMP/full-metrics.jsonl"
+  digest_work "$WORK" "$TMP/full-metrics.jsonl"
+
+  run digest_run "$WORK" "$TMP/full.md" \
+    '[{"iid":902,"title":"Two","closed_at":"2026-10-04T00:00:00Z","labels":[]},{"iid":901,"title":"One","closed_at":"2026-10-03T00:00:00Z","labels":[]}]'
+  assert_success
+  refute_output --partial "metrics_blackout="
+  run cat "$TMP/full.md"
+  assert_output --partial "metrics_coverage: 2/2"
+  refute_output --regexp "^coverage_warning:"
+  refute_output --partial "WARNING: metrics blackout"
+  refute_output --partial "shell rows:"
+  refute_output --partial "901"
+  refute_output --partial "902"
+}
+
+@test "digest: bookkeeping issues are excluded from the denominator — a mixed window reads 1/1 (#175)" {
+  WORK="$TMP/mixed-work"
+  printf '%s\n' \
+    '{"schema":3,"timestamp":"2026-10-02T10:00:00Z","issue":"1001","terminal":"done","runs":1,"coverage":"complete","telemetry_gap":[]}' \
+    > "$TMP/mixed-metrics.jsonl"
+  digest_work "$WORK" "$TMP/mixed-metrics.jsonl"
+
+  # GitHub payload: labels are objects carrying a name.
+  run digest_run "$WORK" "$TMP/mixed.md" \
+    '[{"iid":1002,"title":"Retro report","closed_at":"2026-10-04T00:00:00Z","labels":[{"name":"boucle:retro"}]},{"iid":1001,"title":"Delivered","closed_at":"2026-10-03T00:00:00Z","labels":[{"name":"boucle:done"},{"name":"type:feature"}]}]'
+  assert_success
+  refute_output --partial "metrics_blackout="
+  run cat "$TMP/mixed.md"
+  assert_output --partial "metrics_coverage: 1/1"
+  assert_output --partial "bookkeeping: 1 of 2 closed issue(s) excluded from coverage"
+  refute_output --regexp "^coverage_warning:"
+  refute_output --partial "WARNING: metrics blackout"
+  refute_output --partial "1001"
+  refute_output --partial "1002"
+}
