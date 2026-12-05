@@ -226,8 +226,9 @@ retro_post_pr() {
 # `WARNING: metrics blackout` banner. A failed fetch and a fetch that returned no
 # rows are reported with distinct wording — different root causes. When the
 # branch is readable, the banner also names the collector's liveness state from
-# the persisted publish events (unwired | wired-failing | wired-ok, rows lost)
-# instead of offering a disjunction — see _retro_blackout_cause.
+# the persisted publish events and the branch's liveness signal (unwired |
+# wired-mid-window | wired-failing | wired-ok, rows lost) instead of offering a
+# disjunction — see _retro_blackout_cause.
 #
 # Heartbeats are counted, never conflated with rows: `event=heartbeat` lines
 # prove the push path works and MUST NOT make a window with zero issue rows
@@ -244,17 +245,28 @@ _retro_renumber_map() {
   awk 'NF && !seen[$0]++ { printf "%s\t#%d\n", $0, ++n }'
 }
 
-# _retro_blackout_cause <publish-events> <last-ok> <last-reason> <fetched>
+# _retro_blackout_cause <publish-events> <last-ok> <last-reason> <fetched> \
+#                       [branch-issue-rows] [window-heartbeats] [hook-defined] \
+#                       [previous-blackout]
 #
 # Name WHY a window has closed issues and zero metrics rows, from the outcome
 # events the collector now records on every terminal transition
 # (boucle_metrics_publish_event: event=metrics_publish, ok, reason). Absence
-# alone cannot tell the three failures apart, and they have different fixes:
+# alone cannot tell the failures apart, and they have different fixes:
 #
 #   unwired           no metrics_publish event anywhere — the terminal
 #                     transition never invoked the collector.
-#   wired-failing     events exist and the last one failed — the collector ran,
-#                     and the reason (disabled | no_health_data |
+#   wired-mid-window  no event anywhere, yet the push path is demonstrably
+#                     alive (a heartbeat IN the window) and the terminal hook
+#                     IS defined at the synced engine tip. The wiring landed
+#                     after every terminal transition in this window: the
+#                     collector is fixed in code, the window is simply older
+#                     than the fix. Needs one more window, not a human.
+#   wired-failing     events exist and the last one failed, OR the previous
+#                     window was wired-mid-window and this one is again
+#                     row-less — the collector ran (or was wired before the
+#                     window opened) and its last publish failed / never
+#                     fired. The reason (disabled | no_health_data |
 #                     git_append_failed) names what broke.
 #   wired-ok, rows lost
 #                     events exist and reported success, yet no row is in the
@@ -262,13 +274,26 @@ _retro_renumber_map() {
 #   disabled          an explicit BOUCLE_METRICS_ENABLED opt-out, or an event
 #                     with reason=disabled — deliberate, not a defect.
 #
+# The mid-window signature is deliberately narrow: branch-issue-rows MUST be 0
+# (a branch that already carries a row proves the hook ran before, so zero rows
+# now is not "the wiring came too late"), a heartbeat MUST be IN the window
+# (an old heartbeat does not prove the push path still works), and the hook
+# MUST be defined at the engine tip (the digest runs after lib/boucle.sh is
+# sourced, so the function table IS the synced engine). The previous window's
+# class is the only state the one-window grace period needs: it is recorded in
+# retros.jsonl, so the next run escalates without requiring git history that a
+# shallow CI checkout may not have.
+#
 # When the branch itself could not be fetched and no event is available, the
 # digest says so rather than guessing. An event CAN still be available in that
 # case: the last outcome is mirrored to a CI variable, which is the only
 # signal that survives a run whose metrics push failed.
 _retro_blackout_cause() {
   local events="${1:-0}" last_ok="${2:-}" last_reason="${3:-unknown}" fetched="${4:-no}"
+  local branch_rows="${5:-0}" window_heartbeats="${6:-0}" hook_defined="${7:-no}" prev_blackout="${8:-}"
   case "$events" in '' | *[!0-9]*) events=0 ;; esac
+  case "$branch_rows" in '' | *[!0-9]*) branch_rows=0 ;; esac
+  case "$window_heartbeats" in '' | *[!0-9]*) window_heartbeats=0 ;; esac
   if [ "$fetched" != yes ] && [ "$events" -eq 0 ]; then
     echo "unclassified — the metrics branch could not be fetched, so neither rows nor publish events are visible"
     return 0
@@ -276,6 +301,12 @@ _retro_blackout_cause() {
   if [ "$events" -eq 0 ]; then
     if ! boucle_metrics_enabled; then
       echo "disabled — BOUCLE_METRICS_ENABLED opted out of the branch write: the blackout is deliberate, not a defect"
+    elif [ "$branch_rows" -eq 0 ] && [ "$window_heartbeats" -gt 0 ] && [ "$hook_defined" = yes ]; then
+      if [ "$prev_blackout" = "wired-mid-window" ]; then
+        echo "wired-failing — the previous window was wired-mid-window and this one again carries no metrics row: the hook now predates every terminal, yet no metrics_publish event exists (the terminal hook is defined but not firing)"
+      else
+        echo "wired-mid-window — the terminal publish hook is defined at the synced engine tip, but it landed after every terminal transition in this window: the push path works (heartbeat present), the wiring was simply too late"
+      fi
     else
       echo "unwired — no metrics_publish event anywhere for the window: the terminal transition never invoked the collector"
     fi
@@ -288,6 +319,16 @@ _retro_blackout_cause() {
   else
     echo "wired-ok, rows lost — the collector reported a successful publish, but no row is visible in the window"
   fi
+}
+
+# _retro_publish_hook_defined
+# yes when the engine this job sourced defines the terminal publish hook. The
+# digest runs after lib/boucle.sh has been sourced, so the function table IS
+# the synced engine tip: an engine that predates the wiring has no such
+# function, and a defined one is exactly the code this job executes. Used only
+# to tell "never wired" from "wired after the window's terminals".
+_retro_publish_hook_defined() {
+  declare -F boucle_metrics_publish > /dev/null 2>&1 && echo yes || echo no
 }
 
 _retro_build_digest() {
@@ -312,7 +353,11 @@ _retro_build_digest() {
   # separately and NEVER enter metrics_rows / metrics_window_rows: a heartbeat
   # that counted as a row would make an empty evidence layer look populated,
   # which is the exact blindness this digest exists to report.
-  local metrics_heartbeats=0 metrics_last_issue_ts=""
+  # metrics_window_heartbeats is the subset with a timestamp at or after
+  # `since`: only that subset proves the push path was alive DURING this
+  # window. An older heartbeat proves only that it once worked, and must not
+  # turn a blackout into "the wiring landed mid-window".
+  local metrics_heartbeats=0 metrics_window_heartbeats=0 metrics_last_issue_ts=""
   : > "$tmp/metrics.jsonl"
   : > "$tmp/raw-list"
   if git rev-parse --git-dir > /dev/null 2>&1 \
@@ -321,6 +366,17 @@ _retro_build_digest() {
     git cat-file -p "FETCH_HEAD:$BOUCLE_METRICS_FILE" > "$tmp/metrics.jsonl" 2> /dev/null || : > "$tmp/metrics.jsonl"
     git ls-tree -r --name-only FETCH_HEAD -- "$BOUCLE_METRICS_RAW_DIR" > "$tmp/raw-list" 2> /dev/null || : > "$tmp/raw-list"
     metrics_fetch=yes
+  fi
+  # The class of the PREVIOUS retro window, from the run record the stage
+  # appended to retros.jsonl. This is the one-window grace period's state:
+  # wired-mid-window means "the hook landed after the terminals", so the next
+  # window's zero rows are a real failure. Missing history is unknown, never a
+  # failure (the digest simply has no grace to grant).
+  local prev_blackout=""
+  if [ "$metrics_fetch" = yes ]; then
+    prev_blackout=$(git cat-file -p "FETCH_HEAD:${BOUCLE_RETRO_FILE:-retros.jsonl}" 2> /dev/null \
+      | grep -v '^[[:space:]]*$' | tail -n 1 \
+      | jq -r '.blackout // empty' 2> /dev/null || true)
   fi
   if [ -s "$tmp/metrics.jsonl" ]; then
     # `fromjson? // empty` per line: one truncated line (a crash mid-append)
@@ -336,7 +392,8 @@ _retro_build_digest() {
           ([$issues[] | select((.timestamp // "") >= $since)] | length),
           (([$rows[] | .timestamp // empty] | max) // ""),
           (([$issues[] | .timestamp // empty] | max) // ""),
-          ($hb | length)
+          ($hb | length),
+          ([$hb[] | select((.timestamp // "") >= $since)] | length)
         ] | @tsv' "$tmp/metrics.jsonl" 2> /dev/null || echo "")
     if [ -n "$_mstats" ]; then
       metrics_rows=$(printf '%s' "$_mstats" | cut -f1)
@@ -344,6 +401,7 @@ _retro_build_digest() {
       metrics_last_ts=$(printf '%s' "$_mstats" | cut -f3)
       metrics_last_issue_ts=$(printf '%s' "$_mstats" | cut -f4)
       metrics_heartbeats=$(printf '%s' "$_mstats" | cut -f5)
+      metrics_window_heartbeats=$(printf '%s' "$_mstats" | cut -f6)
     fi
     # A jq parse error can still emit partial output, so coerce the counts back
     # to integers: a count is compared with -eq, never trusted as text (the
@@ -351,6 +409,7 @@ _retro_build_digest() {
     case "$metrics_rows" in '' | *[!0-9]*) metrics_rows=0 ;; esac
     case "$metrics_window_rows" in '' | *[!0-9]*) metrics_window_rows=0 ;; esac
     case "$metrics_heartbeats" in '' | *[!0-9]*) metrics_heartbeats=0 ;; esac
+    case "$metrics_window_heartbeats" in '' | *[!0-9]*) metrics_window_heartbeats=0 ;; esac
   fi
 
   # Which issues are in the window? Newest 40 by terminal timestamp when the
@@ -638,14 +697,28 @@ _retro_build_digest() {
   if [ "$closed_count" -gt 0 ] && [ "$metrics_window_rows" -eq 0 ]; then
     blackout=yes
   fi
-  # Machine-readable escalation for the ONE blackout prose cannot fix: the
-  # branch has never carried an ISSUE row, so every window is blind and the
-  # next one starts equally blind. Two values, because they have different
-  # fixes and conflating them sends the human to the wrong place:
+  # Classify once: the banner and the machine marker MUST agree, and the class
+  # decides whether the stage escalates or only watches.
+  local blackout_cause="" publish_hook_defined
+  if [ "$blackout" = yes ]; then
+    publish_hook_defined=$(_retro_publish_hook_defined)
+    blackout_cause=$(_retro_blackout_cause "$publish_events" "$publish_last_ok" \
+      "$publish_last_reason" "$metrics_fetch" "$metrics_rows" \
+      "$metrics_window_heartbeats" "$publish_hook_defined" "$prev_blackout")
+  fi
+  # Machine-readable escalation for the blackouts prose cannot fix. Four
+  # values, because they have different fixes and conflating them sends the
+  # human to the wrong place:
   #   never-populated  the branch was read and holds no issue row: the terminal
   #                    publish hook has never run (or never landed).
   #   unreachable      the branch could not be read at all: credentials,
   #                    remote or branch missing.
+  #   wired-mid-window the hook landed after every terminal transition in this
+  #                    window: NOT an escalation. The stage watches for one
+  #                    more window instead of re-paging a human for a defect
+  #                    that is already fixed in code.
+  #   wired-failing    the previous window was wired-mid-window and this one is
+  #                    again row-less: the grace period is over, escalate.
   # A deliberate opt-out escalates NOTHING — the blackout is the operator's
   # documented choice, not a defect (the digest still reports it).
   local blackout_marker=""
@@ -653,7 +726,11 @@ _retro_build_digest() {
     if [ "$metrics_fetch" != yes ]; then
       blackout_marker="unreachable"
     elif [ "$metrics_rows" -eq 0 ]; then
-      blackout_marker="never-populated"
+      case "$blackout_cause" in
+        wired-mid-window*) blackout_marker="wired-mid-window" ;;
+        wired-failing*) blackout_marker="wired-failing" ;;
+        *) blackout_marker="never-populated" ;;
+      esac
     fi
   fi
   # Published to the caller in the PARENT shell (this function is called
@@ -693,7 +770,7 @@ _retro_build_digest() {
     echo "Data source: $BOUCLE_METRICS_BRANCH ($fetch_label; metrics rows: $metrics_window_rows in window, $metrics_rows on branch; heartbeats: $metrics_heartbeats on branch; issue rows: $digest_rows, bounded to $_RETRO_MAX_ISSUES; list: $list_label; last metrics row: $last_label; last issue row: $last_issue_label)"
     echo "$coverage_line"
     if [ "$blackout" = yes ]; then
-      echo "WARNING: metrics blackout — 0 metrics rows for $closed_count closed issue(s) in window; the retro evidence layer is missing: $(_retro_blackout_cause "$publish_events" "$publish_last_ok" "$publish_last_reason" "$metrics_fetch")."
+      echo "WARNING: metrics blackout — 0 metrics rows for $closed_count closed issue(s) in window; the retro evidence layer is missing: ${blackout_cause}."
     fi
     echo "Anonymisation: every consumer identifier is ALREADY replaced by retro_scrub — [consumer], [host], [user], [email], boucle/N-. Do not try to de-anonymise; the generics are the data."
     echo
@@ -741,7 +818,7 @@ _retro_build_digest() {
     echo "- metrics_coverage: usable metrics rows / closed issues in the window. A closed issue with no row is delivery this digest cannot see at all — report the gap, never read the absence as a zero."
     echo "- tokens / cost_usd: null when no run reported a number — never a fake zero; gaps names which fields are missing and why."
     echo "- issue numbers are renumbered per window (#1..#N in order of first appearance); branch prefixes are anonymized by the scrub."
-    echo "- data source: metrics rows are the collector's per-ISSUE rows in the window; on branch = all of them. heartbeats are liveness rows with no issue data — they prove the push path works and never count as evidence. The last metrics row is the newest row of any kind; the last issue row is the newest measurement. A line beginning 'WARNING: metrics' means the window has closed issues but no metrics evidence — cite it verbatim; never read the empty aggregates as 'no activity'. When the evidence layer is missing, the stage ALSO emits a machine-readable escalation on stdout; that is the signal CI acts on, not this file."
+    echo "- data source: metrics rows are the collector's per-ISSUE rows in the window; on branch = all of them. heartbeats are liveness rows with no issue data — they prove the push path works and never count as evidence. The last metrics row is the newest row of any kind; the last issue row is the newest measurement. A line beginning 'WARNING: metrics' means the window has closed issues but no metrics evidence — cite it verbatim; never read the empty aggregates as 'no activity'. When the evidence layer is missing, the stage ALSO emits a machine-readable classification on stdout; that is the signal CI acts on, not this file. \`wired-mid-window\` is a grace state — the hook landed after this window's terminals — so the stage watches the next window instead of failing; every other class escalates."
   } | retro_scrub > "$out" 2> /dev/null || return 1
   [ -s "$out" ] || return 1
 
@@ -781,11 +858,13 @@ _retro_count_values() {
   esac
 }
 
-# _retro_record <since> <report> <created> <enriched> <implementable>
+# _retro_record <since> <report> <created> <enriched> <implementable> \
+#               [dry-run] [blackout-class]
 # Append the run record to retros.jsonl on the metrics branch. This log is
 # the trigger's only state; a failure is logged and swallowed.
 _retro_record() {
   local since="$1" report="$2" created="$3" enriched="$4" implementable="$5" dry="${6:-no}"
+  local blackout="${7:-}"
   local created_n enriched_n
   created_n=$(_retro_count_values "$created")
   enriched_n=$(_retro_count_values "$enriched")
@@ -796,11 +875,14 @@ _retro_record() {
     --arg report "$report" \
     --arg implementable "$implementable" \
     --arg dry "$dry" \
+    --arg blackout "$blackout" \
     --argjson created "$created_n" \
     --argjson enriched "$enriched_n" \
     '{schema: 1, timestamp: $ts, window: $window, created: $created,
       enriched: $enriched, report: $report, implementable: $implementable,
-      dry_run: ($dry == "yes")}' 2> /dev/null) || return 1
+      dry_run: ($dry == "yes"),
+      blackout: (if $blackout == "" then null else $blackout end)}' \
+    2> /dev/null) || return 1
   if retro_record_run "$line"; then
     echo "[retro] recorded the run on $BOUCLE_METRICS_BRANCH:$BOUCLE_RETRO_FILE"
   else
@@ -1065,22 +1147,35 @@ boucle_ci_retro() {
   # annotation) and turn the stage red at the end, after bookkeeping — the run
   # is still recorded, so the cadence advances and a human, not a loop, fixes
   # the collector. The agent still analyses the window: the digest is its input.
-  if [ -n "${_RETRO_METRICS_BLACKOUT:-}" ]; then
-    boucle_ci_warning "boucle retro: metrics_blackout=${_RETRO_METRICS_BLACKOUT} — the window has closed issues but the metrics branch carries no issue row. The retro evidence layer is missing: fix the collector (bin/doctor reports the wiring state) or set BOUCLE_METRICS_ENABLED=false to accept the blackout."
-    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-      {
-        echo "### Metrics blackout: ${_RETRO_METRICS_BLACKOUT}"
-        echo ""
-        echo "The retro window has closed issues but the \`$BOUCLE_METRICS_BRANCH\` branch"
-        echo "carries no issue row for it. The evidence layer is missing, so this"
-        echo "digest cannot report delivery."
-        echo ""
-        echo "Fix the collector wiring (\`bin/doctor\` reports the branch state, the"
-        echo "heartbeat count and the last-row age) or set"
-        echo "\`BOUCLE_METRICS_ENABLED=false\` to accept the blackout deliberately."
-      } >> "$GITHUB_STEP_SUMMARY" 2> /dev/null || true
-    fi
-  fi
+  #
+  # `wired-mid-window` is the exception: the collector IS fixed in code, the
+  # window's terminals simply predate the fix. Re-paging a human for an already
+  # fixed defect wastes the runner and teaches them to ignore the alarm. Watch
+  # instead; the run record carries the class, so the NEXT window with zero
+  # rows escalates as wired-failing.
+  case "${_RETRO_METRICS_BLACKOUT:-}" in
+    "")
+      ;;
+    wired-mid-window)
+      echo "[retro] watch: metrics_blackout=wired-mid-window — the terminal publish hook is defined at the synced engine tip but landed after every terminal transition in this window. The collector is fixed in code. The next window MUST carry issue rows, or this escalates to wired-failing."
+      ;;
+    *)
+      boucle_ci_warning "boucle retro: metrics_blackout=${_RETRO_METRICS_BLACKOUT} — the window has closed issues but the metrics branch carries no issue row. The retro evidence layer is missing: fix the collector (bin/doctor reports the wiring state) or set BOUCLE_METRICS_ENABLED=false to accept the blackout."
+      if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+        {
+          echo "### Metrics blackout: ${_RETRO_METRICS_BLACKOUT}"
+          echo ""
+          echo "The retro window has closed issues but the \`$BOUCLE_METRICS_BRANCH\` branch"
+          echo "carries no issue row for it. The evidence layer is missing, so this"
+          echo "digest cannot report delivery."
+          echo ""
+          echo "Fix the collector wiring (\`bin/doctor\` reports the branch state, the"
+          echo "heartbeat count and the last-row age) or set"
+          echo "\`BOUCLE_METRICS_ENABLED=false\` to accept the blackout deliberately."
+        } >> "$GITHUB_STEP_SUMMARY" 2> /dev/null || true
+      fi
+      ;;
+  esac
   export BOUCLE_ROLE=retro
   # The retro job carries no issue: clear any pseudo-iid the CI shim passed,
   # so the agent log lands at a deterministic path (bin/jc keys it on it).
@@ -1117,7 +1212,8 @@ boucle_ci_retro() {
   # record the empty retros.jsonl would read as "first run" on every sweep,
   # so the doctor would chain a 30-step retro after each one. Only the
   # anti-accumulation close and T2 are skipped in dry-run.
-  _retro_record "$since" "${report:-}" "$created" "$enriched" "${implementable:-}" "$dry" || true
+  _retro_record "$since" "${report:-}" "$created" "$enriched" "${implementable:-}" \
+    "$dry" "${_RETRO_METRICS_BLACKOUT:-}" || true
   if [ "$dry" = "yes" ]; then
     echo "[retro] dry-run: recorded the run (dry_run=true — the cadence advances; no post was made)"
     echo "[retro] dry-run: skip closing the previous report"
@@ -1139,9 +1235,12 @@ boucle_ci_retro() {
   fi
 
   echo "[retro] result: created=${created:-none} enriched=${enriched:-none} report=${report:-none} implementable=${implementable:-none}"
-  if [ -n "${_RETRO_METRICS_BLACKOUT:-}" ]; then
-    echo "[retro] FAIL: metrics_blackout=${_RETRO_METRICS_BLACKOUT} — the retro evidence layer is missing. The run is recorded (the cadence advanced); a human MUST fix the collector or set BOUCLE_METRICS_ENABLED=false to accept the blackout. bin/doctor reports the wiring state." >&2
-    exit 1
-  fi
+  case "${_RETRO_METRICS_BLACKOUT:-}" in
+    "" | wired-mid-window) ;;
+    *)
+      echo "[retro] FAIL: metrics_blackout=${_RETRO_METRICS_BLACKOUT} — the retro evidence layer is missing. The run is recorded (the cadence advanced); a human MUST fix the collector or set BOUCLE_METRICS_ENABLED=false to accept the blackout. bin/doctor reports the wiring state." >&2
+      exit 1
+      ;;
+  esac
   exit 0
 }

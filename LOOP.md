@@ -1005,10 +1005,15 @@ its own completeness** before it renders:
   one. Neither the legend nor any other digest line carries the `WARNING:
   metrics` prefix or the word "blackout", so a grep for either cannot
   false-positive. When the branch is readable, the banner names the cause from
-  the collector's persisted publish events — `unwired` (no event anywhere),
-  `wired-failing (reason: …)` (the last event failed) or `wired-ok, rows lost`
-  (the last event succeeded but no row is in the window). `disabled` is kept
-  apart from `wired-failing`: an explicit opt-out is deliberate. The last
+  the collector's persisted publish events and the branch's liveness signal —
+  `unwired` (no event anywhere), `wired-mid-window` (no event anywhere, but an
+  in-window heartbeat proves the push path works and the terminal hook is
+  defined at the synced engine tip: the wiring landed **after** every terminal
+  transition in this window), `wired-failing (reason: …)` (the last event
+  failed, or the previous window was `wired-mid-window` and this one is again
+  row-less) or `wired-ok, rows lost` (the last event succeeded but no row is in
+  the window). `disabled` is kept apart from `wired-failing`: an explicit
+  opt-out is deliberate. The last
   outcome is mirrored to the `BOUCLE_METRICS_LAST_PUBLISH` CI variable, so a
   consumer whose metrics **push** fails on every run — leaving no branch to
   fetch — is still classified `wired-failing`; `unclassified` remains only
@@ -1016,13 +1021,20 @@ its own completeness** before it renders:
 - when the window has closed issues, zero issue rows in it, **and** the branch
   has never carried an issue row, the digest also prints a **machine-readable**
   `metrics_blackout=<cause>` line on stdout: `never-populated` (the branch was
-  read and holds no issue row) or `unreachable` (the branch could not be read
-  at all). The retro stage turns that into a `::warning::` annotation, a
-  GitHub run-summary entry and a **non-zero exit after recording the run** — so
-  the cadence advances and a human fixes the collector instead of the next
-  window starting equally blind. A deliberate `BOUCLE_METRICS_ENABLED=false`
-  never escalates: the blackout is the operator's documented choice, not a
-  defect;
+  read and holds no issue row), `unreachable` (the branch could not be read at
+  all), `wired-mid-window` (the hook is defined at the synced engine tip but
+  landed after every terminal in this window) or `wired-failing` (the previous
+  window was `wired-mid-window` and this one is again row-less). The retro
+  stage turns `never-populated`, `unreachable` and `wired-failing` into a
+  `::warning::` annotation, a GitHub run-summary entry and a **non-zero exit
+  after recording the run** — so the cadence advances and a human fixes the
+  collector instead of the next window starting equally blind. `wired-mid-window`
+  is a **watch**, never an escalation: the collector is already fixed in code
+  and the window simply predates the fix, so the stage prints "next window MUST
+  carry issue rows, or this escalates to wired-failing" and exits 0. The class
+  is recorded in `retros.jsonl`, so a second row-less window escalates as
+  `wired-failing`. A deliberate `BOUCLE_METRICS_ENABLED=false` never escalates:
+  the blackout is the operator's documented choice, not a defect;
 - a genuinely quiet window (no closed issues, no metrics rows) stays silent —
   inactivity is NOT a blackout.
 
@@ -1464,9 +1476,13 @@ attached to the run summary. The last outcome is also mirrored to the
 `BOUCLE_METRICS_LAST_PUBLISH` CI variable, which — unlike the metrics branch —
 survives the one failure this exists to diagnose: a push that never succeeds.
 The retro digest reads those events and names the blackout cause instead of
-guessing: `unwired`, `wired-failing (reason: …)`, `wired-ok, rows lost` or
-`disabled`. Absence of a row is no longer the only signal, and absence can no
-longer be mistaken for the only cause.
+guessing: `unwired`, `wired-mid-window`, `wired-failing (reason: …)`,
+`wired-ok, rows lost` or `disabled`. Absence of a row is no longer the only
+signal, and absence can no longer be mistaken for the only cause. The
+`wired-mid-window` class is the one grace state: the hook exists at the synced
+engine tip, but every terminal in the window predates it. The stage watches
+one more window instead of paging a human for a defect already fixed in code;
+the run record carries the class, so a second row-less window escalates.
 
 **An empty skills list is not a finding on its own.** Each run also records
 `skills_evidence`, which says what the empty list is evidence *of*:
