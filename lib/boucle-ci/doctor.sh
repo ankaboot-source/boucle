@@ -72,16 +72,23 @@ boucle_ci_doctor() {
   # issues pile up in boucle:triage with zero log evidence. Cost: one API
   # call (forge_trigger_token_status). "missing" → loud WARN here; the
   # status board carries the same warning for humans (boucle_board_render).
-  # "skipped"/"unknown" → silent (GitHub has no trigger token; a flaky API
-  # must never fake an alarm — fail open).
+  # "missing" requires positive controls (#254): a wrong-project query or a
+  # redacted token list yields "unknown" instead, never a rotation order.
+  # "unknown" prints an INFORMATIONAL line (never DEAD) so a human knows the
+  # probe was inconclusive and what to check; "skipped" stays silent (GitHub
+  # has no trigger token). Fail open: a flaky API must never fake an alarm.
+  # The redacted probe diagnostic on stderr comes from the forge backend.
   local trigger_health
-  trigger_health=$(boucle_trigger_health 2> /dev/null || echo "unknown")
+  trigger_health=$(boucle_trigger_health || echo "unknown")
   case "$trigger_health" in
     missing)
-      echo "[boucle] WARN: trigger health — DEAD. BOUCLE_TRIGGER_TOKEN no longer matches any project trigger. Webhook deliveries fail silently and issues never dispatch. Re-create the trigger token (bin/setup §6) and re-point the webhook URL (§7)." >&2
+      echo "[boucle] WARN: trigger health — DEAD (confirmed). BOUCLE_TRIGGER_TOKEN matches no project trigger, and the probe confirmed it queried the running project and can read full-length tokens. Webhook deliveries fail silently and issues never dispatch. Re-create the trigger token (bin/setup §6) and re-point the webhook URL (§7)." >&2
       ;;
     ok)
       echo "[boucle] trigger health: OK"
+      ;;
+    unknown)
+      echo "[boucle] trigger health: inconclusive — the probe could not confirm the token, so it is NOT reported dead. Check forge API access, BOUCLE_PROJECT_ID vs the CI project id, and token visibility before rotating anything." >&2
       ;;
   esac
 

@@ -714,28 +714,63 @@ forge_attachment_download() {
 
 # ── Pipeline / workflow triggering ────────────────────────────────────────
 
+# forge_trigger_fingerprint — stdin, first 12 hex of SHA-256 on stdout.
+# Used only by redacted trigger-health diagnostics. The token value travels
+# through this pipe and NEVER reaches argv or a log line.
+forge_trigger_fingerprint() {
+  sha256sum 2> /dev/null | cut -c1-12
+}
+
+# forge_trigger_probe_diagnostic <listed-json> <reason>
+# Emit ONE redacted stderr line explaining why a probe is about to report
+# "missing". It carries the project id, the trigger/full-length counts and
+# 12-hex SHA-256 fingerprints only — never a token value or prefix, so it is
+# safe in a CI trace. `reason` is a fixed tag supplied by the caller.
+forge_trigger_probe_diagnostic() {
+  local listed="$1" reason="$2" total full local_fp listed_fp
+  total=$(printf '%s' "$listed" \
+    | jq -r '(if type == "array" then . else [] end) | length' 2> /dev/null || echo "?")
+  full=$(printf '%s' "$listed" \
+    | jq -r '[(if type == "array" then . else [] end)[] | .token? | strings | select(length >= 20)] | length' 2> /dev/null || echo "?")
+  local_fp=$(printf '%s' "${BOUCLE_TRIGGER_TOKEN:-}" | forge_trigger_fingerprint)
+  listed_fp=$(printf '%s' "$listed" \
+    | jq -r '(if type == "array" then . else [] end)[]? | .token? | strings' 2> /dev/null \
+    | while IFS= read -r _tok; do
+      printf '%s' "$_tok" | forge_trigger_fingerprint
+    done \
+    | paste -sd, -)
+  [ -n "$listed_fp" ] || listed_fp="none"
+  echo "[boucle] trigger health probe (redacted): project_id=${BOUCLE_PROJECT_ID:-unset} triggers=$total full_length=$full local_token_fp=$local_fp listed_token_fps=$listed_fp reason=$reason" >&2
+}
+
 forge_trigger_token_status() {
   # stdout: ok | missing | skipped | unknown (contract: bin/forge/common.sh)
-  # GET /projects/:id/triggers lists every pipeline trigger token WITH its
-  # value. A deleted "boucle-loop" trigger is the exact incident pattern
-  # that silently froze a consumer for weeks (webhook → HTTP 404, dispatch
-  # never ran, issues stuck in boucle:triage). Exact-match only: report
-  # "missing" when the list is demonstrably unredacted (at least one listed
-  # token full-length) but does not contain ours — some entries/API
-  # versions return truncated token values, and redaction must never
-  # produce a false alarm. Any doubt (empty list, API failure) → "unknown"
-  # (fail open).
+  # GET /projects/:id/triggers lists pipeline trigger tokens. A deleted
+  # "boucle-loop" trigger is the exact incident pattern that silently froze a
+  # consumer for weeks (webhook → HTTP 404, dispatch never ran, issues stuck
+  # in boucle:triage).
+  #
+  # "missing" is loud and prescribes a DESTRUCTIVE remediation (rotate the
+  # trigger), so it requires positive controls first (#254). Without them the
+  # probe returns the fail-open "unknown":
+  #   - the project actually queried is the running project
+  #     (BOUCLE_PROJECT_ID == BOUCLE_CI_PROJECT_ID when both are set);
+  #   - the list is demonstrably readable (at least one token length >= 20),
+  #     so a redacted/truncated list can never look like a deleted token.
+  # Any control failure emits a redacted stderr diagnostic and returns
+  # "unknown"; only a controlled non-match returns "missing", also with the
+  # redacted diagnostic so a human can tell a dead token from a broken probe.
   if [ -z "${BOUCLE_TRIGGER_TOKEN:-}" ]; then
     echo "unknown"
     return 0
   fi
-  local listed
-  listed=$(glab api --hostname "$BOUCLE_FORGE_HOST" \
-    "/projects/$BOUCLE_PROJECT_ID/triggers" 2> /dev/null) || {
+  local listed status
+  listed=$(glab api --hostname "${BOUCLE_FORGE_HOST}" \
+    "/projects/${BOUCLE_PROJECT_ID}/triggers" 2> /dev/null) || {
     echo "unknown"
     return 0
   }
-  echo "$listed" | jq -r --arg t "$BOUCLE_TRIGGER_TOKEN" '
+  status=$(printf '%s' "$listed" | jq -r --arg t "${BOUCLE_TRIGGER_TOKEN}" '
     (if type == "array" then . else [] end) as $list |
     if ($list | length) == 0 then
       "unknown"
@@ -745,7 +780,33 @@ forge_trigger_token_status() {
       "ok"
     else
       "missing"
-    end' 2> /dev/null || echo "unknown"
+    end' 2> /dev/null || echo "unknown")
+  if [ "$status" != "missing" ]; then
+    echo "$status"
+    return 0
+  fi
+
+  # The jq gate above already required a full-length token; assert it again
+  # as a named control so a future refactor cannot drop it unnoticed.
+  local full_count
+  full_count=$(printf '%s' "$listed" \
+    | jq -r '[(if type == "array" then . else [] end)[] | .token? | strings | select(length >= 20)] | length' 2> /dev/null || echo 0)
+  case "$full_count" in
+    '' | *[!0-9]*) full_count=0 ;;
+  esac
+
+  if [ -n "${BOUCLE_CI_PROJECT_ID:-}" ] && [ "${BOUCLE_PROJECT_ID:-}" != "${BOUCLE_CI_PROJECT_ID}" ]; then
+    forge_trigger_probe_diagnostic "$listed" "project-id-mismatch"
+    echo "unknown"
+    return 0
+  fi
+  if [ "$full_count" -lt 1 ]; then
+    forge_trigger_probe_diagnostic "$listed" "no-readable-token"
+    echo "unknown"
+    return 0
+  fi
+  forge_trigger_probe_diagnostic "$listed" "no-match"
+  echo "missing"
 }
 
 forge_trigger_role() {
