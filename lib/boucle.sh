@@ -1395,6 +1395,14 @@ boucle_metrics_row() {
 # `telemetry_gap: ["no_health_data"]` says why. Readers that average rows MUST
 # skip it (bin/skills-stats does), and the retro digest counts it as a gap
 # rather than as a row.
+#
+# [reason] is a closed vocabulary, but it may be a SPACE-SEPARATED list when one
+# row has more than one thing to say. A close outside the loop carries both
+# `no_health_data` (there is no health log to summarise) and
+# `close_without_collected_run` (the issue was closed with no collected run).
+# Keeping `no_health_data` in the list is what makes the existing digest exclude
+# the row from `usable` coverage without editing retro.sh (#175 owns that file):
+# a synthesized close row MUST never be counted as a measured delivery.
 boucle_metrics_gap_row() {
   local iid="${1:-}" terminal="${2:-unknown}" reason="${3:-no_health_data}"
   [ -n "$iid" ] || return 0
@@ -1440,7 +1448,7 @@ boucle_metrics_gap_row() {
        swarm_spawns: null,
        tokens: null,
        cost_usd: null,
-       telemetry_gap: [$reason]
+       telemetry_gap: ($reason | split(" ") | map(select(. != "")))
      }' 2> /dev/null || true
 }
 
@@ -1498,7 +1506,59 @@ boucle_metrics_publish_event() {
   fi
 }
 
-# boucle_metrics_publish <iid> <terminal>
+# boucle_metrics_issue_ids
+#
+# Print the issue ids already present in <metrics branch>:<metrics file>, one
+# per line. This is the read side of per-issue idempotence: appending a second
+# row for the same issue turns one delivery into two, and a retried terminal
+# transition (or a close-path publish racing the terminal hook) must not do it.
+#
+# Returns non-zero when the branch cannot be read — missing branch, failed
+# fetch, no remote — so the caller can tell "no rows at all" from "cannot
+# tell". That distinction is the fail-open contract: a fetch failure must let a
+# publish proceed rather than silently swallow the measurement.
+#
+# `fromjson?` per line, never `jq -s`: the metrics branch is append-only and a
+# crash can leave one truncated line. `-s` aborts on it and would make every
+# issue look unpublished; `fromjson?` drops it and keeps the rows that parsed.
+boucle_metrics_issue_ids() {
+  boucle_metrics_enabled || return 1
+  git rev-parse --git-dir > /dev/null 2>&1 || return 1
+  git remote get-url origin > /dev/null 2>&1 || return 1
+  local tmp
+  tmp=$(mktemp 2> /dev/null) || return 1
+  if ! git fetch -q --depth 1 origin "$BOUCLE_METRICS_BRANCH" 2> /dev/null; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! git cat-file -p "FETCH_HEAD:$BOUCLE_METRICS_FILE" > "$tmp" 2> /dev/null; then
+    rm -f "$tmp"
+    return 1
+  fi
+  # fromjson? drops a truncated line instead of aborting the read. A jq that
+  # somehow fails here must not abort the caller under `set -e`: no ids means
+  # "proceed", which is the fail-open direction.
+  jq -R -r 'fromjson? | select(type == "object" and .issue != null and .issue != "") | (.issue | tostring)' "$tmp" 2> /dev/null || true
+  rm -f "$tmp"
+  return 0
+}
+
+# boucle_metrics_issue_has_row <iid>
+#
+# True when <iid> already has a row on the metrics branch. False when it does
+# not, and ALSO false when the branch cannot be read: a failed idempotence probe
+# must fail OPEN (publish anyway) — losing a measurement to a network hiccup is
+# the defect this whole file exists to prevent, while a duplicate row is the
+# smaller, repairable harm.
+boucle_metrics_issue_has_row() {
+  local iid="${1:-}" ids
+  [ -n "$iid" ] || return 1
+  ids=$(boucle_metrics_issue_ids 2> /dev/null) || return 1
+  [ -n "$ids" ] || return 1
+  printf '%s\n' "$ids" | grep -qxF "$iid"
+}
+
+# boucle_metrics_publish <iid> <terminal> [gap_reason]
 #
 # Append one row to <metrics branch>:<metrics file>. This is the ONLY copy of
 # the measurement that outlives the job — .boucle-state/ is gitignored and
@@ -1511,14 +1571,29 @@ boucle_metrics_publish_event() {
 # never enter the consumer's history, trigger their CI, or collide with a
 # worker's branch. Fail-open throughout — a metrics write must never be the
 # thing that blocks a loop from reaching done.
+#
+# IDEMPOTENT ON ISSUE ID: a row is appended only when the issue has none. The
+# terminal hook and the close-path collector can both observe the same finish
+# (the loop sets done, then closes; GitHub can also fire the close webhook
+# first), and a retried job can call the terminal transition twice. Without the
+# guard each of those appends another row with a fresh timestamp, so one
+# delivery reads as two and the coverage denominator is inflated. The probe
+# fails OPEN (see boucle_metrics_issue_has_row): a fetch failure publishes
+# anyway. [gap_reason] overrides the `telemetry_gap` of a synthesized row; the
+# close path passes `no_health_data close_without_collected_run`, while the
+# terminal hook keeps the default.
 boucle_metrics_publish() {
-  local iid="${1:-}" terminal="${2:-unknown}"
+  local iid="${1:-}" terminal="${2:-unknown}" gap_reason="${3:-no_health_data}"
   [ -n "$iid" ] || return 0
   # Say so rather than returning silently: a disabled metric that says nothing
   # becomes "why is the metrics branch empty?" three weeks later.
   if ! boucle_metrics_enabled; then
     echo "[boucle:metrics] disabled (BOUCLE_METRICS_ENABLED=${BOUCLE_METRICS_ENABLED:-}) — issue #$iid not published; health.jsonl is still written locally" >&2
     boucle_metrics_publish_event "$iid" false "disabled"
+    return 0
+  fi
+  if boucle_metrics_issue_has_row "$iid"; then
+    echo "[boucle:metrics] issue #$iid already has a row on $BOUCLE_METRICS_BRANCH:$BOUCLE_METRICS_FILE — not appending another" >&2
     return 0
   fi
 
@@ -1532,7 +1607,7 @@ boucle_metrics_publish() {
     # nothing anywhere saying which 30 were missing. The row is written with
     # explicit nulls and the reason (coverage: no-data), so it reads as "this
     # run was not measured" rather than as a measurement of zero.
-    row=$(boucle_metrics_gap_row "$iid" "$terminal" "no_health_data" 2> /dev/null || echo "")
+    row=$(boucle_metrics_gap_row "$iid" "$terminal" "$gap_reason" 2> /dev/null || echo "")
     if [ -z "$row" ] || [ "$row" = "null" ]; then
       echo "[boucle:metrics] no health data for issue #$iid and no usable jq — nothing to publish" >&2
       boucle_metrics_publish_event "$iid" false "no_health_data"
@@ -1540,7 +1615,7 @@ boucle_metrics_publish() {
       boucle_metrics_sync_health "$iid" || true
       return 0
     fi
-    echo "[boucle:metrics] no health data for issue #$iid — publishing a coverage row (coverage=no-data, gap=no_health_data) so the run is counted, not silenced" >&2
+    echo "[boucle:metrics] no health data for issue #$iid — publishing a coverage row (coverage=no-data, gap=$gap_reason) so the run is counted, not silenced" >&2
   fi
 
   local rowfile publish_ok=1

@@ -287,3 +287,97 @@ PY
   refute_output --partial "STAMP:"
   refute_output --partial "WARN"
 }
+
+# ── Metrics backstop for closes the webhook did not collect (#229) ─────
+
+metrics_backstop_run() {
+  local list="$1" existing="$2" cap="${3:-20}"
+  BOUCLE_METRICS_RECONCILE_MAX="$cap" bash -c "
+    BOUCLE_HOME='$PWD'
+    source lib/boucle-ci/doctor.sh
+    boucle_metrics_enabled() { return 0; }
+    boucle_metrics_issue_ids() { cat '$existing'; }
+    forge_issue_list_all() { cat '$list'; }
+    boucle_metrics_publish() { echo \"PUB:\$1:\$2:\$3\"; }
+    doctor_metrics_reconcile_closed 7
+  "
+}
+
+metrics_backstop_now() {
+  date -u +%Y-%m-%dT%H:%M:%SZ
+}
+
+metrics_backstop_old() {
+  date -u -d '-30 days' +%Y-%m-%dT%H:%M:%SZ 2> /dev/null \
+    || date -u -v-30d +%Y-%m-%dT%H:%M:%SZ
+}
+
+@test "metrics backstop: publishes only the recent close that has no row" {
+  now=$(metrics_backstop_now)
+  cat > "$BATS_TEST_TMPDIR/list.json" <<EOF
+[{"iid":5,"closed_at":"$now","labels":[]},
+ {"iid":9,"closed_at":"$now","labels":[]}]
+EOF
+  printf '9\n' > "$BATS_TEST_TMPDIR/existing"
+  run metrics_backstop_run "$BATS_TEST_TMPDIR/list.json" "$BATS_TEST_TMPDIR/existing"
+  assert_success
+  assert_output --partial "PUB:5:closed:no_health_data close_without_collected_run"
+  refute_output --partial "PUB:9"
+}
+
+@test "metrics backstop: a close that already has a row is a no-op" {
+  # The primary seam (dispatch) and this backstop must not double-write. The
+  # branch rows are read once and filtered before any publish call.
+  now=$(metrics_backstop_now)
+  cat > "$BATS_TEST_TMPDIR/list.json" <<EOF
+[{"iid":5,"closed_at":"$now","labels":[]}]
+EOF
+  printf '5\n' > "$BATS_TEST_TMPDIR/existing"
+  run metrics_backstop_run "$BATS_TEST_TMPDIR/list.json" "$BATS_TEST_TMPDIR/existing"
+  assert_success
+  refute_output --partial "PUB:"
+}
+
+@test "metrics backstop: the look-back is bounded, old closes are left alone" {
+  old=$(metrics_backstop_old)
+  cat > "$BATS_TEST_TMPDIR/list.json" <<EOF
+[{"iid":7,"closed_at":"$old","labels":[]}]
+EOF
+  : > "$BATS_TEST_TMPDIR/existing"
+  run metrics_backstop_run "$BATS_TEST_TMPDIR/list.json" "$BATS_TEST_TMPDIR/existing"
+  assert_success
+  refute_output --partial "PUB:"
+}
+
+@test "metrics backstop: the per-pass write count is capped" {
+  # A backlog must not turn one doctor pass into a write storm; the next
+  # sweep resumes where the cap left off.
+  now=$(metrics_backstop_now)
+  cat > "$BATS_TEST_TMPDIR/list.json" <<EOF
+[{"iid":1,"closed_at":"$now","labels":[]},
+ {"iid":2,"closed_at":"$now","labels":[]},
+ {"iid":3,"closed_at":"$now","labels":[]},
+ {"iid":4,"closed_at":"$now","labels":[]}]
+EOF
+  : > "$BATS_TEST_TMPDIR/existing"
+  run metrics_backstop_run "$BATS_TEST_TMPDIR/list.json" "$BATS_TEST_TMPDIR/existing" 2
+  assert_success
+  [ "$(printf '%s\n' "$output" | grep -c '^PUB:')" -eq 2 ]
+  assert_output --partial "cap (2) reached"
+}
+
+@test "metrics backstop: bookkeeping issues are never measured" {
+  now=$(metrics_backstop_now)
+  cat > "$BATS_TEST_TMPDIR/list.json" <<EOF
+[{"iid":8,"closed_at":"$now","labels":[{"name":"boucle:report"}]}]
+EOF
+  : > "$BATS_TEST_TMPDIR/existing"
+  run metrics_backstop_run "$BATS_TEST_TMPDIR/list.json" "$BATS_TEST_TMPDIR/existing"
+  assert_success
+  refute_output --partial "PUB:"
+}
+
+@test "metrics backstop: the doctor sweep calls it" {
+  run grep -q 'doctor_metrics_reconcile_closed || true' lib/boucle-ci/doctor.sh
+  assert_success
+}
