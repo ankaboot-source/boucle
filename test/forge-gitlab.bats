@@ -255,6 +255,67 @@ setup() {
   rm -rf "$tmp"
 }
 
+# ── forge_attachment_upload URL shapes (GitLab ≥ 19 ID-based uploads) ────
+# Since GitLab 19 the legacy <project>/uploads/<secret>/<file> route answers
+# a deliberate 404 for new uploads (Upload#version >= 2); only the canonical
+# /-/project/<id>/uploads/<secret>/<file> route serves them. The "embed"
+# shape (.url) survives inside notes because Banzai rewrites relative links
+# at render time — an ABSOLUTE URL built from it is never rewritten and 404s.
+# Hence: embed mode for note markdown, full mode for absolute clickable URLs.
+
+@test "gitlab forge_attachment_upload: full mode returns .full_path (canonical absolute-link shape)" {
+  tmp=$(mktemp -d)
+  : > "$tmp/report.txt"
+  run bash -c '
+    BOUCLE_PROJECT_ID="126561"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    BOUCLE_TOKEN="pat123"
+    export BOUCLE_TOKEN
+    curl() { echo "{\"id\":147675,\"url\":\"/uploads/abc/report.txt\",\"full_path\":\"/-/project/126561/uploads/abc/report.txt\"}"; }
+    glab() { echo "glab must not be used for multipart uploads: $*" >&2; return 1; }
+    source bin/forge/gitlab.sh
+    forge_attachment_upload "399" "'"$tmp"'/report.txt" "report.txt" full
+  '
+  assert_success
+  assert_output "/-/project/126561/uploads/abc/report.txt"
+  rm -rf "$tmp"
+}
+
+@test "gitlab forge_attachment_upload: full mode falls back to .url when .full_path is absent (GitLab < 19)" {
+  tmp=$(mktemp -d)
+  : > "$tmp/report.txt"
+  run bash -c '
+    BOUCLE_PROJECT_ID="126561"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    BOUCLE_TOKEN="pat123"
+    export BOUCLE_TOKEN
+    curl() { echo "{\"id\":147675,\"url\":\"/uploads/abc/report.txt\"}"; }
+    source bin/forge/gitlab.sh
+    forge_attachment_upload "399" "'"$tmp"'/report.txt" "report.txt" full
+  '
+  assert_success
+  assert_output "/uploads/abc/report.txt"
+  refute_output --partial "WARN"
+  rm -rf "$tmp"
+}
+
+@test "gitlab forge_attachment_upload: explicit embed mode returns .url like the default" {
+  tmp=$(mktemp -d)
+  : > "$tmp/slide.jpg"
+  run bash -c '
+    BOUCLE_PROJECT_ID="126561"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    BOUCLE_TOKEN="pat123"
+    export BOUCLE_TOKEN
+    curl() { echo "{\"id\":147675,\"url\":\"/uploads/abc/slide.jpg\",\"full_path\":\"/-/project/126561/uploads/abc/slide.jpg\"}"; }
+    source bin/forge/gitlab.sh
+    forge_attachment_upload "359" "'"$tmp"'/slide.jpg" "slide.jpg" embed
+  '
+  assert_success
+  assert_output "/uploads/abc/slide.jpg"
+  rm -rf "$tmp"
+}
+
 # ── No-op note updates: a PUT is a webhook, not a free write ───────────
 # Re-writing an identical body makes the forge emit a note-update event,
 # which on a note-forwarding hook starts another trigger pipeline (echo).

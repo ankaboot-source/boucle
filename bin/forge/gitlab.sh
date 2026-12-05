@@ -434,7 +434,7 @@ forge_note_reactions() {
 # ── Attachment upload ─────────────────────────────────────────────────────
 
 forge_attachment_upload() {
-  local iid="$1" file_path="$2" filename="$3"
+  local iid="$1" file_path="$2" filename="$3" url_mode="${4:-embed}"
   [ ! -f "$file_path" ] && return 0
   local resp
   # curl multipart, NOT glab: glab api encodes -F values as JSON (glab
@@ -454,12 +454,32 @@ forge_attachment_upload() {
     echo "[boucle] WARN: forge_attachment_upload file=$filename failed (HTTP error — upload NOT attached)" >&2
     return 0
   }
-  # Prefer .url (relative /uploads/<hash>/<file>) — the same path GitLab's
-  # .markdown field wraps, so callers can embed it as ![alt](<url>).
+  # Two URL shapes, two uses. Since GitLab 19 (ID-based upload paths,
+  # Upload#version >= 2) new uploads are served ONLY on the canonical route
+  # /-/project/<id>/uploads/<secret>/<file>; the legacy route
+  # <project>/uploads/<secret>/<file> answers a deliberate 404
+  # (Projects::UploadsController#disallow_new_uploads!).
+  #   - embed (default): .url (/uploads/<secret>/<file>) — the ONLY shape to
+  #     put inside note/MR markdown (![alt](<url>)): Banzai rewrites this
+  #     relative path to the canonical route at render time. Do NOT embed the
+  #     full shape in a note: with a project GFM context Banzai resolves
+  #     /-/... against the repo root and produces a broken
+  #     <project>/-/blob/<branch>/-/project/... link.
+  #   - full: .full_path (/-/project/<id>/uploads/<secret>/<file>) — the ONLY
+  #     shape that works as an absolute clickable URL (prefix https://<host>).
+  #     An absolute URL built from .url is never rewritten by Banzai and 404s
+  #     for every user; the 404 is invisible to unauthenticated probes
+  #     (302 → sign-in) and to the API download route (200 — different
+  #     endpoint, no version check). Falls back to .url when .full_path is
+  #     absent (GitLab < 19, where the legacy route still serves everything).
   local out
-  out=$(echo "$resp" | jq -r '.url // .full_path // empty' 2> /dev/null || true)
+  if [ "$url_mode" = "full" ]; then
+    out=$(echo "$resp" | jq -r '.full_path // .url // empty' 2> /dev/null || true)
+  else
+    out=$(echo "$resp" | jq -r '.url // .full_path // empty' 2> /dev/null || true)
+  fi
   if [ -z "$out" ]; then
-    echo "[boucle] WARN: forge_attachment_upload file=$filename — no .url in the response (upload NOT attached)" >&2
+    echo "[boucle] WARN: forge_attachment_upload file=$filename — no .url/.full_path in the response (upload NOT attached)" >&2
   fi
   echo "$out"
 }
