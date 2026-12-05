@@ -865,9 +865,85 @@ setup() {
   }
   export -f git
   unset BOUCLE_DEFAULT_BRANCH
+  unset CI_DEFAULT_BRANCH
   run push_update
   assert_success
   assert_equal "origin HEAD:refs/heads/trunk" "$(tail -n 1 "$log")"
+  unset -f git
+}
+
+# ── push_update (branch resolution in CI, issue #263) ─────────────────
+# #218 made the refspec explicit, but only when a branch name resolves. On a
+# GitLab Runner checkout neither source does: BOUCLE_DEFAULT_BRANCH is an
+# optional override nobody sets, and refs/remotes/origin/HEAD is never created
+# by a fresh shallow fetch. The refspec degenerated to a bare HEAD, git refused
+# it from the detached checkout, and the consumer never converged — while the
+# failure was reported as a retryable WARN.
+
+@test "push_update resolves the branch from CI_DEFAULT_BRANCH on a GitLab CI checkout (#263)" {
+  local log="$BATS_TEST_TMPDIR/push-ci-default.log"
+  git() {
+    if [ "$1" = "push" ]; then
+      shift
+      printf '%s\n' "$*" >> "$log"
+      return 0
+    fi
+    return 1 # symbolic-ref refs/remotes/origin/HEAD: no such ref
+  }
+  export -f git
+  unset BOUCLE_DEFAULT_BRANCH
+  export CI_DEFAULT_BRANCH="master"
+  run push_update
+  assert_success
+  assert_equal "origin HEAD:refs/heads/master" "$(tail -n 1 "$log")"
+  unset CI_DEFAULT_BRANCH
+  unset -f git
+}
+
+@test "push_update prefers BOUCLE_DEFAULT_BRANCH over CI_DEFAULT_BRANCH (#263)" {
+  local log="$BATS_TEST_TMPDIR/push-override-wins.log"
+  git() {
+    if [ "$1" = "push" ]; then
+      shift
+      printf '%s\n' "$*" >> "$log"
+      return 0
+    fi
+    return 1
+  }
+  export -f git
+  export BOUCLE_DEFAULT_BRANCH="main"
+  export CI_DEFAULT_BRANCH="master"
+  run push_update
+  assert_success
+  assert_equal "origin HEAD:refs/heads/main" "$(tail -n 1 "$log")"
+  unset BOUCLE_DEFAULT_BRANCH CI_DEFAULT_BRANCH
+  unset -f git
+}
+
+@test "push_update names BOUCLE_DEFAULT_BRANCH when the refspec went out as a bare HEAD (#263)" {
+  # No source yielded a branch name, so git got `push origin HEAD` from a
+  # detached checkout and refused it. The catch-all branch called this a
+  # transient failure and promised a retry — false for a schedule-driven
+  # consumer, where every next pipeline detaches again and fails identically.
+  git() {
+    if [ "$1" = "push" ]; then
+      printf '%s\n' \
+        "error: The destination you provided is not a full refname (i.e.," \
+        "starting with \"refs/\")." \
+        "hint: Did you mean to create a new branch by pushing to 'HEAD:refs/heads/HEAD'?" \
+        "error: failed to push some refs to 'https://gitlab.com/acme/site.git'" >&2
+      return 1
+    fi
+    return 1
+  }
+  export -f git
+  unset BOUCLE_DEFAULT_BRANCH CI_DEFAULT_BRANCH
+  run push_update
+  assert_failure
+  assert_output --partial "the default branch could not be resolved"
+  assert_output --partial "BOUCLE_DEFAULT_BRANCH"
+  assert_output --partial "will NOT clear by retrying"
+  refute_output --partial "will retry next pipeline"
   unset -f git
 }
 

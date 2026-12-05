@@ -264,6 +264,18 @@ push_update() {
   # the protected-branch diagnosis below already speaks about — instead of
   # that feature branch.
   default_branch="${BOUCLE_DEFAULT_BRANCH:-}"
+  # CI is exactly where the explicit refspec matters, and exactly where the
+  # origin/HEAD probe below always comes back empty: a GitLab Runner checkout
+  # logs "Created fresh repository." then "Checking out <sha> as detached
+  # HEAD", and never creates refs/remotes/origin/HEAD. With no branch name the
+  # refspec degenerates to a bare HEAD, git expands that to HEAD:HEAD from the
+  # detached checkout and refuses it ("The destination you provided is not a
+  # full refname"), so the engine-sync commit is never published — issue #217
+  # again, with #218's refspec inert. GitLab exports CI_DEFAULT_BRANCH in every
+  # job and it is authoritative there, so read it before probing (#263).
+  if [ -z "$default_branch" ]; then
+    default_branch="${CI_DEFAULT_BRANCH:-}"
+  fi
   if [ -z "$default_branch" ]; then
     default_branch="$(git symbolic-ref --short refs/remotes/origin/HEAD 2> /dev/null | sed 's#^origin/##')"
   fi
@@ -296,6 +308,19 @@ push_update() {
       echo "[boucle]   'workflow') to push changes to .github/workflows/. This will" >&2
       echo "[boucle]   NOT clear by retrying: regenerate the bot PAT with 'repo' +" >&2
       echo "[boucle]   'workflow' scopes and set BOUCLE_TOKEN, or bump the engine by hand." >&2
+      ;;
+    *"not a full refname"* | *"You are not currently on a branch"*)
+      # No source yielded a branch name, so the refspec went out as a bare HEAD
+      # and git could not qualify the destination (#263). This is the failure
+      # the "will retry next pipeline" fallback below must never claim: every
+      # later schedule pipeline checks out detached the same way and fails
+      # identically, so the consumer never converges. Name the knob.
+      echo "[boucle] ERROR: push rejected — the default branch could not be resolved, so git was asked to push a bare HEAD." >&2
+      echo "[boucle]   None of BOUCLE_DEFAULT_BRANCH, CI_DEFAULT_BRANCH or" >&2
+      echo "[boucle]   refs/remotes/origin/HEAD yielded a branch name. Set the forge" >&2
+      echo "[boucle]   variable BOUCLE_DEFAULT_BRANCH to this consumer's default branch." >&2
+      echo "[boucle]   This will NOT clear by retrying: every schedule pipeline checks" >&2
+      echo "[boucle]   out detached and fails the same way." >&2
       ;;
     *)
       echo "[boucle] WARN: push failed, will retry next pipeline" >&2
