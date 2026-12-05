@@ -1154,8 +1154,7 @@ boucle_ci_retro() {
   # instead; the run record carries the class, so the NEXT window with zero
   # rows escalates as wired-failing.
   case "${_RETRO_METRICS_BLACKOUT:-}" in
-    "")
-      ;;
+    "") ;;
     wired-mid-window)
       echo "[retro] watch: metrics_blackout=wired-mid-window — the terminal publish hook is defined at the synced engine tip but landed after every terminal transition in this window. The collector is fixed in code. The next window MUST carry issue rows, or this escalates to wired-failing."
       ;;
