@@ -263,15 +263,32 @@ push_update() {
   # manual run from a feature branch into a default-branch push — the branch
   # the protected-branch diagnosis below already speaks about — instead of
   # that feature branch.
-  default_branch="${BOUCLE_DEFAULT_BRANCH:-}"
+  #
+  # Resolution order: BOUCLE_DEFAULT_BRANCH, then CI_DEFAULT_BRANCH, then
+  # origin/HEAD. The forge exports CI_DEFAULT_BRANCH in every CI job; the
+  # self-update used to run BEFORE .gitlab-ci.yml derived BOUCLE_DEFAULT_BRANCH
+  # from it, and a CI checkout has no origin/HEAD (detached HEAD), so both
+  # were empty and the push fell through to a bare `HEAD` refspec. Git
+  # refuses it ("The destination you provided is not a full refname"), every
+  # self-update push failed, and the version bookkeeping kept advancing —
+  # consumers froze on stale engine content (issue evidence: 2026-12).
+  default_branch="${BOUCLE_DEFAULT_BRANCH:-${CI_DEFAULT_BRANCH:-}}"
   if [ -z "$default_branch" ]; then
     default_branch="$(git symbolic-ref --short refs/remotes/origin/HEAD 2> /dev/null | sed 's#^origin/##')"
   fi
-  if [ -n "$default_branch" ]; then
-    push_spec="HEAD:refs/heads/$default_branch"
-  else
-    push_spec="HEAD"
+  # NEVER push a bare `HEAD`: git rejects the refspec, so the push cannot
+  # land. bin/update runs `set -uo pipefail` WITHOUT -e, so the refusal MUST
+  # be an explicit non-zero return — the caller's `if push_update` handles it.
+  if [ -z "$default_branch" ]; then
+    echo "[boucle] ERROR: cannot resolve the default branch for the self-update push — refusing a bare HEAD refspec." >&2
+    echo "[boucle]   resolved: BOUCLE_DEFAULT_BRANCH='${BOUCLE_DEFAULT_BRANCH:-}' CI_DEFAULT_BRANCH='${CI_DEFAULT_BRANCH:-}' origin/HEAD=''" >&2
+    echo "[boucle]   A CI checkout is detached and has no origin/HEAD, so the branch" >&2
+    echo "[boucle]   MUST come from BOUCLE_DEFAULT_BRANCH (export it BEFORE bin/update)" >&2
+    echo "[boucle]   or from CI_DEFAULT_BRANCH. Pushing 'HEAD' would fail with" >&2
+    echo "[boucle]   'The destination you provided is not a full refname'." >&2
+    return 1
   fi
+  push_spec="HEAD:refs/heads/$default_branch"
   out="$(git push origin "$push_spec" 2>&1)"
   status=$?
   [ "$status" -eq 0 ] && return 0
