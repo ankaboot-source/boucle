@@ -32,8 +32,12 @@ done
 # staying green on a dev machine where those vars are unset. Scrub the ambient
 # identity so results never depend on the host — the same rationale as the
 # BOUCLE_* scrub above. Tests that need an identity export it explicitly.
+# CI_DEFAULT_BRANCH rides along for a different reason: push_update reads it to
+# build the engine-sync refspec (#263), so an ambient value on a GitLab runner
+# would silently rewrite the refspec every fallback test expects.
 for _v in GITHUB_REPOSITORY GITHUB_SERVER_URL GITHUB_API_URL \
-  CI_PROJECT_ID CI_PROJECT_NAME CI_PROJECT_PATH CI_REPOSITORY_URL; do
+  CI_PROJECT_ID CI_PROJECT_NAME CI_PROJECT_PATH CI_REPOSITORY_URL \
+  CI_DEFAULT_BRANCH; do
   unset "$_v"
 done
 # Locale guard: `printf "%.2f"` renders decimal commas on fr shells — stats
