@@ -1065,6 +1065,73 @@ extract_recheck_block() {
   assert_success
 }
 
+# ── Close-path metrics collector (#229) ───────────────────────────────
+#
+# An issue closed outside the loop's terminal label transition used to leave
+# no metrics row, while the retro digest still counted it as a delivery. The
+# close webhook is the seam that sees every close; these tests pin the call,
+# the row it writes, and the bookkeeping exclusion.
+
+@test "close action: both forges' spellings are recognised" {
+  run dispatch_issue_close_action close
+  assert_success
+  run dispatch_issue_close_action closed
+  assert_success
+  run dispatch_issue_close_action opened
+  assert_failure
+  run dispatch_issue_close_action ""
+  assert_failure
+}
+
+@test "close path: a closed unlabelled issue gets a coverage row naming close_without_collected_run" {
+  origin="$BATS_TEST_TMPDIR/c229.git"
+  work="$BATS_TEST_TMPDIR/c229"
+  git init -q --bare "$origin"
+  git init -q "$work"
+  git -C "$work" remote add origin "$origin"
+  cd "$work" || return 1
+  export BOUCLE_WORKSPACE="$work"
+  forge_issue_labels_get() { echo ""; }
+
+  run dispatch_metrics_close_reconcile 42
+  assert_success
+  run git --git-dir="$origin" show "boucle/metrics:metrics.jsonl"
+  assert_success
+  assert_output --partial '"issue":"42"'
+  assert_output --partial '"terminal":"closed"'
+  assert_output --partial '"coverage":"no-data"'
+  assert_output --partial '"telemetry_gap":["no_health_data","close_without_collected_run"]'
+  assert_output --partial '"runs":null'
+  cd "$BATS_TEST_DIRNAME/.." || true
+}
+
+@test "close path: a bookkeeping issue is not measured" {
+  # boucle:report / boucle:retro / boucle:board are boucle's own artefacts,
+  # not deliveries. They must never enter the coverage denominator as a row.
+  origin="$BATS_TEST_TMPDIR/bk.git"
+  work="$BATS_TEST_TMPDIR/bk"
+  git init -q --bare "$origin"
+  git init -q "$work"
+  git -C "$work" remote add origin "$origin"
+  cd "$work" || return 1
+  export BOUCLE_WORKSPACE="$work"
+  forge_issue_labels_get() { echo "enhancement,boucle:report"; }
+
+  run dispatch_metrics_close_reconcile 43
+  assert_success
+  assert_output --partial "bookkeeping"
+  run bash -c "git --git-dir='$origin' rev-parse --verify boucle/metrics 2>&1 || echo ABSENT"
+  assert_output --partial "ABSENT"
+  cd "$BATS_TEST_DIRNAME/.." || true
+}
+
+@test "close path: the guard reconciles BEFORE it no-ops" {
+  block=$(awk '/if \[ "\$GUARD_BOT_ASSIGNED" != "true" \]; then/{p=1} p{print} p && /^[[:space:]]*dispatch_noop[[:space:]]*$/{exit}' lib/boucle-ci/dispatch.sh)
+  echo "$block" | grep -q 'dispatch_issue_close_action'
+  echo "$block" | grep -q 'dispatch_metrics_close_reconcile'
+  printf '%s\n' "$block" | awk '/dispatch_metrics_close_reconcile/{r=NR} /dispatch_noop/{n=NR} END{exit !(r && n && r < n)}'
+}
+
 # ── new-issue routing: an empty label list is not a failure ───────────
 
 @test "guard shape: an empty label list no longer aborts dispatch" {
