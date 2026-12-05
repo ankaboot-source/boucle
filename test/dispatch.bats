@@ -1125,6 +1125,27 @@ extract_recheck_block() {
   cd "$BATS_TEST_DIRNAME/.." || true
 }
 
+@test "close path: an in-flight loop issue is left to its terminal hook" {
+  # boucle:working (or merging, review, ...) means the loop still owns the
+  # close. Writing a synthesized row now would shadow the real terminal row
+  # when the loop finishes, because the terminal publish is idempotent.
+  origin="$BATS_TEST_TMPDIR/inflight.git"
+  work="$BATS_TEST_TMPDIR/inflight"
+  git init -q --bare "$origin"
+  git init -q "$work"
+  git -C "$work" remote add origin "$origin"
+  cd "$work" || return 1
+  export BOUCLE_WORKSPACE="$work"
+  forge_issue_labels_get() { echo "boucle:working"; }
+
+  run dispatch_metrics_close_reconcile 44
+  assert_success
+  assert_output --partial "in-flight boucle state"
+  run bash -c "git --git-dir='$origin' rev-parse --verify boucle/metrics 2>&1 || echo ABSENT"
+  assert_output --partial "ABSENT"
+  cd "$BATS_TEST_DIRNAME/.." || true
+}
+
 @test "close path: the guard reconciles BEFORE it no-ops" {
   block=$(awk '/if \[ "\$GUARD_BOT_ASSIGNED" != "true" \]; then/{p=1} p{print} p && /^[[:space:]]*dispatch_noop[[:space:]]*$/{exit}' lib/boucle-ci/dispatch.sh)
   echo "$block" | grep -q 'dispatch_issue_close_action'

@@ -1558,6 +1558,32 @@ boucle_metrics_issue_has_row() {
   printf '%s\n' "$ids" | grep -qxF "$iid"
 }
 
+# boucle_metrics_close_collectable <labels_csv>
+#
+# True when a CLOSED issue's close event should synthesize a metrics row.
+#
+# Unlabelled closes are the defect this exists for: an interactive harness, a
+# PR body `Closes #N`, a manual close — no boucle state label means no terminal
+# label transition, hence no other publisher. A close whose only boucle label
+# is terminal (`boucle:done` / `boucle:human`) is also collectable when its row
+# is missing (the terminal publish failed).
+#
+# IN-FLIGHT loop labels are not: the loop still owns that close, its terminal
+# hook publishes when it finishes, and a synthesized row written now would
+# shadow the real one — the later terminal publish is idempotent and would
+# skip. The doctor backstop collects the issue if that terminal never lands.
+# Bookkeeping issues (`boucle:report`/`retro`/`board`) are never deliveries.
+boucle_metrics_close_collectable() {
+  local labels="${1:-}"
+  if printf '%s\n' "$labels" | tr ',' '\n' | grep -qxE 'boucle:(report|retro|board)'; then
+    return 1
+  fi
+  if printf '%s\n' "$labels" | tr ',' '\n' | grep -qxE 'boucle:(triage|needs-info|spec-review|todo|working|review|approval|merging|split|blocked)'; then
+    return 1
+  fi
+  return 0
+}
+
 # boucle_metrics_publish <iid> <terminal> [gap_reason]
 #
 # Append one row to <metrics branch>:<metrics file>. This is the ONLY copy of

@@ -1442,11 +1442,13 @@ reaching done.
 
 **A closed issue always ends with exactly one metrics row.** The terminal
 `boucle:done` / `boucle:human` hook is not the only seam: the `issues: closed`
-dispatch path appends a row for every close that did not pass through it — an
-interactive harness, a PR body `Closes #N`, a manual close — and a bounded
-doctor sweep repairs a close whose webhook was lost. That synthesized row is a
-coverage row, never a delivery: `coverage: "no-data"`, every measurement null,
-and `telemetry_gap` names `close_without_collected_run` (with
+dispatch path appends a row for a close outside the loop — an interactive
+harness, a PR body `Closes #N`, a manual close — and a bounded doctor sweep
+repairs a close whose webhook was lost or whose terminal publish failed. A
+close still carrying an in-flight `boucle:*` state is left to its terminal
+hook, so a synthesized row never shadows the real one. That synthesized row is
+a coverage row, never a delivery: `coverage: "no-data"`, every measurement
+null, and `telemetry_gap` names `close_without_collected_run` (with
 `no_health_data`, which keeps the digest from counting it as measured). The
 write is idempotent on issue id, so a close and a terminal transition for the
 same issue produce one row. An interactive harness contributes nothing to
