@@ -998,7 +998,31 @@ its own completeness** before it renders:
   row". A heartbeat is liveness evidence, never a measurement: it is excluded
   from every issue-row count, from the coverage reconciliation and from the
   per-issue list;
-- a window with **closed issues and ZERO metrics rows** renders
+- the coverage denominator is **delivery issues only**. A closed issue whose
+  labels include any of `boucle:report`, `boucle:retro` or `boucle:board` is
+  **bookkeeping**: the loop's own report/blackout/board machinery closed it and
+  no collector row can exist for it (nothing was dispatched). Bookkeeping is
+  excluded from the denominator and reported on its own
+  `bookkeeping: N of M closed issue(s) excluded from coverage` line. Both forge
+  payloads are normalised — GitHub label objects and GitLab label strings match
+  the same names. `metrics_coverage: X/Y` therefore reads X usable rows / Y
+  delivery issues: a window whose only closed issue is a `boucle:report`
+  renders `0/0`, not `0/1`;
+- a row is **usable** only when it carries run facts. A coverage row
+  (`coverage: no-data`) and a present-but-degenerate **shell** row (`runs = 0`
+  or a `no_runs` telemetry gap) are the gap, never a measurement. A shell row
+  is counted on the coverage line as `shell rows: N (not counted)` and never
+  covers a delivery — a hollow row MUST NEVER read healthier than a missing
+  one;
+- a **partial** collapse — some delivery issues without a usable row — prints a
+  `coverage_warning: N of M delivery issue(s) lack a usable metrics row: #…
+  ; K shell row(s) present but not counted` line, with per-window renumbered
+  ids (never a raw consumer IID). The line deliberately does NOT reuse the
+  `WARNING: metrics` prefix and never says "blackout": that prefix and word
+  belong exclusively to the total-evidence banner below, so a grep for either
+  cannot false-positive on a partial window. A total collapse prints the banner
+  instead and the partial line is suppressed there;
+- a window with **delivery issues and ZERO metrics rows** renders
   `WARNING: metrics blackout — 0 metrics rows for N closed issue(s) in
   window; the retro evidence layer is missing`. The banner is
   machine-greppable **verbatim**: a hollow digest MUST never look like a quiet
@@ -1018,7 +1042,7 @@ its own completeness** before it renders:
   consumer whose metrics **push** fails on every run — leaving no branch to
   fetch — is still classified `wired-failing`; `unclassified` remains only
   for a fetch failure with no mirrored event either;
-- when the window has closed issues, zero issue rows in it, **and** the branch
+- when the window has delivery issues, zero issue rows in it, **and** the branch
   has never carried an issue row, the digest also prints a **machine-readable**
   `metrics_blackout=<cause>` line on stdout: `never-populated` (the branch was
   read and holds no issue row), `unreachable` (the branch could not be read at
@@ -1035,8 +1059,8 @@ its own completeness** before it renders:
   is recorded in `retros.jsonl`, so a second row-less window escalates as
   `wired-failing`. A deliberate `BOUCLE_METRICS_ENABLED=false` never escalates:
   the blackout is the operator's documented choice, not a defect;
-- a genuinely quiet window (no closed issues, no metrics rows) stays silent —
-  inactivity is NOT a blackout.
+- a genuinely quiet window (no delivery issues, no metrics rows) stays silent —
+  inactivity and bookkeeping-only windows are NOT a blackout.
 
 The banner is a finding, not a rendering detail: the retro MUST cite it in the
 local report instead of reading the empty aggregates as "no activity".
@@ -1565,19 +1589,27 @@ aggregates rows MUST skip it (`bin/skills-stats` does, and says how many it
 skipped).
 
 **The digest reconciles coverage instead of leaving it to be inferred.** The
-retro digest compares the window's usable rows against its closed issues and
-prints one `metrics_coverage: X/Y` line naming the gap:
+retro digest compares the window's usable rows against its **delivery** issues
+and prints one `metrics_coverage: X/Y` line naming the gap. Bookkeeping issues
+(labelled `boucle:report`, `boucle:retro` or `boucle:board`) are excluded from
+the denominator and counted on a separate line:
 
 ```
-metrics_coverage: 2/33 (usable metrics rows / closed issues in the window; without a row: #3 #4 #5 (+28 more); coverage rows: 1)
+metrics_coverage: 2/33 (usable metrics rows / delivery issues in the window; without a row: #3 #4 #5 (+28 more); coverage rows: 1; shell rows: 1 (not counted))
+bookkeeping: 3 of 36 closed issue(s) excluded from coverage (boucle:report, boucle:retro, boucle:board).
 ```
 
-Coverage rows are excluded from `X` (they are the gap, not a row), the
-issues without a row are named with their per-window renumbered ids (never a
-raw IID — S3), and every per-issue row carries `gaps: [...]` in the same
-vocabulary as `telemetry_gap`. Window aggregates carry `issues_with_verdicts`
-and `gap_counts` for the same reason: `verdicts: {}` alone cannot tell "no
-gate ever ran" from "no gate outcome was ever recorded".
+Coverage rows are excluded from `X` (they are the gap, not a row), and so are
+shell rows (`runs = 0` or a `no_runs` gap): a hollow row MUST NEVER read as
+measured coverage. The issues without a usable row are named with their
+per-window renumbered ids (never a raw IID — S3), and a PARTIAL window also
+prints a `coverage_warning:` line naming how many deliveries lack a usable row
+(and how many of those are shell rows). That line never carries the
+`WARNING: metrics` prefix nor the word "blackout"; those belong to the
+total-evidence banner only. Every per-issue row carries `gaps: [...]` in the
+same vocabulary as `telemetry_gap`. Window aggregates carry
+`issues_with_verdicts` and `gap_counts` for the same reason: `verdicts: {}`
+alone cannot tell "no gate ever ran" from "no gate outcome was ever recorded".
 
 ```bash
 bin/skills-stats                # observed split (confounded, always available)
