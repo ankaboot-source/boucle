@@ -54,8 +54,10 @@ doctor_human_reply_count() {
 # BOUCLE_METRICS_RECONCILE_MAX (default 20) so a backlog cannot turn a doctor
 # pass into a storm of remote writes; the next sweep picks up the rest.
 #
-# Bookkeeping issues (boucle:report/retro/board) are never deliveries and are
-# skipped. Idempotent by construction: boucle_metrics_publish skips an issue
+# Bookkeeping issues (boucle:report/retro/board) are never deliveries, and an
+# issue still carrying an in-flight loop label is left to its terminal hook (a
+# synthesized row now would shadow the real one), so both are skipped.
+# Idempotent by construction: boucle_metrics_publish skips an issue
 # that already has a row, and the list is filtered against the branch's issue
 # ids before any publish. Fail-open: an unreadable metrics branch or issue list
 # skips the sweep, never fails the doctor.
@@ -83,10 +85,20 @@ doctor_metrics_reconcile_closed() {
     .[]
     | select((.pull_request // null) == null)
     | select((.closed_at // "") >= $since)
-    | select((.labels // [])
-        | map(if type == "object" then (.name // "") else tostring end)
-        | (index("boucle:report") or index("boucle:retro") or index("boucle:board"))
-        | not)
+    # Bookkeeping issues are never deliveries; an in-flight loop label means
+    # the loop still owns the close and its terminal hook will publish — a
+    # synthesized row now would shadow the real one. The terminal labels
+    # (done/human) stay collectable: a missing row there is a failed publish.
+    | select(
+        (.labels // [] | map(if type == "object" then (.name // "") else tostring end)) as $l
+        | (["boucle:report", "boucle:retro", "boucle:board",
+            "boucle:triage", "boucle:needs-info", "boucle:spec-review",
+            "boucle:todo", "boucle:working", "boucle:review",
+            "boucle:approval", "boucle:merging", "boucle:split",
+            "boucle:blocked"]
+           | any(. as $x | ($l | index($x))))
+        | not
+      )
     | (.iid // .number // empty) | tostring
   ' 2> /dev/null) || return 0
   for iid in $candidates; do

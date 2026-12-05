@@ -377,6 +377,21 @@ EOF
   refute_output --partial "PUB:"
 }
 
+@test "metrics backstop: an in-flight loop issue is left to its terminal hook" {
+  # boucle:merging/review/working means the loop still owns the close; a
+  # synthesized row here would shadow the e2e/merger terminal row.
+  now=$(metrics_backstop_now)
+  cat > "$BATS_TEST_TMPDIR/list.json" <<EOF
+[{"iid":4,"closed_at":"$now","labels":[{"name":"boucle:merging"}]},
+ {"iid":5,"closed_at":"$now","labels":[{"name":"boucle:done"}]}]
+EOF
+  : > "$BATS_TEST_TMPDIR/existing"
+  run metrics_backstop_run "$BATS_TEST_TMPDIR/list.json" "$BATS_TEST_TMPDIR/existing"
+  assert_success
+  refute_output --partial "PUB:4"
+  assert_output --partial "PUB:5"
+}
+
 @test "metrics backstop: the doctor sweep calls it" {
   run grep -q 'doctor_metrics_reconcile_closed || true' lib/boucle-ci/doctor.sh
   assert_success

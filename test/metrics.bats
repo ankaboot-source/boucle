@@ -1079,6 +1079,33 @@ FIX
   assert_output "1"
 }
 
+@test "close collectable: unlabelled and terminal-labelled closes are collected" {
+  # The defect is a close outside the loop: no label, or a terminal label whose
+  # publish failed. Both must yield a row.
+  lib
+  run boucle_metrics_close_collectable ""
+  assert_success
+  run boucle_metrics_close_collectable "bug,enhancement"
+  assert_success
+  run boucle_metrics_close_collectable "boucle:done"
+  assert_success
+  run boucle_metrics_close_collectable "boucle:human"
+  assert_success
+}
+
+@test "close collectable: bookkeeping and in-flight loop closes are left alone" {
+  # A row written while the loop still owns the close would shadow the real
+  # terminal row: the later terminal publish is idempotent and would skip.
+  lib
+  for labels in "boucle:report" "boucle:retro" "boucle:board" \
+    "boucle:triage" "boucle:needs-info" "boucle:spec-review" \
+    "boucle:todo" "boucle:working" "boucle:review" "boucle:approval" \
+    "boucle:merging" "boucle:split" "boucle:blocked" "bug,boucle:todo"; do
+    run boucle_metrics_close_collectable "$labels"
+    assert_failure
+  done
+}
+
 @test "publish: a close without a collected run names close_without_collected_run" {
   # Closed outside the loop (interactive harness, `Closes #N`, manual close).
   # The row records that the issue was closed with no collected run — it must

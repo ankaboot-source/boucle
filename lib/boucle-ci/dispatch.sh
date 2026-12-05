@@ -206,17 +206,20 @@ dispatch_issue_close_action() {
 # `close_without_collected_run` (alongside `no_health_data`, which is what
 # keeps the digest from counting it as a measured row).
 #
-# Bookkeeping issues (`boucle:report`, `boucle:retro`, `boucle:board`) are
-# boucle's own artefacts, never deliveries — they are not measured. Fail-open
-# throughout: a metrics write must never be the thing that fails a close
-# webhook.
+# Only closes the loop does NOT still own are collected: an in-flight boucle
+# state label (`boucle:working`, `boucle:merging`, ...) means its terminal hook
+# will publish, and a row written now would shadow the real one (the terminal
+# publish is idempotent and would skip). Bookkeeping issues
+# (`boucle:report`/`retro`/`board`) are never deliveries. The doctor backstop
+# collects a close whose terminal hook never lands. Fail-open throughout: a
+# metrics write must never be the thing that fails a close webhook.
 dispatch_metrics_close_reconcile() {
   local iid="${1:-}" labels
   [ -n "$iid" ] || return 0
   type boucle_metrics_publish > /dev/null 2>&1 || return 0
   labels=$(forge_issue_labels_get "$iid" 2> /dev/null || echo "")
-  if printf '%s\n' "$labels" | tr ',' '\n' | grep -qxE 'boucle:(report|retro|board)'; then
-    echo "boucle: issue #$iid is a boucle bookkeeping issue (report/retro/board) — no metrics row"
+  if ! boucle_metrics_close_collectable "$labels"; then
+    echo "boucle: issue #$iid is bookkeeping or still owned by an in-flight boucle state — no synthesized metrics row"
     return 0
   fi
   boucle_metrics_publish "$iid" "closed" "no_health_data close_without_collected_run" || true
