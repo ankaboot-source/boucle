@@ -158,6 +158,29 @@ setup() {
   assert_output --partial ".jcode"
 }
 
+@test "SYNC_PATHS includes SKILL.md: the skill symlink climbs to the engine root (#267)" {
+  # .jcode/skills/boucle/SKILL.md -> ../../../SKILL.md resolves against the
+  # directory the link lives in. Once .jcode/ is synced under ENGINE_DIR, that
+  # is ENGINE_DIR/SKILL.md. It must be part of what the sync publishes, or
+  # every consumer carries a broken link.
+  run bash -c 'source bin/update && echo "$SYNC_PATHS"'
+  assert_success
+  [[ " $output " == *" SKILL.md "* ]]
+}
+
+@test "the skill symlink target is published by the sync (target name in SYNC_PATHS)" {
+  # Ties the link to the list: rename or move the target and this fails.
+  run bash -c '
+    target=$(readlink .jcode/skills/boucle/SKILL.md) &&
+    source bin/update >/dev/null 2>&1
+    name=$(basename "$target")
+    case " $SYNC_PATHS " in *" $name "*) exit 0;; esac
+    echo "target $name is not in SYNC_PATHS: $SYNC_PATHS"
+    exit 1
+  '
+  assert_success
+}
+
 @test "SYNC_PATHS includes lib (boucle-ci pipeline libraries)" {
   # lib/boucle-ci.sh + lib/boucle-ci/ must propagate to consumers on update,
   # otherwise bin/boucle-ci cannot source its stage functions and every
