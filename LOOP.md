@@ -580,6 +580,17 @@ schedule — the engine cannot read a schedule's cron expression. A consumer
 that already runs an operational schedule MAY reuse it: the doctor is
 fingerprint-optimized and skips a sweep when the board has not moved.
 
+**The doctor does not depend on your stage layout.** Its declaration carries
+`needs: []`, so it is a DAG root and MUST start as soon as a schedule pipeline
+is created, regardless of any job in an earlier stage. Do **NOT** assume the
+engine's control plane is gated behind your own jobs: a consumer job that
+fails without `allow_failure: true` would otherwise leave `doctor` in
+`created` forever, silently freezing the self-update, orphan recovery and
+diagnostics (the pipeline's overall status does not read `failed`, so nothing
+alerts). When you add stages before `verify`, the doctor still runs; if you
+need a consumer job to *block* an engine job, express it with an explicit
+`needs:` edge, never with stage ordering.
+
 ## CI/CD variables
 
 Complete reference of all boucle CI/CD variables (set as repo secrets/variables). Defaults shown; override per-consumer. `bin/setup` seeds defaults where possible (e.g. `BOUCLE_DND_TZ` from the installing machine's timezone, fallback model variables).

@@ -471,6 +471,14 @@ The loop-critical control-plane jobs (`dispatch`, `merger`, `post-merge`,
 available runner, on purpose: an approved MR must never sit in a queue behind
 a long-running worker on your single dedicated runner.
 
+**Stage layout does not gate the doctor.** The scheduled `doctor` job declares
+`needs: []`, so it is a DAG root on GitLab: it MUST start with the schedule
+pipeline, not after your earlier stages. Do **NOT** rely on stage ordering to
+run or block it — a single failing consumer job in an earlier stage without
+`allow_failure: true` would otherwise strand `doctor` in `created` forever and
+silently freeze the engine's self-update and orphan recovery. To make a
+consumer job gate an engine job, declare an explicit `needs:` edge.
+
 **GitHub.** Set the `BOUCLE_RUNS_ON` repository variable (Settings → Secrets
 and variables → Actions). It defaults to `ubuntu-latest`; for a self-hosted
 runner use a JSON array of labels:
