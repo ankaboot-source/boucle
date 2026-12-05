@@ -719,33 +719,62 @@ forge_trigger_token_status() {
   # GET /projects/:id/triggers lists every pipeline trigger token WITH its
   # value. A deleted "boucle-loop" trigger is the exact incident pattern
   # that silently froze a consumer for weeks (webhook → HTTP 404, dispatch
-  # never ran, issues stuck in boucle:triage). Exact-match only: report
-  # "missing" when the list is demonstrably unredacted (at least one listed
-  # token full-length) but does not contain ours — some entries/API
-  # versions return truncated token values, and redaction must never
-  # produce a false alarm. Any doubt (empty list, API failure) → "unknown"
+  # never ran, issues stuck in boucle:triage). Exact-match only — redaction
+  # must never produce a false alarm.
+  #
+  # Redaction is PER TOKEN, not per list: GitLab displays a trigger token in
+  # full only for the user who created it and shortens every other one to
+  # four characters. A CI that runs as the bot typically sees its own doctor
+  # trigger in full and the loop trigger (created by the human who installed
+  # boucle) truncated. "At least one full-length token" therefore does NOT
+  # prove the list is unredacted — concluding "missing" on that basis raised
+  # a DEAD alarm on every doctor pass of a healthy consumer. Only a listing
+  # with NO truncated entry can convict. Otherwise exercise the token itself
+  # with a non-destructive probe: a trigger request for a ref that has no
+  # commit is refused with 400 when the token is valid and creates nothing,
+  # and answered 404 when the token is not. Any other outcome → "unknown"
   # (fail open).
   if [ -z "${BOUCLE_TRIGGER_TOKEN:-}" ]; then
     echo "unknown"
     return 0
   fi
-  local listed
+  local listed verdict
   listed=$(glab api --hostname "$BOUCLE_FORGE_HOST" \
     "/projects/$BOUCLE_PROJECT_ID/triggers" 2> /dev/null) || {
     echo "unknown"
     return 0
   }
-  echo "$listed" | jq -r --arg t "$BOUCLE_TRIGGER_TOKEN" '
+  verdict=$(echo "$listed" | jq -r --arg t "$BOUCLE_TRIGGER_TOKEN" '
     (if type == "array" then . else [] end) as $list |
     if ($list | length) == 0 then
       "unknown"
-    elif ([$list[].token | select(length >= 20)] | length) == 0 then
-      "unknown"
     elif ([$list[].token] | index($t)) != null then
       "ok"
+    elif ([$list[].token | select(length < 20)] | length) > 0 then
+      "probe"
     else
       "missing"
-    end' 2> /dev/null || echo "unknown"
+    end' 2> /dev/null) || verdict="unknown"
+  case "$verdict" in
+    ok | missing | probe) ;;
+    *) verdict="unknown" ;;
+  esac
+  [ "$verdict" != "probe" ] && {
+    echo "$verdict"
+    return 0
+  }
+  local resp http_code
+  resp=$(curl -s -o /dev/null -X POST \
+    -F "token=$BOUCLE_TRIGGER_TOKEN" \
+    -F "ref=boucle-token-probe-no-such-ref" \
+    -w '%{http_code}' \
+    "https://$BOUCLE_FORGE_HOST/api/v4/projects/$BOUCLE_PROJECT_ID/trigger/pipeline" 2> /dev/null) || true
+  http_code="${resp##*$'\n'}"
+  case "$http_code" in
+    400) echo "ok" ;;
+    404) echo "missing" ;;
+    *) echo "unknown" ;;
+  esac
 }
 
 forge_trigger_role() {

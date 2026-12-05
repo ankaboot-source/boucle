@@ -597,9 +597,14 @@ forge_reaction_canonical() {
 #   "skipped" — the forge has no separate trigger token concept (GitHub
 #               dispatches use the bot PAT; the forge_trigger_role WARN
 #               covers that failure mode)
-#   "unknown" — API failure or redacted token list (fail open, no alarm)
-#   (GitLab: GET /projects/:id/triggers, exact token match; the comparison
-#    only reports "missing" when the list looks unredacted — see comment.
+#   "unknown" — the check could not conclude: API failure, or an answer
+#               that proves neither validity nor absence (fail open, no
+#               alarm)
+#   (GitLab: GET /projects/:id/triggers, exact token match. "missing" is
+#    reported only when the listing carries no shortened token and still
+#    lacks ours; a listing with shortened entries (GitLab shows a token in
+#    full only to the user who created it) is settled by a non-destructive
+#    probe of the token — see bin/forge/gitlab.sh.
 #    GitHub: stub returning "skipped".)
 
 # ── Contract: attachment upload (triage visual preview, deliverables) ────

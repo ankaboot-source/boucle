@@ -1949,12 +1949,32 @@ rather than bandaging another instance.
   it embeds a `<!-- boucle:recurring v=1 refs=N,M -->` marker (optional
   `## Recurring theme` section). Absent marker = not recurring.
 - **CI** applies the `boucle:recurring` label — a **context tag** that
-  survives state transitions (`set_boucle_label` preserves it).
+  survives state transitions (`set_boucle_label` preserves it). CI drops
+  a ref equal to the issue the marker is read for: a self-reference is
+  not a prior issue, and an all-self-reference marker flags nothing.
 - **Worker** receives the prior issues' summaries and diagonalizes toward
   the root cause.
 
 Invariants: non-blocking (never gates/defers), survives transitions,
 fail-open (absent marker is harmless).
+
+## Doctor trigger health
+
+On GitLab the webhook and every chained role transition authenticate with
+the pipeline trigger token (`BOUCLE_TRIGGER_TOKEN`). A deleted token
+silences the loop, so the doctor verifies it on every pass
+(`forge_trigger_token_status`, surfaced by `boucle_trigger_health`).
+
+- **Exact match** against the project's trigger listing is the only
+  proof of validity: it wins whenever the listing shows our token.
+- **The listing is per user.** GitLab displays a trigger token in full only
+  for the user who created it and shortens every other entry. Only a
+  listing with NO shortened entry can prove the token is missing.
+- **Otherwise the doctor probes the token itself** with a trigger request
+  for a ref that has no commit: HTTP 400 means the token is valid and
+  nothing was created, HTTP 404 means it is missing, anything else is
+  reported as unknown. Never conclude from a partly shortened listing.
+- GitHub has no separate trigger token: the check reports `skipped`.
 
 ## Base-control CI (pre-existing failure detection)
 
