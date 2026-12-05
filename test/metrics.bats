@@ -1400,8 +1400,10 @@ digest_liveness_run() {
 @test "digest: heartbeats move the last-row signal but never count as evidence" {
   # The blackout this issue comes from: three consecutive windows with closed
   # issues and no metrics row. A heartbeat makes the branch demonstrably alive;
-  # it MUST NOT make the window look measured. The machine marker is the
-  # escalation — a WARNING the agent may cite is not actionable by any CI step.
+  # it MUST NOT make the window look measured. It DOES move the diagnosis from
+  # `unwired` to `wired-mid-window` (the push path works, the hook landed after
+  # these terminals) — still one blackout, still zero coverage, and the stage
+  # watches one more window instead of paging a human for a fixed defect.
   lib
   WORK="$TMP/liveness-heartbeat"
   digest_liveness_setup "$WORK" \
@@ -1409,9 +1411,12 @@ digest_liveness_run() {
 {"schema":1,"timestamp":"2026-10-02T09:00:00Z","event":"heartbeat","source":"dispatch"}' ""
   run digest_liveness_run "$WORK" "$TMP/heartbeat.md"
   assert_success
-  assert_output --partial "metrics_blackout=never-populated"
+  assert_output --partial "metrics_blackout=wired-mid-window"
+  refute_output --partial "metrics_blackout=never-populated"
   run cat "$TMP/heartbeat.md"
   assert_output --partial "WARNING: metrics blackout"
+  assert_output --partial "wired-mid-window — the terminal publish hook is defined at the synced engine tip"
+  refute_output --partial "unwired —"
   assert_output --partial "metrics rows: 0 in window, 0 on branch"
   assert_output --partial "heartbeats: 2 on branch"
   assert_output --partial "last metrics row: 2026-10-02T09:00:00Z"

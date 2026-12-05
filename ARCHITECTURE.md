@@ -386,10 +386,14 @@ review applies.
 The window digest cross-checks its own completeness. A window that closes
 issues with zero issue rows raises `WARNING: metrics blackout`; when the
 branch has never carried an issue row, the stage also prints
-`metrics_blackout=<cause>` and exits non-zero after its bookkeeping. That is
-the one deliberate red exit in an otherwise fail-open stage: a measurement
-layer that was never wired is not a transient to retry, and a digest warning
-nobody reads leaves every following window equally blind.
+`metrics_blackout=<cause>` and exits non-zero after its bookkeeping. The one
+exception is `wired-mid-window`: the terminal hook is present at the synced
+engine tip but landed after every terminal transition in the window, so the
+stage watches one more window and exits 0 rather than paging a human for a
+defect already fixed in code. That red exit is the one deliberate exception in
+an otherwise fail-open stage: a measurement layer that was never wired is not
+a transient to retry, and a digest warning nobody reads leaves every following
+window equally blind.
 
 The consumer-visible trace is one local report issue per run (label
 `boucle:retro`, never dispatched, mirror of `boucle:board`); the next retro
