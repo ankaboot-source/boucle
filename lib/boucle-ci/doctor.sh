@@ -89,6 +89,7 @@ doctor_metrics_reconcile_closed() {
     # the loop still owns the close and its terminal hook will publish — a
     # synthesized row now would shadow the real one. The terminal labels
     # (done/human) stay collectable: a missing row there is a failed publish.
+    # Keep this label set in sync with boucle_metrics_close_collectable.
     | select(
         (.labels // [] | map(if type == "object" then (.name // "") else tostring end)) as $l
         | (["boucle:report", "boucle:retro", "boucle:board",
