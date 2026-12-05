@@ -1266,6 +1266,20 @@ doctor:
   # doctor run overlaps with the next schedule and consumes 2+ slots,
   # starving webhook-triggered dispatch/triage pipelines.
   resource_group: boucle-doctor
+  # DAG root (#266): `needs: []` detaches the doctor from stage ordering, so a
+  # FAILING consumer job in an earlier stage can no longer leave it in
+  # `created` forever. Without it, the doctor was gated by `stage: verify`
+  # alone: one unrelated consumer job failing without `allow_failure: true`
+  # blocked every later stage, the doctor never ran, and the engine's
+  # self-update, orphan recovery and diagnostics froze silently (the pipeline
+  # overall status was not `failed`, so nothing alerted). It consumes no
+  # artifact from an earlier stage — its script (`boucle-ci doctor`) only
+  # makes forge API calls, and its own cache lives under $BOUCLE_STATE_CACHE /
+  # $HOME, never in another job's artifacts. Concurrency: the doctor's rules
+  # restrict it to `CI_PIPELINE_SOURCE == "schedule"` pipelines, where no role
+  # job is included (they all require a trigger source), and
+  # `resource_group: boucle-doctor` still serialises consecutive doctor runs.
+  needs: []
   rules:
     - if: $BOUCLE_ENABLED != "true"
       when: never
