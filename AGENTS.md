@@ -368,7 +368,10 @@ and `✅` (DO) keys. The YAML format enables automated validation
 1. The worker runs the four-point admission test above and states on stdout
    which tests the new lesson passes.
 2. The worker adds the entry to LESSONS.yml with the next available number
-   (or reuses a pruned/merged gap only if the class is identical).
+   (or reuses a pruned/merged gap only if the class is identical). Re-check
+   that next free number against `origin`'s default branch immediately before
+   committing — two lanes racing is the observed cause of duplicates.
+   Duplicate top-level numbers fail `bin/check-lessons` (and therefore CI).
 3. The reviewer verifies the admission test passes and the format is correct.
 4. `bin/check-lessons` (CI gate) validates: format (title + ❌ + ✅), no
    `Context:` narratives, no SHA/issue/line numbers, sequential numbering,
