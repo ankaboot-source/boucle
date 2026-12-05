@@ -7,7 +7,9 @@ Validates:
   1. Format: every lesson has title + ❌ + ✅, OR pruned: true, OR merged_into: N
   2. No forbidden content: issue numbers (#NN as "issue #NN"), MR numbers (!NN),
      SHAs (40+ hex chars), line numbers ("line NN"), Context: keys
-  3. Sequential numbering: no duplicate keys, gaps allowed (pruned/merged)
+  3. Sequential numbering: no duplicate mapping keys anywhere (a repeated
+     top-level number is a hard error, not a warning), gaps allowed
+     (pruned/merged)
   4. Cross-references: "lesson #N" in text → N exists as a key
   5. Duplicate detection: tokenize ❌/✅ text, compute Jaccard similarity,
      flag pairs > 0.6 overlap (potential duplicates)
@@ -48,13 +50,65 @@ FORBIDDEN_PATTERNS = [
 LESSON_REF_RE = re.compile(r'lesson\s+#(\d+)')
 
 
+class _DuplicateKeyLoader(yaml.SafeLoader):
+    """SafeLoader that records duplicate mapping keys instead of last-wins.
+
+    PyYAML silently resolves a repeated mapping key (the last one wins), so a
+    lesson appended under an existing top-level number would otherwise vanish
+    from every downstream check. Recording the collisions here is independent
+    of that behaviour. Key nodes are constructed before the map is built, so
+    YAML coercion collisions (``140`` vs ``1_4_0``) are caught too, and a
+    duplicate nested inside one lesson entry is caught at the same cost.
+    """
+
+    def __init__(self, stream):
+        super().__init__(stream)
+        self.duplicate_keys = []  # [(key, 1-based line of the repeat), ...]
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            try:
+                if key in seen:
+                    self.duplicate_keys.append(
+                        (key, key_node.start_mark.line + 1))
+                else:
+                    seen.add(key)
+            except TypeError:
+                # Unhashable key (a mapping/sequence) — let PyYAML report it.
+                continue
+        return super().construct_mapping(node, deep=deep)
+
+
 def load_lessons(path):
     with open(path) as f:
-        data = yaml.safe_load(f)
+        loader = _DuplicateKeyLoader(f)
+        try:
+            data = loader.get_single_data()
+        finally:
+            loader.dispose()
+        duplicates = loader.duplicate_keys
     if not isinstance(data, dict):
         print(f'ERROR: {path} is not a YAML mapping (expected numbered lessons)')
         sys.exit(1)
-    return data
+    return data, duplicates
+
+
+def duplicate_key_errors(path, duplicates):
+    """Hard errors for keys the YAML loader silently collapsed.
+
+    Distinct from check_duplicates()'s keyword-overlap *warnings*: a repeated
+    mapping key drops an entry entirely, so it is always an error.
+    """
+    errors = []
+    for key, line in duplicates:
+        errors.append(
+            f'{path}: duplicate key "{key}" at line {line} '
+            f'(mapping keys must be unique; the YAML loader silently keeps '
+            f'the last, dropping the earlier entry)'
+        )
+    return errors
 
 
 def tokenize(text):
@@ -315,10 +369,12 @@ def main():
                              '(a consumer file checked against the engine\'s)')
     args = parser.parse_args()
 
-    lessons = load_lessons(args.path)
+    lessons, duplicate_keys = load_lessons(args.path)
 
     all_errors = []
     all_warnings = []
+
+    all_errors.extend(duplicate_key_errors(args.path, duplicate_keys))
 
     errors = check_format(lessons)
     all_errors.extend(errors)
@@ -347,8 +403,11 @@ def main():
             print(f'ERROR: --against file not found: {args.against}',
                   file=sys.stderr)
             sys.exit(1)
+        other_lessons, other_duplicate_keys = load_lessons(args.against)
+        all_errors.extend(
+            duplicate_key_errors(args.against, other_duplicate_keys))
         warnings = check_cross_file_duplicates(
-            lessons, load_lessons(args.against), args.against)
+            lessons, other_lessons, args.against)
         all_warnings.extend(warnings)
 
     # Report
