@@ -602,18 +602,32 @@ forge_reaction_canonical() {
 #    only reports "missing" when the list looks unredacted — see comment.
 #    GitHub: stub returning "skipped".)
 
-# ── Contract: attachment upload (triage visual preview) ──────────────────
+# ── Contract: attachment upload (triage visual preview, deliverables) ────
 #
-# forge_attachment_upload <iid> <file_path> <filename>
-#   Upload a file to the issue. Returns the embeddable URL/path on stdout,
-#   empty on failure.
-#   (GitLab: POST /projects/:id/uploads; GitHub: no upload API — returns
-#   empty, callers must handle gracefully.)
+# forge_attachment_upload <iid> <file_path> <filename> [embed|full]
+#   Upload a file to the issue. Returns a URL/path on stdout, empty on
+#   failure. The optional 4th argument selects the URL shape:
+#   - "embed" (default): the ONLY shape safe to put inside note/MR markdown
+#     (![alt](<path>)). GitLab: relative /uploads/<secret>/<file> — Banzai
+#     rewrites it to the canonical ID-based route at render time. NEVER
+#     embed the "full" shape in a note: with a project GFM context Banzai
+#     resolves /-/... against the repo root and produces a broken
+#     <project>/-/blob/<branch>/-/project/... link.
+#   - "full": the canonical root-relative path — the ONLY shape that works
+#     as an absolute clickable URL (prefix https://<host>). GitLab:
+#     /-/project/<id>/uploads/<secret>/<file>. NEVER build an absolute URL
+#     from the "embed" shape: since GitLab 19 (ID-based upload paths) the
+#     legacy <project>/uploads/<secret>/<file> route answers 404 for new
+#     uploads — a 404 invisible to unauthenticated probes (302 → sign-in)
+#     and to the API download route (200, different endpoint).
+#   (GitLab: POST /projects/:id/uploads, shapes from .url/.full_path;
+#   GitHub: uploads.github.com user-attachments API — the asset URL is
+#   absolute and canonical, identical in both modes.)
 #
 # The backend file (e.g. bin/forge/gitlab.sh) MUST define every function
-# listed above. If a backend does not support a feature (e.g. GitHub has
-# no project-level uploads API), it MUST define a stub that returns a
-# safe default (empty stdout, return 0) and logs a warning to stderr.
+# listed above. If a backend does not support a feature, it MUST define a
+# stub that returns a safe default (empty stdout, return 0) and logs a
+# warning to stderr.
 #
 # Backends MUST NOT:
 #   - Source lib/boucle.sh (circular dependency).

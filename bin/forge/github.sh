@@ -499,6 +499,11 @@ forge_attachment_upload() {
   # attachments. Requires push access to the repo (the bot PAT has `repo`
   # scope). Fail-open: any error → return 0 with no output → caller posts
   # fallback note, never blocks the loop.
+  #
+  # 4th arg ([embed|full], see the common.sh contract) is accepted and
+  # ignored: the GitHub asset URL (https://github.com/user-attachments/
+  # assets/<uuid>) is absolute and canonical in both modes — there is no
+  # legacy/ID-based route split like GitLab's.
   local iid="$1" file_path="$2" filename="$3"
   [ -z "$file_path" ] || [ ! -s "$file_path" ] && return 0
   [ -z "$filename" ] && filename="$(basename "$file_path")"
