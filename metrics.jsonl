@@ -45,3 +45,4 @@ x
 {"schema":1,"timestamp":"2026-12-04T23:22:06Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"catchup"}
 {"schema":1,"timestamp":"2026-12-05T01:29:28Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"doctor"}
 {"schema":1,"timestamp":"2026-12-05T07:30:53Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"dispatch"}
+{"schema":1,"timestamp":"2026-12-05T07:30:55Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"doctor-opportunistic"}
