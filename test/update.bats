@@ -919,6 +919,39 @@ setup() {
   unset -f git
 }
 
+@test "push_update prefers BOUCLE_DEFAULT_BRANCH over CI_DEFAULT_BRANCH when both are set" {
+  # The harness scrub removes CI_DEFAULT_BRANCH, so the two variables never
+  # coexisted in the suite and the ${BOUCLE_DEFAULT_BRANCH:-${CI_DEFAULT_BRANCH:-}}
+  # precedence was never exercised with both present. A GitLab runner exports
+  # CI_DEFAULT_BRANCH in every job; when the pipeline also derived
+  # BOUCLE_DEFAULT_BRANCH explicitly, that value MUST win — otherwise the
+  # refspec silently retargets to the runner's branch and the push lands on
+  # the wrong trunk. The journal records every git invocation in order so the
+  # resolution path is observable, not just its result.
+  local journal="$BATS_TEST_TMPDIR/push-precedence.log"
+  git() {
+    printf '%s\n' "$*" >> "$journal"
+    case "$1" in
+      push) return 0 ;;
+    esac
+    return 1 # origin/HEAD must never be needed when an explicit branch is set
+  }
+  export -f git
+  export BOUCLE_DEFAULT_BRANCH="engine-branch"
+  export CI_DEFAULT_BRANCH="ci-runner-branch"
+  run push_update
+  assert_success
+  # BOUCLE_DEFAULT_BRANCH wins: the refspec names the engine branch, not the
+  # ambient CI value.
+  assert_equal "push origin HEAD:refs/heads/engine-branch" "$(grep '^push ' "$journal")"
+  # The fallback path was not taken — precedence resolved without consulting
+  # origin/HEAD.
+  ! grep -q '^symbolic-ref ' "$journal" \
+    || fail "origin/HEAD was consulted despite BOUCLE_DEFAULT_BRANCH and CI_DEFAULT_BRANCH both being set"
+  unset BOUCLE_DEFAULT_BRANCH CI_DEFAULT_BRANCH
+  unset -f git
+}
+
 @test "push_update refuses a bare HEAD push and names BOUCLE_DEFAULT_BRANCH when no branch resolves" {
   # A bare `HEAD` refspec is refused by git on EVERY run ("The destination you
   # provided is not a full refname"), so attempting it only hides the broken
@@ -957,6 +990,24 @@ setup() {
   [ -n "$update_line" ] || fail "bin/update invocation not found in .gitlab-ci.yml"
   [ "$export_line" -lt "$update_line" ] \
     || fail "BOUCLE_DEFAULT_BRANCH export (line $export_line) must precede bin/update (line $update_line)"
+}
+
+@test "harness: Makefile test target and scripts/test.sh scrub CI_DEFAULT_BRANCH" {
+  # push_update builds its refspec from ${CI_DEFAULT_BRANCH:-} when
+  # BOUCLE_DEFAULT_BRANCH is absent, so an ambient value on a GitLab runner
+  # silently retargets every fallback test that expects the default branch.
+  # Both harness entry points scrub it; this static guard keeps the scrub from
+  # silently rotting — same shape as the .gitlab-ci.yml ordering guard above.
+  local mk_line sh_line
+  # Makefile: the variable is listed in the same `for ... do unset` loop.
+  mk_line=$(grep -nE '^[[:space:]]*CI_DEFAULT_BRANCH;[[:space:]]*do[[:space:]]*unset' Makefile \
+    | head -n 1 | cut -d: -f1)
+  [ -n "$mk_line" ] || fail "Makefile test target no longer unsets CI_DEFAULT_BRANCH"
+  # scripts/test.sh: the variable is a list entry whose loop body unsets it.
+  sh_line=$(grep -nE '^[[:space:]]*CI_DEFAULT_BRANCH;' scripts/test.sh | head -n 1 | cut -d: -f1)
+  [ -n "$sh_line" ] || fail "scripts/test.sh no longer lists CI_DEFAULT_BRANCH in its scrub"
+  sed -n "$((sh_line + 1))p" scripts/test.sh | grep -q 'unset' \
+    || fail "scripts/test.sh lists CI_DEFAULT_BRANCH but the loop body does not unset it (line $sh_line)"
 }
 
 # ── publish_engine_sync (marker after publish, issue #260) ────────────

@@ -78,6 +78,9 @@ fix:
 # Forge-identity guard: CI exports the checkout's own identity
 # (GITHUB_REPOSITORY, CI_PROJECT_*), which inverts any "this is a consumer"
 # assertion in CI while it stays green locally. Scrubbed for the same reason.
+# CI_DEFAULT_BRANCH too: push_update reads it to build the engine-sync refspec
+# (#263), so an ambient value would rewrite the refspec the fallback tests
+# expect whenever the suite runs on a GitLab runner.
 test:
 	@command -v $(BATS) >/dev/null 2>&1 || { echo "ERROR: bats not installed (brew install bats-core)"; exit 1; }
 	@for _v in $$(env | grep -oE '^BOUCLE_[A-Z0-9_]+'); do unset $$_v; done; \
@@ -85,7 +88,8 @@ test:
 	GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_QUARANTINE_PATH; do unset $$_v; done; \
 	for _v in $$(env | grep -oE '^GIT_PUSH_OPTION_[A-Z0-9_]+'); do unset $$_v; done; \
 	for _v in GITHUB_REPOSITORY GITHUB_SERVER_URL GITHUB_API_URL \
-	CI_PROJECT_ID CI_PROJECT_NAME CI_PROJECT_PATH CI_REPOSITORY_URL; do unset $$_v; done; \
+	CI_PROJECT_ID CI_PROJECT_NAME CI_PROJECT_PATH CI_REPOSITORY_URL \
+	CI_DEFAULT_BRANCH; do unset $$_v; done; \
 	LC_ALL=C LC_NUMERIC=C $(BATS) --formatter tap test/
 
 # Install pre-commit hooks (prek preferred, falls back to pre-commit).
