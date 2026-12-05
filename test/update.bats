@@ -560,17 +560,20 @@ setup() {
 }
 
 @test "push_update succeeds quietly when the push lands" {
+  export BOUCLE_DEFAULT_BRANCH="main"
   git() { echo "Everything up-to-date"; return 0; }
   export -f git
   run push_update
   assert_success
   refute_output --partial "push failed"
+  unset BOUCLE_DEFAULT_BRANCH
   unset -f git
 }
 
 @test "push_update reports the reason the push was rejected" {
   # Regression: the push was `git push 2> /dev/null`, so a consumer frozen on
   # an old engine was indistinguishable from an up-to-date one.
+  export BOUCLE_DEFAULT_BRANCH="main"
   git() {
     echo "remote: Permission to acme/site.git denied to up-bot." >&2
     echo "fatal: unable to access 'https://github.com/acme/site.git/': 403" >&2
@@ -582,12 +585,14 @@ setup() {
   assert_output --partial "push failed"
   assert_output --partial "denied to up-bot"
   assert_output --partial "403"
+  unset BOUCLE_DEFAULT_BRANCH
   unset -f git
 }
 
 @test "push_update redacts the credential git echoes back in its error" {
   # configure_git_push puts the PAT in the remote URL and git quotes that URL
   # back on failure. Surfacing the error is only safe because it is redacted.
+  export BOUCLE_DEFAULT_BRANCH="main"
   git() {
     echo "fatal: unable to access 'https://up-bot:ghp_supersecret@github.com/acme/site.git/': 403" >&2
     return 128
@@ -597,6 +602,7 @@ setup() {
   assert_failure
   refute_output --partial "ghp_supersecret"
   assert_output --partial "https://***@github.com/acme/site.git"
+  unset BOUCLE_DEFAULT_BRANCH
   unset -f git
 }
 
@@ -652,9 +658,17 @@ setup() {
 
 @test "push_update does not abort when BOUCLE_DEFAULT_BRANCH is unset (set -u)" {
   # bin/update runs under `set -u`; the protected-branch branch must not be
-  # the thing that crashes the diagnostic it exists to print.
+  # the thing that crashes the diagnostic it exists to print. origin/HEAD
+  # resolves here so the push (and its rejection) is actually reached.
   unset BOUCLE_DEFAULT_BRANCH
-  git() { echo "remote: error: GH006: Protected branch update failed." >&2; return 1; }
+  unset CI_DEFAULT_BRANCH
+  git() {
+    case "$1" in
+      symbolic-ref) echo "origin/main"; return 0 ;;
+    esac
+    echo "remote: error: GH006: Protected branch update failed." >&2
+    return 1
+  }
   export -f git
   run push_update
   assert_failure
@@ -719,6 +733,7 @@ setup() {
 @test "push_update allows a GitHub PAT whose scopes include workflow" {
   BOUCLE_FORGE=github
   BOUCLE_TOKEN="pat-secret"
+  export BOUCLE_DEFAULT_BRANCH="main"
   tmp=$(mktemp -d)
   git() {
     case "$*" in
@@ -735,6 +750,7 @@ setup() {
   run push_update
   assert_success
   assert [ -f "$tmp/pushed" ]
+  unset BOUCLE_DEFAULT_BRANCH
   unset -f git curl
   rm -rf "$tmp"
 }
@@ -745,6 +761,7 @@ setup() {
   # working self-update red.
   BOUCLE_FORGE=github
   BOUCLE_TOKEN="pat-secret"
+  export BOUCLE_DEFAULT_BRANCH="main"
   tmp=$(mktemp -d)
   git() {
     case "$*" in
@@ -761,6 +778,7 @@ setup() {
   run push_update
   assert_success
   assert [ -f "$tmp/pushed" ]
+  unset BOUCLE_DEFAULT_BRANCH
   unset -f git curl
   rm -rf "$tmp"
 }
@@ -865,10 +883,80 @@ setup() {
   }
   export -f git
   unset BOUCLE_DEFAULT_BRANCH
+  unset CI_DEFAULT_BRANCH
   run push_update
   assert_success
   assert_equal "origin HEAD:refs/heads/trunk" "$(tail -n 1 "$log")"
   unset -f git
+}
+
+@test "push_update resolves CI_DEFAULT_BRANCH when BOUCLE_DEFAULT_BRANCH is unset and origin/HEAD is absent" {
+  # The self-update runs before .gitlab-ci.yml derives BOUCLE_DEFAULT_BRANCH
+  # from CI_DEFAULT_BRANCH, in a detached CI checkout with no origin/HEAD.
+  # Before the fix, both were empty, the push spec was a bare `HEAD`, and git
+  # refused every self-update push ("not a full refname") — consumers froze
+  # on stale engine content while the version marker advanced. CI_DEFAULT_BRANCH
+  # is always set by the forge and MUST be consulted before giving up.
+  local log="$BATS_TEST_TMPDIR/push-ci-default.log"
+  git() {
+    case "$1" in
+      symbolic-ref) return 1 ;; # detached CI checkout: refs/remotes/origin/HEAD absent
+      push)
+        shift
+        printf '%s\n' "$*" >> "$log"
+        return 0
+        ;;
+    esac
+    return 1
+  }
+  export -f git
+  unset BOUCLE_DEFAULT_BRANCH
+  export CI_DEFAULT_BRANCH="main"
+  run push_update
+  assert_success
+  assert_equal "origin HEAD:refs/heads/main" "$(tail -n 1 "$log")"
+  unset CI_DEFAULT_BRANCH
+  unset -f git
+}
+
+@test "push_update refuses a bare HEAD push and names BOUCLE_DEFAULT_BRANCH when no branch resolves" {
+  # A bare `HEAD` refspec is refused by git on EVERY run ("The destination you
+  # provided is not a full refname"), so attempting it only hides the broken
+  # configuration. Fail loudly before the push, naming the variable to set.
+  local log="$BATS_TEST_TMPDIR/push-unresolved.log"
+  git() {
+    case "$1" in
+      push)
+        printf '%s\n' "$*" >> "$log"
+        return 0
+        ;;
+    esac
+    return 1 # symbolic-ref fails too: no origin/HEAD in a CI checkout
+  }
+  export -f git
+  unset BOUCLE_DEFAULT_BRANCH
+  unset CI_DEFAULT_BRANCH
+  run push_update
+  assert_failure
+  assert_output --partial "cannot resolve the default branch"
+  assert_output --partial "BOUCLE_DEFAULT_BRANCH"
+  assert_output --partial "not a full refname"
+  [ ! -e "$log" ] || fail "push was attempted with an unresolved branch: $(cat "$log")"
+  unset -f git
+}
+
+@test "ci: .gitlab-ci.yml exports BOUCLE_DEFAULT_BRANCH BEFORE invoking bin/update" {
+  # bin/update's push_update resolves its push target from BOUCLE_DEFAULT_BRANCH.
+  # Exported later (or not at all), it fell back to origin/HEAD — absent in a CI
+  # checkout — and pushed a bare HEAD refspec git refuses. The ordering IS the
+  # fix: the export must precede the self-update invocation.
+  local export_line update_line
+  export_line=$(grep -nE '^[[:space:]]*export BOUCLE_DEFAULT_BRANCH=' .gitlab-ci.yml | head -n 1 | cut -d: -f1)
+  update_line=$(grep -nF 'bash "$BOUCLE_HOME/bin/update"' .gitlab-ci.yml | head -n 1 | cut -d: -f1)
+  [ -n "$export_line" ] || fail "BOUCLE_DEFAULT_BRANCH export not found in .gitlab-ci.yml"
+  [ -n "$update_line" ] || fail "bin/update invocation not found in .gitlab-ci.yml"
+  [ "$export_line" -lt "$update_line" ] \
+    || fail "BOUCLE_DEFAULT_BRANCH export (line $export_line) must precede bin/update (line $update_line)"
 }
 
 # ── publish_engine_sync (marker after publish, issue #260) ────────────

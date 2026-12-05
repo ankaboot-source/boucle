@@ -495,6 +495,18 @@ default:
       # the yaml default above is a placeholder that consumers are expected
       # to override, but nothing guarantees it until lib/boucle-ci.sh loads.
       export BOUCLE_FORGE_HOST="${CI_SERVER_HOST:-${BOUCLE_FORGE_HOST:-gitlab.example.com}}"
+      # BOUCLE_DEFAULT_BRANCH MUST be exported BEFORE bin/update too:
+      # push_update resolves its explicit push refspec from it. Unset, the
+      # script falls back to `git symbolic-ref refs/remotes/origin/HEAD` —
+      # which a CI checkout does not have (detached HEAD, no origin/HEAD),
+      # leaving a bare `HEAD` refspec that git refuses with "The destination
+      # you provided is not a full refname". Every self-update push then
+      # failed while the version bookkeeping ran on, freezing consumers on
+      # stale engine content (the #260 freeze class, different root cause).
+      # GitLab never sets this variable: resolve it from the native
+      # CI_DEFAULT_BRANCH (fallback master). chain_to_role/forge_trigger_role
+      # below read the same value.
+      export BOUCLE_DEFAULT_BRANCH="${BOUCLE_DEFAULT_BRANCH:-${CI_DEFAULT_BRANCH:-master}}"
       if [ "${BOUCLE_UPDATE_DISABLE:-false}" != "true" ] \
          && [ "$BOUCLE_HOME" != "$CI_PROJECT_DIR" ] \
          && [ "${BOUCLE_PIPELINE_SOURCE:-}" != "push" ] \
@@ -512,10 +524,10 @@ default:
       # ── Forge abstraction (MUST precede lib/boucle.sh — it calls forge_*) ──
       source "$BOUCLE_HOME/bin/forge/common.sh"
       forge_init
-      # chain_to_role/forge_trigger_role rely on BOUCLE_DEFAULT_BRANCH — never
-      # set by GitLab; resolve from the native CI_DEFAULT_BRANCH (fallback
-      # master) so triggers target the real default branch, not "main".
-      export BOUCLE_DEFAULT_BRANCH="${BOUCLE_DEFAULT_BRANCH:-${CI_DEFAULT_BRANCH:-master}}"
+      # BOUCLE_DEFAULT_BRANCH is exported ABOVE, before the self-update:
+      # bin/update's push_update reads it (see that export's comment), and
+      # chain_to_role/forge_trigger_role inherit the same value here. Do not
+      # re-export it below bin/update — the ordering is the fix.
       # BOUCLE_PROJECT_ID is normalized by lib/boucle-ci.sh for bin/boucle-ci
       # jobs; INLINE jobs (merger, doctor, ...) must get it here too, or the
       # forge_* triggers/notes POST to an empty project id (silently dropped
