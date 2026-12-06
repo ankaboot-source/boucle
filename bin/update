@@ -557,22 +557,24 @@ propagate_consumer_root_files() {
         # Exactly what the last propagation wrote: fast no-op.
         ;;
       local-edits | legacy-diverged)
-        local backup dest_lines delta dlines dbytes
+        local backup changed delta dbytes
         if ! backup=$(propagation_backup "$f"); then
           echo "[boucle] WARN: could not back up root $f — leaving it untouched" >&2
           continue
         fi
-        dest_lines=$(_propagation_body "$f" | wc -l | tr -d '[:space:]')
+        # Report the lines ACTUALLY replaced, not the consumer file's total
+        # size: the same figure feeds the WARN and the commit message so the
+        # log and `git log` can never disagree (#283).
+        changed=$(propagation_changed_lines "$ENGINE_DIR/$f" "$f") || changed="?"
         delta=$(propagation_delta "$ENGINE_DIR/$f" "$f") || delta="? ?"
-        dlines="${delta%% *}"
         dbytes="${delta##* }"
-        echo "[boucle] WARN: root $f has local edits ($dlines lines, $dbytes bytes vs the engine copy) — re-propagating; the previous content is preserved at $backup" >&2
+        echo "[boucle] WARN: root $f has local edits ($changed lines changed, $dbytes bytes vs the engine copy) — re-propagating; the previous content is preserved at $backup" >&2
         if ! propagation_write "$ENGINE_DIR/$f" "$f" "$version"; then
           echo "[boucle] WARN: could not re-propagate root $f — the backup at $backup holds the previous content" >&2
           continue
         fi
         propagated="$propagated $f $backup"
-        printf '%s %s %s %s\n' "$f" "$state" "$dest_lines" "$backup" >> "$report"
+        printf '%s %s %s %s\n' "$f" "$state" "$changed" "$backup" >> "$report"
         ;;
       absent | engine-update | legacy-clean)
         if ! propagation_write "$ENGINE_DIR/$f" "$f" "$version"; then
@@ -832,6 +834,11 @@ publish_engine_sync() {
 
 main() {
   local dry_run=false mode current upstream add_paths
+
+  # Clear any propagation report left by a killed run BEFORE any propagation.
+  # The commit paths read this file to name what they overwrote (#283); a stale
+  # one would decorate an unrelated later commit with a false claim.
+  rm -f "$(propagation_report_file)"
 
   # Self-update guard: never push from a push-source pipeline. A push
   # triggers a new pipeline on the default branch; if bin/update pushes
