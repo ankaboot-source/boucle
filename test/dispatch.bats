@@ -1556,3 +1556,76 @@ extract_empty_body_guard() {
   [ -n "$sys_line" ] && [ -n "$empty_line" ] && [ -n "$cmd_line" ]
   [ "$sys_line" -lt "$empty_line" ] && [ "$empty_line" -lt "$cmd_line" ]
 }
+
+# ── MR-note source branch: a missing payload field must not kill dispatch ─
+# #285: `MR_NOTE_SOURCE_BRANCH` was assigned only in the GitHub normalisation
+# arm and, conditionally, on the GitLab path. A GitLab note payload carrying
+# .merge_request.iid without .merge_request.source_branch left it UNset, and
+# the skip log's bare `$MR_NOTE_SOURCE_BRANCH` died on "unbound variable"
+# under `set -u` — a clean "not a boucle branch, skipping" became a dead
+# dispatch job that lost every event in the delivery. These run
+# boucle_ci_dispatch end to end with the forge layer stubbed, so the real
+# routing (not a grep of its shape) is exercised.
+
+run_dispatch_note_payload() {
+  local json="$1"
+  local dir="$BATS_TEST_TMPDIR/dispatch-note"
+  mkdir -p "$dir"
+  printf '%s' "$json" > "$dir/payload.json"
+  rm -f "$dir/.boucle-noop" "$dir/.boucle-issue"
+  (
+    cd "$dir" || return 1
+    env -i \
+      PATH="$PATH" \
+      BOUCLE_HOME="$BOUCLE_HOME" \
+      BOUCLE_FORGE=gitlab \
+      BOUCLE_TRIGGER_PAYLOAD="$dir/payload.json" \
+      bash -c '
+        set -euo pipefail
+        source "$BOUCLE_HOME/bin/forge/common.sh"
+        source "$BOUCLE_HOME/lib/boucle.sh"
+        source "$BOUCLE_HOME/lib/boucle-ci/dispatch.sh"
+        boucle_mono_user() { return 0; }
+        forge_issue_labels_get() { printf "\n"; }
+        forge_mr_notes() { printf "[]\n"; }
+        forge_issue_labels_set() { :; }
+        boucle_board_upsert() { :; }
+        chain_to_role() { printf "CHAIN %s %s\n" "$1" "$2"; }
+        boucle_ci_dispatch
+      '
+  )
+}
+
+@test "MR note: a GitLab payload with no .merge_request.source_branch skips without an unbound-variable crash (#285)" {
+  run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"please fix","noteable_type":"MergeRequest"},"merge_request":{"iid":7},"user":{"username":"alice"}}'
+  assert_success
+  refute_output --partial "unbound variable"
+  assert_output --partial "no source_branch in the payload"
+  [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
+}
+
+@test "MR note: an empty .merge_request.source_branch names the missing field, not a foreign branch (#285)" {
+  run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"please fix","noteable_type":"MergeRequest"},"merge_request":{"iid":7,"source_branch":""},"user":{"username":"alice"}}'
+  assert_success
+  assert_output --partial "no source_branch in the payload"
+  refute_output --partial "is not a boucle branch"
+  [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
+}
+
+@test "MR note: a non-boucle source_branch still logs the foreign-branch message (#285)" {
+  # The two messages must stay distinct: a present-but-foreign branch is a
+  # different operator problem from a missing payload field.
+  run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"please fix","noteable_type":"MergeRequest"},"merge_request":{"iid":7,"source_branch":"feature/foo"},"user":{"username":"alice"}}'
+  assert_success
+  assert_output --partial "source_branch 'feature/foo' is not a boucle branch"
+  refute_output --partial "no source_branch in the payload"
+  [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
+}
+
+@test "MR note: a boucle/<iid>-<slug> branch still re-triggers the worker (#285)" {
+  run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"please fix","noteable_type":"MergeRequest"},"merge_request":{"iid":7,"source_branch":"boucle/123-slug"},"user":{"username":"alice"}}'
+  assert_success
+  assert_output --partial "re-triggering worker with feedback"
+  assert_output --partial "CHAIN 123 worker"
+  [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
+}
