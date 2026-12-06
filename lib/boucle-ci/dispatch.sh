@@ -145,6 +145,34 @@ dispatch_human_actor() {
   [ "${1:-${ACTOR:-}}" != "${BOUCLE_BOT_USERNAME:-}" ]
 }
 
+# dispatch_human_note_work_exists <iid>
+#
+# Whether a worker run ever left a durable trace on issue <iid>: an MR whose
+# source branch is boucle/<iid>[-slug] in ANY state, a remote branch
+# boucle/<iid>[-slug], or a note carrying the worker state marker. Returns 0
+# when such a trace is found, 1 otherwise — INCLUDING when a forge lookup
+# fails or answers nothing. There is no durable "spec approved" marker (the
+# approval label is stripped by the next transition), so a worker trace is
+# the evidence that the spec gate was passed: on "no evidence" the caller
+# routes to triage, never to the worker.
+# shellcheck disable=SC2120
+dispatch_human_note_work_exists() {
+  local iid="$1" key="boucle/$1" state mr branches
+  for state in opened merged closed; do
+    mr=$(forge_mr_lookup_by_branch "$key" "$state" 2> /dev/null || true)
+    [ -n "$mr" ] && return 0
+  done
+  branches=$(forge_branch_list "$key" 2> /dev/null || true)
+  # Boundary matters: forge_branch_list filters by TEXT prefix, and
+  # "boucle/35" is a prefix of "boucle/359-slug".
+  if printf '%s\n' "$branches" | grep -qE "^boucle/${iid}(-|\$)"; then
+    return 0
+  fi
+  forge_issue_notes "$iid" 2> /dev/null \
+    | jq -e --arg marker "$BOUCLE_STATE_MARKER" \
+      'any(.[]; ((.body // "") | contains($marker)))' > /dev/null 2>&1
+}
+
 # dispatch_noop
 #
 # Exit 0 for a LEGITIMATE dispatch no-op (closed-issue guard, bot-event
@@ -1217,9 +1245,22 @@ boucle_ci_dispatch() {
     # boucle:human are silently ignored (the loop is paused, waiting for
     # a terminal action like MR approval or manual re-assignment). The
     # human expects their comment to be acted on, not ignored.
+    #
+    # But that only holds once a worker run happened. An issue also lands on
+    # boucle:human BEFORE any implementation: triage escalates there
+    # pre-implementation (size L, NEEDS-SPLIT without sub-issues, unreadable
+    # or incomplete spec, model failure), and an author can park an
+    # unapproved spec there by swapping boucle:spec-review for
+    # boucle:human. There, no spec was ever approved and "re-trigger the
+    # worker" makes it implement from the comment alone, with no triage and
+    # no spec gate. Route to TRIAGE unless the worker left a durable trace.
     # dispatch_human_actor handles mono-user mode.
     if [ "$OBJECT_KIND" = "note" ] && dispatch_human_actor; then
-      SHOULD_WORK=true
+      if dispatch_human_note_work_exists "$IID"; then
+        SHOULD_WORK=true
+      else
+        SHOULD_TRIAGE=true
+      fi
     fi
   elif echo "$LABELS" | grep -q "boucle:working"; then
     # Amend-in-flight (issue #2): a human comment on an issue at

@@ -62,6 +62,16 @@ human in the loop at decision points (spec validation, MR approval).
   issue-author / maintainer amendment mechanism as `boucle:spec-review`
   and `boucle:human`). Concurrency is serialized by
   `resource_group: boucle-issue-$BOUCLE_ISSUE`. See issue #2.
+- **Comment on an escalated issue** — a human comment on an issue at
+  `boucle:human` re-queues the worker ONLY when a worker run left a durable
+  trace: an MR on `boucle/<iid>[-slug]` in any state, that remote branch, or
+  a note carrying `<!-- boucle:state v=1 -->`. Without such a trace —
+  triage's own pre-implementation escalation, or an author parking an
+  unapproved spec at `boucle:human` — the comment re-triggers **triage**,
+  so an unapproved spec is never implemented from a comment alone. There is
+  no durable "spec approved" marker, so the absence of evidence routes to
+  triage, never to the worker. Re-assigning the bot remains the
+  unconditional re-queue. See issue #289.
 
 ## Do-Not-Disturb (DND)
 
