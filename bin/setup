@@ -734,7 +734,12 @@ ENGINE_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ENGINE_ROOT/bin/lib/root-doc-propagation.sh"
 # The marker names the install model where the doc is read. At a consumer the
 # engine lives under .boucle/ (submodule or copy-based); record that path.
-ENGINE_DIR="${ENGINE_DIR:-.boucle}"
+# DELIBERATELY a propagation-local name, not ENGINE_DIR: bin/setup is a
+# 100 KB entry point that sources the forge backend, engine-symlink.sh and
+# freeride.sh, and an ambient ENGINE_DIR (set by some other tool) must not
+# leak into the ownership marker. The lib's propagation_write takes the value
+# as an argument for exactly this reason.
+PROPAGATION_ENGINE_DIR=".boucle"
 # shellcheck disable=SC2206
 CHARTER_DOCS=(${BOUCLE_CONSUMER_ROOT_DOCS:-SKILL.md})
 echo "=== Engine-owned docs ==="
@@ -748,14 +753,26 @@ for doc in "${CHARTER_DOCS[@]}"; do
   elif [ "$DRY_RUN" = "true" ]; then
     echo "  [dry-run] propagate $doc from engine (engine-owned marker)"
   else
-    state=$(root_doc_drift_state "$ENGINE_ROOT/$doc" "$doc")
+    # Mirror bin/update: a classification failure (no sha256sum/shasum) must
+    # WARN and skip this doc, not fall through into an equally failing write
+    # and then claim success.
+    if ! state=$(root_doc_drift_state "$ENGINE_ROOT/$doc" "$doc"); then
+      echo "  WARN: cannot classify $doc (no sha256sum/shasum) — leaving it untouched" >&2
+      continue
+    fi
     case "$state" in
       local-edits | legacy-diverged)
-        backup=$(propagation_backup "$doc")
+        if ! backup=$(propagation_backup "$doc"); then
+          echo "  WARN: could not back up $doc — leaving it untouched" >&2
+          continue
+        fi
         echo "  WARN: $doc had local edits — the previous content is saved at $backup; re-propagating the engine copy" >&2
         ;;
     esac
-    propagation_write "$ENGINE_ROOT/$doc" "$doc" "${BOUCLE_VERSION:-setup}"
+    if ! propagation_write "$ENGINE_ROOT/$doc" "$doc" "${BOUCLE_VERSION:-setup}" "$PROPAGATION_ENGINE_DIR"; then
+      echo "  WARN: could not propagate $doc — leaving it untouched" >&2
+      continue
+    fi
     log_pass "$doc propagated from engine (engine-owned)"
   fi
 done

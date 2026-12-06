@@ -40,7 +40,19 @@ propagation_report_file() {
 # when neither exists — a silent empty hash would make every copy look
 # converged and turn the drift guard into a no-op.
 propagation_sha256() {
-  local file="$1"
+  local file="${1:-}"
+  # A missing file MUST fail here. sha256sum reports the error on stderr but
+  # still exits 0 through `| awk`, so without this guard callers that do not
+  # set pipefail (bin/doctor, the bats helpers) would read an EMPTY hash and
+  # classify a healthy copy as diverged — a needless backup and rewrite.
+  if [ -z "$file" ]; then
+    echo "[boucle] ERROR: propagation_sha256 requires a file argument (or - for stdin)" >&2
+    return 1
+  fi
+  if [ "$file" != "-" ] && [ ! -f "$file" ]; then
+    echo "[boucle] ERROR: propagation_sha256: no such file: $file" >&2
+    return 1
+  fi
   if command -v sha256sum > /dev/null 2>&1; then
     sha256sum "$file" | awk '{print $1}'
   elif command -v shasum > /dev/null 2>&1; then
@@ -63,14 +75,14 @@ _propagation_body() {
   fi
 }
 
-# propagation_marker <version> <body_sha> <file>
+# propagation_marker <version> <body_sha> <file> [engine_dir]
 # Prints the ONE-LINE header written as the first line of a propagated doc.
-# ENGINE_DIR names the install model (".boucle" for a consumer install). The
-# line records the sha256 of the engine body AND states the ownership where
-# the file is read.
+# The engine dir names the install model (".boucle" for a consumer install);
+# it defaults to ENGINE_DIR for bin/update but callers that must NOT depend on
+# an ambient ENGINE_DIR (bin/setup) pass it explicitly. The line records the
+# sha256 of the engine body AND states the ownership where the file is read.
 propagation_marker() {
-  local version="$1" body_sha="$2" file="$3"
-  local engine_dir="${ENGINE_DIR:-.boucle}"
+  local version="$1" body_sha="$2" file="$3" engine_dir="${4:-${ENGINE_DIR:-.boucle}}"
   printf '<!-- boucle:propagated v=1 engine=%s sha256=%s — ENGINE-OWNED: projected from %s/%s; edit upstream in ankaboot-source/boucle, bin/update overwrites local edits (a diverged copy is backed up first) -->\n' \
     "$version" "$body_sha" "$engine_dir" "$file"
 }
@@ -88,16 +100,22 @@ propagation_marker_read() {
   return 0
 }
 
-# propagation_write <engine_src> <dest> <version>
+# propagation_write <engine_src> <dest> <version> [engine_dir]
 # Atomically writes the marker line + the engine content, verbatim, to dest
 # (temp file in the same directory, then mv). Returns 1 when the sha cannot
-# be computed or the write fails.
+# be computed or the write fails. [engine_dir] is forwarded to
+# propagation_marker so a caller can avoid the ambient ENGINE_DIR.
 propagation_write() {
-  local engine_src="$1" dest="$2" version="$3" body_sha tmp
+  local engine_src="$1" dest="$2" version="$3" engine_dir="${4:-}"
+  local body_sha tmp
   body_sha=$(propagation_sha256 "$engine_src") || return 1
   tmp="${dest}.boucle-tmp.$$"
   {
-    propagation_marker "$version" "$body_sha" "$(basename "$dest")"
+    if [ -n "$engine_dir" ]; then
+      propagation_marker "$version" "$body_sha" "$(basename "$dest")" "$engine_dir"
+    else
+      propagation_marker "$version" "$body_sha" "$(basename "$dest")"
+    fi
     cat "$engine_src"
   } > "$tmp" || {
     rm -f "$tmp"
@@ -118,6 +136,22 @@ propagation_delta() {
   dest_lines=$(_propagation_body "$dest" | wc -l | tr -d '[:space:]')
   dest_bytes=$(_propagation_body "$dest" | wc -c | tr -d '[:space:]')
   printf '%d %d\n' "$((dest_lines - engine_lines))" "$((dest_bytes - engine_bytes))"
+}
+
+# propagation_changed_lines <engine_src> <dest>
+# Prints the number of differing lines between the engine source and the dest
+# BODY. A changed line counts twice (one deleted `<`, one inserted `>`), so a
+# 56-insert/49-delete divergence is 105 — the issue's own figure. 0 when
+# identical. `diff` exits 1 when the files differ: that is the normal path,
+# never a failure.
+propagation_changed_lines() {
+  local engine_src="$1" dest="$2"
+  if [ ! -f "$engine_src" ]; then
+    echo "[boucle] ERROR: propagation_changed_lines: no such file: $engine_src" >&2
+    return 1
+  fi
+  { diff "$engine_src" <(_propagation_body "$dest") || true; } \
+    | grep -cE '^[<>] ' || true
 }
 
 # propagation_backup <dest>

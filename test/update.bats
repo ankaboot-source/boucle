@@ -404,6 +404,7 @@ seed_engine_fixture() {
   ENGINE_DIR=".boucle" BOUCLE_FORGE=github BOUCLE_STATE_DIR="$tmpdir/.boucle-state" \
     run --separate-stderr propagate_consumer_root_files v1
   assert_success
+  local warn="$stderr"
   # The loss is loud: WARN naming the file, with the delta.
   assert_stderr --partial "[boucle] WARN"
   assert_stderr --partial "root SKILL.md"
@@ -426,6 +427,16 @@ seed_engine_fixture() {
   assert_output --partial "SKILL.md"
   assert_output --partial "local-edits"
   assert_output --partial "$(basename "$backup")"
+  # The WARN and the drift report MUST carry the SAME figure — the number of
+  # lines actually replaced (one appended line here), not the consumer file's
+  # total size. Before the fix this field was the file size, so the log and
+  # the commit message could disagree (#283).
+  local report_changed
+  report_changed=$(awk '{print $3}' "$tmpdir/.boucle-state/propagation-report.txt")
+  [ "$report_changed" = "1" ] \
+    || fail "the report's changed-lines field should be 1, got '$report_changed'"
+  printf '%s\n' "$warn" | grep -q "($report_changed lines changed" \
+    || fail "the WARN and the report disagree on the changed-line count: $warn"
 }
 
 @test "propagate_consumer_root_files backs up a legacy diverged doc (no marker) instead of overwriting silently (#283)" {
@@ -548,6 +559,63 @@ seed_engine_fixture() {
   assert_output "legacy-diverged"
 }
 
+@test "propagation_sha256 fails loudly on a missing file (#283)" {
+  # sha256sum exits 0 through `| awk` even when the file is missing, so a
+  # caller without pipefail (bin/doctor, these tests) would read an EMPTY hash
+  # and drive a needless backup + rewrite. The guard must fail, with a reason.
+  run --separate-stderr propagation_sha256 "$BATS_TEST_TMPDIR/does-not-exist"
+  assert_failure
+  assert_stderr --partial "no such file"
+}
+
+@test "root_doc_drift_state fails instead of guessing when the engine source is missing (#283)" {
+  # An impossible classification must be an error, never a plausible-looking
+  # state that would trigger a backup/overwrite of a healthy copy.
+  local tmpdir="$BATS_TEST_TMPDIR"
+  mkdir -p "$tmpdir"
+  printf 'consumer body\n' > "$tmpdir/dest"
+  run --separate-stderr root_doc_drift_state "$tmpdir/does-not-exist" "$tmpdir/dest"
+  assert_failure
+  refute_output --partial "engine-update"
+  refute_output --partial "legacy-diverged"
+  assert_stderr --partial "no such file"
+}
+
+@test "propagation_changed_lines counts differing lines, not the file size (#283)" {
+  # The commit message and WARN must name the lines actually replaced. A
+  # 56-insert/49-delete divergence is the issue's 105 figure; the consumer
+  # file's total size is a different, misleading number.
+  local tmpdir="$BATS_TEST_TMPDIR"
+  mkdir -p "$tmpdir"
+  printf 'a\nb\nc\n' > "$tmpdir/engine"
+  cp "$tmpdir/engine" "$tmpdir/identical"
+  run propagation_changed_lines "$tmpdir/engine" "$tmpdir/identical"
+  assert_output "0"
+  { cat "$tmpdir/engine"; printf 'd\n'; } > "$tmpdir/appended"
+  run propagation_changed_lines "$tmpdir/engine" "$tmpdir/appended"
+  assert_output "1"
+  printf 'old-%s\n' {1..49} > "$tmpdir/engine-49"
+  printf 'new-%s\n' {1..56} > "$tmpdir/new-56"
+  run propagation_changed_lines "$tmpdir/engine-49" "$tmpdir/new-56"
+  assert_output "105"
+}
+
+@test "main clears a stale propagation report before propagating (#283)" {
+  # A report left by a killed run must not decorate an unrelated later commit
+  # with a false overwrite claim. Assert the clear precedes the first
+  # propagate_consumer_root_files call inside main.
+  local main_body rm_line prop_line
+  main_body=$(awk '/^main\(\) \{/{f=1} f{print} /^\}/{if(f) exit}' bin/update)
+  rm_line=$(printf '%s\n' "$main_body" \
+    | grep -n 'rm -f "$(propagation_report_file)"' | head -1 | cut -d: -f1)
+  prop_line=$(printf '%s\n' "$main_body" \
+    | grep -n 'propagate_consumer_root_files' | head -1 | cut -d: -f1)
+  [ -n "$rm_line" ] || fail "main does not clear the propagation report"
+  [ -n "$prop_line" ] || fail "main no longer calls propagate_consumer_root_files"
+  [ "$rm_line" -lt "$prop_line" ] \
+    || fail "the stale-report clear (line $rm_line) must precede propagation (line $prop_line)"
+}
+
 @test "propagation_marker_read round-trips the sha propagation_write recorded" {
   # shellcheck disable=SC2154
   local tmpdir="$BATS_TEST_TMPDIR"
@@ -567,6 +635,9 @@ seed_engine_fixture() {
   : > "$tmpdir/report"
   run propagation_commit_suffix "$tmpdir/report"
   assert_output ""
+  # 105 is a hand-written FORMAT fixture, not a computed value: this test only
+  # pins the suffix string shape. propagation_changed_lines has its own
+  # behavioural tests (0/1/105) above.
   printf 'SKILL.md local-edits 105 /tmp/SKILL.md.boucle-local-deadbeef\n' > "$tmpdir/report"
   run propagation_commit_suffix "$tmpdir/report"
   assert_output " (root SKILL.md re-propagated, 105 local lines replaced, backup /tmp/SKILL.md.boucle-local-deadbeef)"
@@ -1302,6 +1373,8 @@ seed_engine_fixture() {
 @test "publish_engine_sync names re-propagated root docs in the commit message (#283)" {
   # Expected 3: a 105-line overwrite must be visible in `git log` without a
   # diff, so the commit message carries the propagation report suffix.
+  # The 105 here is a hand-written FORMAT fixture for the report line, not a
+  # computed value; propagation_changed_lines is tested separately.
   local log="$BATS_TEST_TMPDIR/publish-suffix.log"
   mkdir -p "$BATS_TEST_TMPDIR/.boucle-state"
   printf 'SKILL.md local-edits 105 SKILL.md.boucle-local-deadbeef\n' \
