@@ -166,9 +166,15 @@ boucle workflow adapted for interactive execution:
 6. **Docs** — the harness updates impacted charter docs (AGENTS.md,
    DESIGN.md, LOOP.md, CONTEXT.md) in the same MR as the code.
 7. **Housekeeping** — zero entropy after the work lands: the harness
-   deletes the issue's branches (local AND forge), closes issues whose
-   work is verified merged (evidence comment citing commit SHAs on the
-   default branch), and removes its own worktree lanes. Stale branches
+   runs `bin/boucle done <iid>` (see [SKILL.md](SKILL.md) §8) and removes
+   its own worktree lanes. `done` posts the evidence note (the merged MR
+   and the commit SHAs on the default branch), deletes the issue's
+   branches (local AND forge), closes the issue and reads the state back,
+   then cascades (parent close, dependent unblock). The harness MUST NOT
+   close the issue with a raw forge call, and MUST NOT leave it open
+   "until an e2e runs": an issue without a `boucle:*` label is outside
+   the loop — catchup skips it and the doctor does not scan it, so
+   nothing will ever close it on the harness's behalf. Stale branches
    and open issues whose work already shipped ARE debt the doctor cannot
    see — the forge issue list stays truthful, or the loop re-triages
    finished work forever.

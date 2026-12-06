@@ -613,7 +613,7 @@ carry what `/boucle` observes.
 
 ### Commands
 
-The `bin/boucle` wrapper exposes eight verbs. Forge identity (project,
+The `bin/boucle` wrapper exposes nine verbs. Forge identity (project,
 host, forge type) is auto-detected from the `origin` git remote when CI
 vars are absent — see §Forge auth below.
 
@@ -627,6 +627,7 @@ vars are absent — see §Forge auth below.
 | `bin/boucle pause <iid>` | Human takes over. Sets `boucle:human`, saves previous state, posts a comment. |
 | `bin/boucle resume <iid>` | Loop resumes. If the worker branch (`boucle/<iid>-<slug>`) has commits ahead → `boucle:review` (reviewer + merger). Otherwise restores the previous label. |
 | `bin/boucle restart <iid>` | Loop takes the issue from scratch (`boucle:todo`). Does not restore previous state. |
+| `bin/boucle done <iid>` | Interactive-mode housekeeping. Closes an issue that carries **no** `boucle:*` label (the harness owns it) once its work has landed: posts one stamped evidence note, deletes the `boucle/<iid>*` branches, closes the issue and reads the state back, then cascades (parent close, dependent unblock). Refuses an issue the loop owns, and refuses to close without evidence of landed work (a merged MR on a `boucle/<iid>`-prefixed branch, or a commit on the default branch whose subject carries `(#<iid>)`). Idempotent on an already-closed issue. |
 
 ### Posting comments
 
@@ -737,6 +738,12 @@ boucle restart <iid>  # if starting from scratch
 7. **All code, templates, and CLI output are in English** — this matches
    the boucle convention (charter docs, agent prompts, CI scripts are all
    in English).
+8. **Close an interactive-mode issue with `boucle done <iid>`** — never
+   with a raw forge call, and never "later". An issue without a
+   `boucle:*` label is outside the loop: catchup skips it and the doctor
+   does not scan it, so no e2e verdict and no sweep will ever close it.
+   `done` refuses to close without evidence that the work landed, so a
+   failing run means the work is not merged — fix that, do not bypass it.
 
 ---
 
