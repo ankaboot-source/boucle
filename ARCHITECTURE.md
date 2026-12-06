@@ -413,6 +413,19 @@ and the output taxonomy, and [AGENTS.md](AGENTS.md) §"Retro
   SKILL.md`), the CI file chosen by the active forge. `SKILL.md` is part of
   the set because the shipped `.jcode/skills/boucle/SKILL.md` link climbs to
   `ENGINE_DIR/SKILL.md` — without the file the link dangles in a consumer.
+- **Root-doc projection (#283)** — engine-owned docs named in
+  `CONSUMER_ROOT_DOCS` (`BOUCLE_CONSUMER_ROOT_DOCS`, default `SKILL.md`) are
+  projected to the consumer repo root by `propagate_consumer_root_files`.
+  Each carries a `<!-- boucle:propagated v=1 engine=… sha256=… -->` first
+  line recording the sha256 of the engine body; `root_doc_drift_state`
+  classifies the copy as converged (no-op), engine-update (re-propagate) or
+  local-edits/legacy-diverged (back the copy up to
+  `<file>.boucle-local-<hash>`, WARN with the delta, then re-propagate).
+  The backup is committed alongside the file and named in the auto-update
+  commit message. `ARCHITECTURE.md` is NOT in the default set: at a consumer
+  root that name is the consumer's own project document. `bin/doctor --audit`
+  reports local edits as drift instead of letting the next update heal them
+  without a trace.
 - **`BOUCLE_VERSION` forge Variable** — records the current upstream version
   (tag in release mode, HEAD SHA in dev mode). `bin/update` reads it to know
   the current version and writes it back after a successful sync. For

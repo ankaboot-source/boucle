@@ -39,13 +39,16 @@ setup() {
   assert_success
 }
 
-@test "worker: the workflow restore does NOT touch charter docs (worker may update them)" {
-  # AGENTS.md, SKILL.md, ARCHITECTURE.md are engine-propagated but the
-  # worker MAY legitimately update them (doc self-maintenance). The
-  # restore must be scoped to the workflow file ONLY — restoring charter
-  # docs would discard legitimate worker doc updates on existing branches.
-  # Assert the restore block contains exactly ONE git checkout command
-  # (the workflow file), and that command does NOT reference charter docs.
+@test "worker: the workflow restore does NOT touch root docs" {
+  # The restore is scoped to the workflow file ONLY. The root SKILL.md is
+  # engine-owned — bin/update re-propagates it and a local edit is backed
+  # up, so a doc fix goes upstream, never in a consumer MR. ARCHITECTURE.md
+  # at a consumer root is the consumer's own project document. Restoring
+  # either here would discard legitimate work for a different reason than
+  # the workflow file; the point is that the restore command never names
+  # them. Assert the block has exactly ONE git checkout command (the
+  # workflow file), and that command does NOT reference AGENTS/SKILL/
+  # ARCHITECTURE.
   run bash -c "awk '/# ── Restore engine-owned CI file/,/^  # ── Restore state cache/' lib/boucle-ci/worker.sh | grep -E '^[[:space:]]+git checkout' | wc -l | tr -d ' '"
   assert_success
   assert_output "1"

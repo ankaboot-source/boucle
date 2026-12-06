@@ -4,6 +4,7 @@
 setup() {
   load 'test_helper/bats-support/load'
   load 'test_helper/bats-assert/load'
+  bats_require_minimum_version 1.5.0
   # Source bin/update (functions only — main guarded by BASH_SOURCE check).
   source bin/update
 }
@@ -283,8 +284,11 @@ setup() {
   # ROOT (root .gitlab-ci.yml, lib/, LOOP.md) with engine content while
   # .boucle/ stayed untouched (issue #217, observed 2026-11-16).
   local tmpdir="$BATS_TEST_TMPDIR"
-  mkdir -p "$tmpdir/.boucle/bin"
+  # bin/update sources bin/lib/root-doc-propagation.sh at load time; the
+  # fixture must carry the lib alongside the script, as a consumer does.
+  mkdir -p "$tmpdir/.boucle/bin/lib"
   cp "$BATS_TEST_DIRNAME/../bin/update" "$tmpdir/.boucle/bin/update"
+  cp "$BATS_TEST_DIRNAME/../bin/lib/root-doc-propagation.sh" "$tmpdir/.boucle/bin/lib/"
   ln -s ".boucle/bin" "$tmpdir/bin"
   cd "$tmpdir" || return
   run bash -c 'source bin/update && echo "$ENGINE_DIR"'
@@ -316,32 +320,256 @@ setup() {
 
 # ── Consumer root file propagation ─────────────────────────────────────
 
+# seed_engine_fixture <consumer-root>
+# A minimal ENGINE_DIR checkout (.<dir>/.boucle) carrying the bin/lib helpers
+# propagate_consumer_root_files sources. Keeps every propagation test on the
+# same install shape.
+seed_engine_fixture() {
+  local root="$1"
+  mkdir -p "$root/.boucle/bin/lib"
+  # shellcheck disable=SC2154 # BATS_TEST_DIRNAME is set by bats at runtime
+  cp "$BATS_TEST_DIRNAME/../bin/lib/engine-symlink.sh" "$root/.boucle/bin/lib/"
+  # shellcheck disable=SC2154
+  cp "$BATS_TEST_DIRNAME/../bin/lib/root-doc-propagation.sh" "$root/.boucle/bin/lib/"
+}
+
 @test "propagate_consumer_root_files is a no-op when ENGINE_DIR is . (dogfood)" {
-  ENGINE_DIR="." run propagate_consumer_root_files
+  ENGINE_DIR="." run propagate_consumer_root_files v1
   assert_success
   assert_output ""
 }
 
-@test "propagate_consumer_root_files copies charter docs to the consumer root" {
+@test "propagate_consumer_root_files propagates engine-owned docs with an ownership marker (#283)" {
   # shellcheck disable=SC2154
   local tmpdir="$BATS_TEST_TMPDIR"
+  seed_engine_fixture "$tmpdir"
   mkdir -p "$tmpdir/.boucle/.github/workflows"
   echo "# engine AGENTS" > "$tmpdir/.boucle/AGENTS.md"
   echo "# engine SKILL" > "$tmpdir/.boucle/SKILL.md"
   echo "# engine ARCH" > "$tmpdir/.boucle/ARCHITECTURE.md"
   echo "# workflow" > "$tmpdir/.boucle/.github/workflows/boucle.yml"
   cd "$tmpdir" || return
-  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github BOUCLE_STATE_DIR="$tmpdir/.boucle-state" \
+    run propagate_consumer_root_files v1
   assert_success
-  # AGENTS.md is consumer-owned — NOT propagated. SKILL.md + ARCHITECTURE.md
-  # are engine-owned and propagated.
+  # AGENTS.md is consumer-owned — NOT propagated. ARCHITECTURE.md at a
+  # consumer root is the consumer's own project document (#283) — NOT
+  # propagated even though the engine ships one. SKILL.md is engine-owned.
   refute_output --partial "AGENTS.md"
+  refute_output --partial "ARCHITECTURE.md"
   assert_output --partial "SKILL.md"
-  assert_output --partial "ARCHITECTURE.md"
   [ ! -f "$tmpdir/AGENTS.md" ]
-  [ -f "$tmpdir/SKILL.md" ]
-  [ -f "$tmpdir/ARCHITECTURE.md" ]
+  [ ! -f "$tmpdir/ARCHITECTURE.md" ]
   [ -f "$tmpdir/.github/workflows/boucle.yml" ]
+  # The copy's first line is the drift record AND the ownership statement.
+  run head -n 1 "$tmpdir/SKILL.md"
+  assert_output --partial "ENGINE-OWNED"
+  assert_output --partial "upstream"
+  # The body is exactly the engine file (the marker is line 1 only).
+  run bash -c 'tail -n +2 "$1/SKILL.md" | cmp -s - "$1/.boucle/SKILL.md"' _ "$tmpdir"
+  assert_success
+}
+
+@test "the propagated SKILL.md line 1 records engine, sha256 and ownership (AC4)" {
+  # shellcheck disable=SC2154
+  local tmpdir="$BATS_TEST_TMPDIR"
+  seed_engine_fixture "$tmpdir"
+  printf '# engine SKILL\n' > "$tmpdir/.boucle/SKILL.md"
+  cd "$tmpdir" || return
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github BOUCLE_STATE_DIR="$tmpdir/.boucle-state" \
+    run propagate_consumer_root_files v1
+  assert_success
+  run bash -c '
+    first=$(head -n 1 "$1/SKILL.md")
+    printf "%s\n" "$first" | grep -qE "^<!-- boucle:propagated v=1 engine=[^ ]+ sha256=[0-9a-f]{64} .* -->$" || exit 1
+    printf "%s\n" "$first" | grep -q "ENGINE-OWNED" || exit 1
+    printf "%s\n" "$first" | grep -q "ankaboot-source/boucle" || exit 1
+  ' _ "$tmpdir"
+  assert_success
+}
+
+@test "propagate_consumer_root_files backs up and warns about local edits instead of overwriting silently (#283)" {
+  # shellcheck disable=SC2154
+  local tmpdir="$BATS_TEST_TMPDIR"
+  seed_engine_fixture "$tmpdir"
+  printf '# engine SKILL\nprotocol line\n' > "$tmpdir/.boucle/SKILL.md"
+  cd "$tmpdir" || return
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github BOUCLE_STATE_DIR="$tmpdir/.boucle-state" \
+    run propagate_consumer_root_files v1
+  assert_success
+  [ -f "$tmpdir/SKILL.md" ] || fail "precondition: first propagation must create the root copy"
+  # A reviewed consumer correction on top of the propagated copy.
+  printf 'reviewed consumer correction\n' >> "$tmpdir/SKILL.md"
+  cp "$tmpdir/SKILL.md" "$tmpdir/expected-previous"
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github BOUCLE_STATE_DIR="$tmpdir/.boucle-state" \
+    run --separate-stderr propagate_consumer_root_files v1
+  assert_success
+  # The loss is loud: WARN naming the file, with the delta.
+  assert_stderr --partial "[boucle] WARN"
+  assert_stderr --partial "root SKILL.md"
+  assert_stderr --partial "lines"
+  assert_stderr --partial "bytes"
+  # Both the file and the backup are returned for `git add`.
+  assert_output --partial "SKILL.md"
+  local backup
+  backup=$(ls "$tmpdir"/SKILL.md.boucle-local-* 2> /dev/null | head -1)
+  [ -n "$backup" ] && [ -f "$backup" ] || fail "expected a .boucle-local backup of the local edits"
+  assert_output --partial "$(basename "$backup")"
+  # The previous consumer content is preserved byte-for-byte.
+  run cmp -s "$backup" "$tmpdir/expected-previous"
+  assert_success
+  # The root copy is the engine content + the marker, and the backup is staged.
+  run bash -c 'tail -n +2 "$1/SKILL.md" | cmp -s - "$1/.boucle/SKILL.md"' _ "$tmpdir"
+  assert_success
+  # The drift report names the file, the state and the backup.
+  run cat "$tmpdir/.boucle-state/propagation-report.txt"
+  assert_output --partial "SKILL.md"
+  assert_output --partial "local-edits"
+  assert_output --partial "$(basename "$backup")"
+}
+
+@test "propagate_consumer_root_files backs up a legacy diverged doc (no marker) instead of overwriting silently (#283)" {
+  # shellcheck disable=SC2154
+  local tmpdir="$BATS_TEST_TMPDIR"
+  seed_engine_fixture "$tmpdir"
+  printf '# engine SKILL\n' > "$tmpdir/.boucle/SKILL.md"
+  printf '# consumer fork, no marker yet\nlocal work\n' > "$tmpdir/SKILL.md"
+  cp "$tmpdir/SKILL.md" "$tmpdir/expected-previous"
+  cd "$tmpdir" || return
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github BOUCLE_STATE_DIR="$tmpdir/.boucle-state" \
+    run --separate-stderr propagate_consumer_root_files v1
+  assert_success
+  assert_stderr --partial "[boucle] WARN"
+  assert_stderr --partial "root SKILL.md"
+  local backup
+  backup=$(ls "$tmpdir"/SKILL.md.boucle-local-* 2> /dev/null | head -1)
+  [ -n "$backup" ] && [ -f "$backup" ] || fail "expected a .boucle-local backup of the legacy copy"
+  run cmp -s "$backup" "$tmpdir/expected-previous"
+  assert_success
+  run bash -c 'tail -n +2 "$1/SKILL.md" | cmp -s - "$1/.boucle/SKILL.md"' _ "$tmpdir"
+  assert_success
+  run cat "$tmpdir/.boucle-state/propagation-report.txt"
+  assert_output --partial "legacy-diverged"
+}
+
+@test "propagate_consumer_root_files is a no-op on a converged consumer: second run writes nothing (AC2)" {
+  # shellcheck disable=SC2154
+  local tmpdir="$BATS_TEST_TMPDIR"
+  seed_engine_fixture "$tmpdir"
+  printf '# engine SKILL\nprotocol line\n' > "$tmpdir/.boucle/SKILL.md"
+  cd "$tmpdir" || return
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github BOUCLE_STATE_DIR="$tmpdir/.boucle-state" \
+    run propagate_consumer_root_files v1
+  assert_success
+  cp "$tmpdir/SKILL.md" "$tmpdir/after-first"
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github BOUCLE_STATE_DIR="$tmpdir/.boucle-state" \
+    run propagate_consumer_root_files v1
+  assert_success
+  # No path on stdout => neither heal_consumer_root nor publish_engine_sync
+  # creates a commit.
+  assert_output ""
+  run cmp -s "$tmpdir/after-first" "$tmpdir/SKILL.md"
+  assert_success
+  # No new backup either.
+  run bash -c 'set -- "$1"/SKILL.md.boucle-local-*; [ ! -e "$1" ]' _ "$tmpdir"
+  assert_success
+}
+
+@test "propagate_consumer_root_files never replaces a consumer's project ARCHITECTURE.md (AC3)" {
+  # shellcheck disable=SC2154
+  local tmpdir="$BATS_TEST_TMPDIR"
+  seed_engine_fixture "$tmpdir"
+  printf '# engine SKILL\n' > "$tmpdir/.boucle/SKILL.md"
+  printf '# engine ARCH\n' > "$tmpdir/.boucle/ARCHITECTURE.md"
+  # The consumer's own, much larger project document (130 KB class).
+  {
+    echo "# urgence-palestine.fr — site architecture"
+    for i in $(seq 1 2000); do echo "project line $i: Astro collections, deploy topology"; done
+  } > "$tmpdir/ARCHITECTURE.md"
+  cp "$tmpdir/ARCHITECTURE.md" "$tmpdir/expected-project-doc"
+  cd "$tmpdir" || return
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github BOUCLE_STATE_DIR="$tmpdir/.boucle-state" \
+    run propagate_consumer_root_files v1
+  assert_success
+  refute_output --partial "ARCHITECTURE.md"
+  run cmp -s "$tmpdir/ARCHITECTURE.md" "$tmpdir/expected-project-doc"
+  assert_success
+  run bash -c 'set -- "$1"/ARCHITECTURE.md.boucle-local-*; [ ! -e "$1" ]' _ "$tmpdir"
+  assert_success
+}
+
+@test "BOUCLE_CONSUMER_ROOT_DOCS opts a doc into propagation" {
+  # shellcheck disable=SC2154
+  local tmpdir="$BATS_TEST_TMPDIR"
+  seed_engine_fixture "$tmpdir"
+  printf '# engine SKILL\n' > "$tmpdir/.boucle/SKILL.md"
+  printf '# engine ARCH\n' > "$tmpdir/.boucle/ARCHITECTURE.md"
+  printf '# consumer project doc\n' > "$tmpdir/ARCHITECTURE.md"
+  cd "$tmpdir" || return
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github BOUCLE_STATE_DIR="$tmpdir/.boucle-state" \
+    BOUCLE_CONSUMER_ROOT_DOCS="SKILL.md ARCHITECTURE.md" \
+    run --separate-stderr propagate_consumer_root_files v1
+  assert_success
+  assert_output --partial "ARCHITECTURE.md"
+  assert_stderr --partial "root ARCHITECTURE.md"
+  run bash -c 'tail -n +2 "$1/ARCHITECTURE.md" | cmp -s - "$1/.boucle/ARCHITECTURE.md"' _ "$tmpdir"
+  assert_success
+}
+
+# ── root_doc_drift_state / marker / report helpers (#283) ─────────────
+
+@test "root_doc_drift_state classifies all six states" {
+  # shellcheck disable=SC2154
+  local tmpdir="$BATS_TEST_TMPDIR"
+  mkdir -p "$tmpdir"
+  printf 'engine body\n' > "$tmpdir/engine-src"
+
+  run root_doc_drift_state "$tmpdir/engine-src" "$tmpdir/missing"
+  assert_output "absent"
+
+  propagation_write "$tmpdir/engine-src" "$tmpdir/converged" v1
+  run root_doc_drift_state "$tmpdir/engine-src" "$tmpdir/converged"
+  assert_output "converged"
+
+  printf 'engine body\nengine changed\n' > "$tmpdir/engine-src-v2"
+  run root_doc_drift_state "$tmpdir/engine-src-v2" "$tmpdir/converged"
+  assert_output "engine-update"
+
+  printf 'local edit\n' >> "$tmpdir/converged"
+  run root_doc_drift_state "$tmpdir/engine-src" "$tmpdir/converged"
+  assert_output "local-edits"
+
+  cp "$tmpdir/engine-src" "$tmpdir/legacy-clean"
+  run root_doc_drift_state "$tmpdir/engine-src" "$tmpdir/legacy-clean"
+  assert_output "legacy-clean"
+
+  printf 'diverged, no marker\n' > "$tmpdir/legacy-diverged"
+  run root_doc_drift_state "$tmpdir/engine-src" "$tmpdir/legacy-diverged"
+  assert_output "legacy-diverged"
+}
+
+@test "propagation_marker_read round-trips the sha propagation_write recorded" {
+  # shellcheck disable=SC2154
+  local tmpdir="$BATS_TEST_TMPDIR"
+  mkdir -p "$tmpdir"
+  printf 'engine body\n' > "$tmpdir/src"
+  propagation_write "$tmpdir/src" "$tmpdir/dest" v1
+  local expected
+  expected=$(propagation_sha256 "$tmpdir/src")
+  run propagation_marker_read "$tmpdir/dest"
+  assert_output "$expected"
+}
+
+@test "propagation_commit_suffix formats the issue's auto-update shape and is empty for an empty report" {
+  # shellcheck disable=SC2154
+  local tmpdir="$BATS_TEST_TMPDIR"
+  mkdir -p "$tmpdir"
+  : > "$tmpdir/report"
+  run propagation_commit_suffix "$tmpdir/report"
+  assert_output ""
+  printf 'SKILL.md local-edits 105 /tmp/SKILL.md.boucle-local-deadbeef\n' > "$tmpdir/report"
+  run propagation_commit_suffix "$tmpdir/report"
+  assert_output " (root SKILL.md re-propagated, 105 local lines replaced, backup /tmp/SKILL.md.boucle-local-deadbeef)"
 }
 
 @test "propagate_consumer_root_files does NOT overwrite consumer-owned AGENTS.md" {
@@ -355,7 +583,7 @@ setup() {
   echo "# consumer AGENTS — project context" > "$tmpdir/AGENTS.md"
   echo "# engine AGENTS — generic charter" > "$tmpdir/.boucle/AGENTS.md"
   cd "$tmpdir" || return
-  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files v1
   assert_success
   run cat "$tmpdir/AGENTS.md"
   assert_output "# consumer AGENTS — project context"
@@ -368,7 +596,7 @@ setup() {
   echo "# consumer README" > "$tmpdir/README.md"
   echo "# engine README" > "$tmpdir/.boucle/README.md"
   cd "$tmpdir" || return
-  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files v1
   assert_success
   run cat "$tmpdir/README.md"
   assert_output "# consumer README"
@@ -395,7 +623,7 @@ setup() {
   # The engine's current prompt.
   echo "# NEW engine triage prompt" > "$tmpdir/.boucle/.jcode/agents/triage.md"
   cd "$tmpdir" || return
-  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files v1
   assert_success
   assert_output --partial ".jcode/agents"
   [ -L "$tmpdir/.jcode/agents" ] || fail "expected .jcode/agents to be a symlink"
@@ -416,7 +644,7 @@ setup() {
   # inside .jcode/ needs the "../".
   ln -s "../.boucle/.jcode/agents" ".jcode/agents"
   [ -e "$tmpdir/.jcode/agents" ] || fail "precondition: the symlink must resolve"
-  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files v1
   assert_success
   refute_output --partial ".jcode/agents"
   [ -L "$tmpdir/.jcode/agents" ] || fail "expected .jcode/agents to remain a symlink"
@@ -435,7 +663,7 @@ setup() {
   echo "# OLD stale skill" > "$tmpdir/.jcode/skills/demo/SKILL.md"
   echo "# NEW engine skill" > "$tmpdir/.boucle/.jcode/skills/demo/SKILL.md"
   cd "$tmpdir" || return
-  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files v1
   assert_success
   assert_output --partial ".jcode/skills"
   [ -L "$tmpdir/.jcode/skills" ] || fail "expected .jcode/skills to be a symlink"
@@ -454,7 +682,7 @@ setup() {
   echo "# consumer lessons" > "$tmpdir/LESSONS.yml"
   echo "# engine lessons" > "$tmpdir/.boucle/LESSONS.yml"
   cd "$tmpdir" || return
-  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files v1
   assert_success
   refute_output --partial "LESSONS.yml"
   [ ! -L "$tmpdir/LESSONS.yml" ] || fail "expected LESSONS.yml to remain a real file"
@@ -475,7 +703,7 @@ setup() {
   cd "$tmpdir" || return
   ln -s ".boucle/.jcode/agents-does-not-exist" ".jcode/agents"
   [ ! -e "$tmpdir/.jcode/agents" ] || fail "precondition: the symlink must dangle"
-  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files v1
   assert_success
   assert_output --partial ".jcode/agents"
   [ -L "$tmpdir/.jcode/agents" ] || fail "expected .jcode/agents to be a symlink"
@@ -1068,6 +1296,36 @@ setup() {
   [ -n "$marker_line" ] || fail "BOUCLE_VERSION was never written"
   [ "$push_line" -lt "$marker_line" ] \
     || fail "marker written before push (push line $push_line, marker line $marker_line)"
+  unset -f git push_update configure_git_push forge_ci_var_set
+}
+
+@test "publish_engine_sync names re-propagated root docs in the commit message (#283)" {
+  # Expected 3: a 105-line overwrite must be visible in `git log` without a
+  # diff, so the commit message carries the propagation report suffix.
+  local log="$BATS_TEST_TMPDIR/publish-suffix.log"
+  mkdir -p "$BATS_TEST_TMPDIR/.boucle-state"
+  printf 'SKILL.md local-edits 105 SKILL.md.boucle-local-deadbeef\n' \
+    > "$BATS_TEST_TMPDIR/.boucle-state/propagation-report.txt"
+  git() {
+    printf 'git %s\n' "$*" >> "$log"
+    case "$1" in
+      diff) return 1 ;; # staged changes exist
+      commit) return 0 ;;
+    esac
+    return 0
+  }
+  push_update() { return 0; }
+  configure_git_push() { :; }
+  forge_ci_var_set() { :; }
+  export -f git push_update configure_git_push forge_ci_var_set
+  BOUCLE_STATE_DIR="$BATS_TEST_TMPDIR/.boucle-state" \
+    run publish_engine_sync "newsha" "oldsha" "chore(boucle): auto-update to newsha"
+  assert_success
+  grep -q 'auto-update to newsha (root SKILL.md re-propagated, 105 local lines replaced, backup SKILL.md.boucle-local-deadbeef)' "$log" \
+    || fail "commit message did not name the re-propagated doc: $(cat "$log")"
+  # The per-run report is consumed, not left behind.
+  [ ! -e "$BATS_TEST_TMPDIR/.boucle-state/propagation-report.txt" ] \
+    || fail "the propagation report survived the commit"
   unset -f git push_update configure_git_push forge_ci_var_set
 }
 
