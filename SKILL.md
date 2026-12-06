@@ -18,9 +18,12 @@ description: |
 > pi, or any agent runtime that reads markdown) loads this skill to "speak
 > boucle" — interact with a boucle loop on any consumer repo correctly.
 >
-> **Projection at install:** `bin/setup` symlinks `.jcode/skills/boucle/SKILL.md`
-> → `../../SKILL.md` so the consumer's harness loads it from the conventional
-> skills directory. The source is this file; the symlink is the projection.
+> **Projection at install:** the engine ships `.jcode/skills/boucle/SKILL.md`
+> as a relative symlink to `../../../SKILL.md` so a harness loads the protocol
+> from the conventional skills directory. `bin/update` syncs this file into
+> `ENGINE_DIR` too (`.boucle/SKILL.md` in a consumer), which is where that
+> relative target resolves once the engine is nested. The source is this file;
+> the symlink is the projection.
 >
 > **Enforcement:** `bin/check-doc-sync` validates that the labels and markers
 > in the engine code match this file. A label or marker in code that is absent

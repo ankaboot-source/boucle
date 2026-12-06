@@ -409,9 +409,10 @@ and the output taxonomy, and [AGENTS.md](AGENTS.md) §"Retro
 `bin/update` keeps a consumer's engine in sync with upstream boucle. It:
 
 - **SYNC_PATHS** — the set of engine files copied from upstream
-  (`bin lib .pi .gitlab-ci.yml|.github/workflows/boucle.yml .jcode/agents
-  .jcode/skills .jcode/UPSTREAM-FIX-WORKFLOW.md`), forge-conditional on the
-  active forge.
+  (`bin lib .jcode .gitlab-ci.yml|.github/workflows/boucle.yml LOOP.md
+  SKILL.md`), the CI file chosen by the active forge. `SKILL.md` is part of
+  the set because the shipped `.jcode/skills/boucle/SKILL.md` link climbs to
+  `ENGINE_DIR/SKILL.md` — without the file the link dangles in a consumer.
 - **`BOUCLE_VERSION` forge Variable** — records the current upstream version
   (tag in release mode, HEAD SHA in dev mode). `bin/update` reads it to know
   the current version and writes it back after a successful sync. For
