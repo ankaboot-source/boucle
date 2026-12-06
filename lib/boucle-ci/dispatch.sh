@@ -356,6 +356,7 @@ boucle_ci_dispatch() {
   # Normalise the GitHub payload to the GitLab shape so the rest of the
   # dispatch logic works unchanged.
   if [ -z "$OBJECT_KIND" ]; then
+    # boucle:case-exhaustive-ok # closed workflow-event vocabulary; the vars this case sets are reassigned later or read only on the paths whose arms set them.
     case "${BOUCLE_PIPELINE_SOURCE:-}" in
       issues)
         OBJECT_KIND="issue"
