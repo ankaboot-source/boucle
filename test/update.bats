@@ -492,9 +492,12 @@ seed_engine_fixture() {
   seed_engine_fixture "$tmpdir"
   printf '# engine SKILL\n' > "$tmpdir/.boucle/SKILL.md"
   printf '# engine ARCH\n' > "$tmpdir/.boucle/ARCHITECTURE.md"
-  # The consumer's own, much larger project document (130 KB class).
+  # The consumer's own, much larger project document (130 KB class). The
+  # header uses the allowlisted documentation placeholder, never a real
+  # consumer host: the engine ships to other repositories, so a genuine
+  # hostname here would leak that consumer's infrastructure on every bump.
   {
-    echo "# urgence-palestine.fr — site architecture"
+    echo "# example.com — site architecture"
     for i in $(seq 1 2000); do echo "project line $i: Astro collections, deploy topology"; done
   } > "$tmpdir/ARCHITECTURE.md"
   cp "$tmpdir/ARCHITECTURE.md" "$tmpdir/expected-project-doc"
