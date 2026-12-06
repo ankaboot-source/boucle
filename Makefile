@@ -40,8 +40,8 @@ check-sync:
 	@bin/check-boucle-sync || { echo "(check-boucle-sync skipped — likely shallow clone or no CI context)"; true; }
 
 # Shell safety gate: bash -n, shellcheck at info severity (documented
-# exclusions) and trap-handler ordering. Single source of truth shared by the
-# pre-commit hook and CI's `make check` — see bin/check-shell.
+# exclusions), trap-handler ordering and case exhaustiveness. Single source of
+# truth shared by the pre-commit hook and CI's `make check` — see bin/check-shell.
 check-shell:
 	@bin/check-shell
 
