@@ -88,6 +88,20 @@ run_catchup_with_labels() {
   assert_output ""
 }
 
+@test "catchup_detail_state tolerates a missing argument under set -u" {
+  # The helpers must not reproduce the defect class they exist to end: a
+  # missing positional must not die on "unbound variable".
+  run bash -c 'set -u; source lib/boucle-ci/catchup.sh; catchup_detail_state'
+  assert_success
+  assert_output ""
+}
+
+@test "catchup_route_state tolerates missing arguments under set -u" {
+  run bash -c 'set -u; source lib/boucle-ci/catchup.sh; catchup_route_state'
+  assert_success
+  assert_output "skip"
+}
+
 @test "catchup_route_state maps approval to done" {
   run catchup_route_state approval 399
   assert_success

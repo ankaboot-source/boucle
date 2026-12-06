@@ -49,7 +49,7 @@ BOUCLE_CATCHUP_STATES="$BOUCLE_CATCHUP_TO_DONE $BOUCLE_CATCHUP_TO_HUMAN $BOUCLE_
 # non-boucle labels are ignored by construction. Empty output means the issue
 # carries no routable detail label — it is outside the loop.
 catchup_detail_state() {
-  local label rest="$1" word
+  local label rest="${1-}" word
   while [ -n "$rest" ]; do
     label=${rest%%,*}
     if [ "$label" = "$rest" ]; then
@@ -74,7 +74,7 @@ catchup_detail_state() {
 # drift: fail non-zero and name the issue and the label on stderr — never an
 # unbound TARGET, never a silent fall-through.
 catchup_route_state() {
-  local state="$1" iid="$2" word
+  local state="${1-}" iid="${2-}" word
   if [ -z "$state" ]; then
     printf 'skip\n'
     return 0
