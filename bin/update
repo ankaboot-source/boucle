@@ -84,10 +84,15 @@ fi
 # (lib/boucle-ci.sh + lib/boucle-ci/ live under lib/).
 # .jcode/ is synced as a whole — the engine owns it entirely (agents/,
 # skills/, UPSTREAM-FIX-WORKFLOW.md, DESIGN-template.md, prompt-overlay.md).
+# SKILL.md is synced too: .jcode/skills/boucle/SKILL.md is a relative symlink
+# (../../../SKILL.md) that climbs three levels to the ENGINE root. Synced
+# whole, .jcode/ lands under ENGINE_DIR, so the link then points at
+# ENGINE_DIR/SKILL.md — absent in a consumer, where SKILL.md was only copied
+# to the consumer ROOT (issue #267: bin/check-doc-sync red before any edit).
 if [ "${BOUCLE_FORGE:-gitlab}" = "github" ]; then
-  SYNC_PATHS="bin lib .jcode .github/workflows/boucle.yml LOOP.md"
+  SYNC_PATHS="bin lib .jcode .github/workflows/boucle.yml LOOP.md SKILL.md"
 else
-  SYNC_PATHS="bin lib .jcode .gitlab-ci.yml LOOP.md"
+  SYNC_PATHS="bin lib .jcode .gitlab-ci.yml LOOP.md SKILL.md"
 fi
 
 # ── Auth ──────────────────────────────────────────────────────────────
