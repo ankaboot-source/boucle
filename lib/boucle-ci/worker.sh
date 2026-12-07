@@ -28,9 +28,13 @@
 # and e2e agents read them from there.
 spec_criteria_block() {
   local body="$1" sub="$2" legacy="$3" out
+  # The spec folds its contract inside a `<details>` block, so the block
+  # that closes the fold (`</details>`) can follow a `###` block directly.
+  # It is chrome, not a criterion: never seed it into state.md.
   out=$(printf '%s\n' "$body" | awk -v hdr="^### ${sub}[[:space:]]*$" '
     $0 ~ hdr { f = 1; next }
     /^#+ / { f = 0 }
+    $0 ~ /^<\/?details/ { next }
     f')
   if [ -z "$(printf '%s' "$out" | tr -d '[:space:]')" ]; then
     out=$(printf '%s\n' "$body" | awk -v hdr="^## ${legacy}[[:space:]]*$" '
