@@ -345,6 +345,18 @@ boucle_ci_dispatch() {
   OBJECT_KIND=$(jq -r '.object_kind // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null) || true
   MR_ACTION=$(jq -r '.object_attributes.action // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null) || true
 
+  # The MR-note source branch is shared by the GitHub normalisation arm below
+  # and the GitLab payload path further down, and must exist on every path
+  # under `set -u`: GitHub assigns it when it resolves a PR comment, while a
+  # GitLab note payload can carry .merge_request.iid without a usable
+  # .merge_request.source_branch — the variable was then never assigned and
+  # the skip log's bare read died with "unbound variable", killing the whole
+  # dispatch job (#285). Initialise at the source, before either path runs,
+  # so every later read — guarded or bare — is safe. The GitHub arm
+  # overwrites it; the GitLab payload path overwrites it when the field is
+  # present.
+  MR_NOTE_SOURCE_BRANCH=""
+
   # ── GitHub payload normalisation ──────────────────────────────────
   # GitHub Actions events have a different shape than GitLab webhooks:
   #   - No .object_kind — the event type is in $BOUCLE_PIPELINE_SOURCE
@@ -356,6 +368,7 @@ boucle_ci_dispatch() {
   # Normalise the GitHub payload to the GitLab shape so the rest of the
   # dispatch logic works unchanged.
   if [ -z "$OBJECT_KIND" ]; then
+    # boucle:case-exhaustive-ok # an unlisted source leaves OBJECT_KIND empty, so the note paths that read MR_NOTE_* are skipped; ACTION and IID are reassigned unconditionally below.
     case "${BOUCLE_PIPELINE_SOURCE:-}" in
       issues)
         OBJECT_KIND="issue"
@@ -742,9 +755,15 @@ boucle_ci_dispatch() {
       if [ -n "$PAYLOAD_MR_NOTE_SOURCE_BRANCH" ]; then
         MR_NOTE_SOURCE_BRANCH="$PAYLOAD_MR_NOTE_SOURCE_BRANCH"
       fi
-      MR_NOTE_ISSUE_IID=$(printf '%s' "${MR_NOTE_SOURCE_BRANCH:-}" | sed -n 's/^boucle\/\([0-9]\+\).*/\1/p')
+      MR_NOTE_ISSUE_IID=$(printf '%s' "$MR_NOTE_SOURCE_BRANCH" | sed -n 's/^boucle\/\([0-9]\+\).*/\1/p')
       if [ -z "$MR_NOTE_ISSUE_IID" ]; then
-        echo "Note on MR !${MR_NOTE_IID} but source_branch '$MR_NOTE_SOURCE_BRANCH' is not a boucle branch, skipping"
+        if [ -z "$MR_NOTE_SOURCE_BRANCH" ]; then
+          # A missing payload field is NOT a foreign branch: name the
+          # distinction so an operator can tell them apart (#285).
+          echo "Note on MR !${MR_NOTE_IID} but no source_branch in the payload, skipping"
+        else
+          echo "Note on MR !${MR_NOTE_IID} but source_branch '$MR_NOTE_SOURCE_BRANCH' is not a boucle branch, skipping"
+        fi
         dispatch_noop
       fi
       # Merge-gate approval contract (LESSONS.yml lesson #85 + #89): in

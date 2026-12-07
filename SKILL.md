@@ -301,7 +301,7 @@ harness MUST use the markers correctly or dispatch will misroute its writes.
 | Marker | Format | Written by | Parsed by | Purpose |
 |---|---|---|---|---|
 | `<!-- boucle:board v=1 -->` | `v=1` | boucle.sh:268 (status board body) | (informational — identifies the board issue) | Marks the status-board issue body. Dispatch skips `boucle:board`-labelled issues; this marker is the body's stamp. |
-| `<!-- boucle:catchup v=1 iid=N state=X target=Y -->` | `v=1 iid=<IID> state=<from> target=<to>` | catchup.sh (audit note on direct merge) | (informational — audit trail) | Posted when an MR is merged directly (not via the approval flow). Records the state at merge time for audit. The `target` field is the terminal state the loop WOULD have applied pre-e2e-on-direct-merge; the actual terminal state is decided by the e2e verdict (PASS→done, FAIL/UNCERTAIN→human). |
+| `<!-- boucle:catchup v=1 iid=N state=X target=Y -->` | `v=1 iid=<IID> state=<from> target=<to>` | catchup.sh (audit note on direct merge) | (informational — audit trail) | Posted when an MR is merged directly (not via the approval flow). `state` and `target` are bare detail words (`approval`, `done`) — no `boucle:` prefix. Records the state at merge time for audit. The `target` field is the terminal state the loop WOULD have applied pre-e2e-on-direct-merge; the actual terminal state is decided by the e2e verdict (PASS→done, FAIL/UNCERTAIN→human). An unrecognised detail state fails the catchup job non-zero instead of writing a note. |
 | `<!-- boucle:commit sha=<hex> -->` | `sha=<short-sha>` | worker.sh:421-422 (in MR description + build marker) | (preview freshness assertion — worker.sh) | Anchors the MR/build to a commit SHA for preview freshness check (invariant I6-adjacent). |
 | `<!-- boucle:diagnostic v=1 iid=N class=X trigger=Y -->` | `v=1 iid=<IID> class=<failure-class> trigger=<trigger>` | boucle.sh:475 (escalation diagnostic) | (informational — structured escalation) | Replaces the generic "human intervention needed" note with a structured diagnostic (failure class + evidence + recommended action). |
 | `<!-- boucle:schedule id=<name> -->` | `id=<schedule-name>` | boucle.sh:201 (on scheduled issues) | boucle.sh (dedup — last firing marker) | Marks a scheduled issue with its template name. Used to prevent duplicate firings across sweeps. |
@@ -433,6 +433,30 @@ also be in the workflow's `pull_request` trigger types — without it GitHub
 never delivers the event, and a PR is checked once at open and never again on
 later pushes.
 
+### 4.5c Direct merge — catchup reconciles the label
+
+A human MAY merge a `boucle/<iid>-<slug>` MR directly, bypassing the approval
+circuit. The `catchup` job then reads the issue's detail label, records the
+observed state in a `<!-- boucle:catchup -->` audit note, sets
+`boucle:merging`, and chains to post-merge → e2e. The e2e verdict applies the
+terminal label and closes the issue:
+
+- `boucle:approval` → the direct merge is trusted; the audit note records
+  target `done`, and e2e's PASS finalises `boucle:done`. The job exits 0.
+- `boucle:triage`, `boucle:needs-info`, `boucle:spec-review`,
+  `boucle:todo`, `boucle:working`, `boucle:review` → the bot did not validate
+  completion; the audit note records target `human`, and e2e's
+  FAIL/UNCERTAIN finalises `boucle:human`. The job exits 0.
+- `boucle:done`, `boucle:human`, `boucle:split`, `boucle:blocked`,
+  `boucle:merging` → terminal or in-progress; skip, because a duplicate run
+  must NOT re-chain. Exit 0.
+- No `boucle:` detail label → the issue is outside the loop; skip. Exit 0.
+
+Catchup logs the observed detail state (or `<none>`) BEFORE it routes. An
+unrecognised detail state exits non-zero with
+`catchup: issue #N has unrecognised detail label '<value>'` — never an
+unbound-variable crash and never a silent fall-through.
+
 ### 4.6 Comment on MR — worker re-run with feedback
 
 A human comment on the MR (dispatch.sh:331-359) reverts the issue to
@@ -536,7 +560,11 @@ The lifecycle:
 - **Reviewer** reviews the MR diff / deployed preview.
 - **Merger** rebases the MR onto `master`/`main` (serially, via
   `resource_group: boucle-merge`) and merges.
-- **Catchup** closes the issue after merge.
+- **Catchup** reconciles a direct (human) merge: it records the observed
+  detail state in a `<!-- boucle:catchup -->` audit note, sets
+  `boucle:merging`, and chains to post-merge → e2e, which applies the
+  terminal label and closes the issue. An unrecognised detail state fails
+  the job loudly (see §4.5c).
 
 A local harness taking over an issue at `boucle:human` SHOULD work on the
 existing worker branch — `bin/boucle pause` prints its exact name — (not a
