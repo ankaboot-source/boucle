@@ -1593,6 +1593,7 @@ No proposal text was provided (BOUCLE_RETRO_PROPOSAL empty). Abort cleanly: stat
   # spent, zero choice to skip. If no keyword match, inject a default set
   # of the most critical lessons (post-early, SHA-anchored, silent-failure).
   # Only for roles that post verdicts/triage (not e2e — 30-step budget).
+  # boucle:case-exhaustive-ok # lessons_source is consumed inside this arm; the same local name in another function is unrelated.
   case "$role" in
     triage | worker | reviewer)
       [ "$arm" = "none" ] && echo "[boucle:metrics] arm=none — lessons withheld from the $role prompt (BOUCLE_EXPERIMENT)" >&2
