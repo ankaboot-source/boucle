@@ -25,6 +25,19 @@ description: |
 > relative target resolves once the engine is nested. The source is this file;
 > the symlink is the projection.
 >
+> **Engine-owned at the consumer root:** `bin/update` also projects a copy of
+> this file to the consumer repo root. Line 1 of that copy is a
+> `<!-- boucle:propagated v=1 engine=<version> sha256=<hex> -->` marker: it
+> records the sha256 of the engine body it came from and states that the copy
+> is ENGINE-OWNED. Edit the protocol HERE, upstream in
+> `ankaboot-source/boucle` — a local edit is detected against the recorded
+> sha256, backed up to `<file>.boucle-local-<hash>`, warned about, and named
+> in the auto-update commit before the engine copy is written back.
+> `ARCHITECTURE.md` is NEVER projected: at a consumer root that name is the
+> consumer's own project document. Opt in with
+> `BOUCLE_CONSUMER_ROOT_DOCS="SKILL.md ARCHITECTURE.md"` only if the engine
+> really owns that path.
+>
 > **Enforcement:** `bin/check-doc-sync` validates that the labels and markers
 > in the engine code match this file. A label or marker in code that is absent
 > here fails CI red — this file is the spec, not a description.
@@ -314,6 +327,7 @@ harness MUST use the markers correctly or dispatch will misroute its writes.
 | `<!-- boucle:interactive v=1 -->` | `v=1` | bin/boucle (cmd_pause, cmd_resume, cmd_restart — interactive harness) | — | Marks a comment posted by the interactive harness (`boucle pause`/`resume`/`restart`). Distinguishes a voluntary human takeover from a `boucle:human` escalation. Informational — dispatch does not act on it. |
 | `<!-- boucle:approval-request v=1 -->` | `v=1` (no attrs) | reviewer agent (posted on the PR via `forge_mr_note` when `boucle_mono_user` is true) | doctor (jq: `select(.body \| contains("boucle:approval-request"))`, then `forge_note_reactions` polls for a canonical approval emoji) | Mono-user PR approval gate: GitHub blocks self-review, so the reviewer posts this note on the PR and the human reacts 👍 to approve. The doctor's `doctor_mr_approval_emoji` polls the note's reactions and triggers the merger when a non-bot user reacted with a canonical approval emoji (👍 ❤️ 🚀 🎉). Replaces the old `VERDICT: PASS` auto-merge (no human signal). |
 | `<!-- boucle:opt-out v=1 -->` | `v=1` (no attrs) | dispatch.sh:929 (human label-removal webhook, #124) | dispatch.sh:926 (idempotency — marker already present), doctor.sh:499 (unlabeled scan skip) | Posted when a human removes the `boucle:*` labels (GitLab `.changes.labels.previous` / GitHub `unlabeled` event): the explicit "leave the loop" signal. Idempotent — later events no-op against it. The doctor's unlabeled scan skips tombstones so the issue is never re-appropriated; re-adding `boucle:triage` or assigning the bot re-enters the loop normally. |
+| `<!-- boucle:propagated v=1 engine=<version> sha256=<hex> -->` | `v=1 engine=<version> sha256=<64-hex>` | `propagation_write` (bin/lib/root-doc-propagation.sh) on a consumer-root `SKILL.md` | `propagation_marker_read` / `root_doc_drift_state` (bin/update, bin/doctor) | First line of a projected engine-owned doc. Records the sha256 of the engine body so `bin/update` detects local edits and backs them up instead of overwriting silently; the same line states that the file is engine-owned and must be edited upstream. |
 
 ### 3.6 Markers NOT in code (do not emit)
 
