@@ -732,7 +732,7 @@ of truth for the format. To produce a boucle-valid message:
 
 | Template | Purpose |
 |---|---|
-| `templates/triage.md` | Triage comment (marker + TL;DR, Diagram, Analysis, one `## Criteria` section — acceptance, must-haves, non-goals —, Questions, and one collapsed `## Metadata` section: impacts, impacted files, size, validation, disposition) |
+| `templates/triage.md` | Triage comment (marker + unfolded TL;DR, Diagram, Questions and optional Creative proposals and Consequences; then a collapsed "Detailed spec" `<details>` block holding Analysis and one `## Criteria` section — acceptance, must-haves, non-goals; and one collapsed `## Metadata` section: impacts, impacted files, size, validation, disposition) |
 | `templates/verdict-reviewer.md` | Reviewer verdict (marker + VERDICT:) |
 | `templates/verdict-e2e.md` | E2e verdict (marker + VERDICT:) |
 | `templates/state.md` | state.md seed (Goal, Approach, Tried and rejected, Awaiting human) |
