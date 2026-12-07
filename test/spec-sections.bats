@@ -415,6 +415,179 @@ React to approve.' | grep '^## ' | paste -sd' ' -" bash "$body"
   assert_output --partial 'UPDATED_BODY=$(printf'
 }
 
+# ── The spec folds what the author neither answers nor approves ──────
+#
+# The spec opens on TL;DR / Diagram / Questions, unfolded. Everything
+# else lives in ONE collapsed "Detailed spec" block, and `## Metadata`
+# stays outside it, last. CI must read the folded sections exactly as it
+# read them unfolded: by header, never by position.
+
+FOLDED_SPEC='<!-- boucle:triage v=1 -->
+## TL;DR
+The page already loads, it just needs a link.
+
+## Diagram
+How the link is wired.
+
+## Questions
+none
+
+<details><summary>📄 Detailed spec — analysis and criteria</summary>
+
+## Analysis
+The visitor cannot reach the donation page from the menu.
+
+## Criteria
+
+### Acceptance
+- [ ] **Happy path** — Given a visitor, When they open /, Then the link is visible
+
+### Must-haves
+- **Truths** — the page loads in <2s on 3G
+
+### Non-goals
+- do not touch the auth flow
+
+## Consequences
+- The donation page gets more traffic.
+
+</details>
+
+## Metadata
+<details><summary>machine block — CI reads this, you do not have to</summary>
+
+<!-- boucle:impacts v=1 kinds=ui -->
+<!-- boucle:files v=1 paths=src/pages/index.astro -->
+- **Impacts** — 🏗️ ui
+- **Impacted files** — 📁 `src/pages/index.astro`
+- **Size** — M
+- **Validation** — author-required
+- **Disposition** — READY
+
+</details>'
+
+@test "fold: disposition, size and validation parse from a folded spec" {
+  run parse parse_disposition "$FOLDED_SPEC"
+  assert_output "READY"
+  run parse parse_size "$FOLDED_SPEC"
+  assert_output "M"
+  run parse parse_validation "$FOLDED_SPEC"
+  assert_output "author-required"
+}
+
+@test "fold: a final folded spec still passes the TL;DR routing filter" {
+  run bash -c "printf '%s' \"\$1\" | jq -Rs '{\"body\": .} | [select(.body | test(\"<!-- boucle:triage\")) | select(.body | test(\"(?m)^## TL;DR\")) | select(.body | test(\"(?m)^## (Metadata|Disposition)\"))] | length' -r" bash "$FOLDED_SPEC"
+  assert_output "1"
+}
+
+@test "fold: a block followed by the closing fold tag does not seed it" {
+  # ### Non-goals is the last block before </details> here — the tag is
+  # chrome and must not land in state.md.
+  run criteria "$FOLDED_SPEC" Non-goals Non-goals
+  assert_output --partial 'do not touch the auth flow'
+  refute_output --partial 'details'
+}
+
+@test "fold: every criteria block parses from inside the fold" {
+  run criteria "$FOLDED_SPEC" Acceptance "Draft acceptance criteria"
+  assert_output --partial '**Happy path**'
+  run criteria "$FOLDED_SPEC" Must-haves Must-haves
+  assert_output --partial '**Truths**'
+}
+
+@test "fold: the state.md Goal still comes from the folded Analysis" {
+  # The exact pipeline worker.sh seeds the Goal with.
+  local pipeline
+  pipeline="$(sed -n "s/^.*\$(echo \"\$triage_comment\" | \(.*\))\$/\1/p" lib/boucle-ci/worker.sh | head -1)"
+  [ -n "$pipeline" ]
+  run bash -c "echo \"\$1\" | $pipeline" bash "$FOLDED_SPEC"
+  assert_output --partial 'cannot reach the donation page'
+  refute_output --partial 'Happy path'
+  refute_output --partial '## '
+}
+
+@test "fold: the worker still uses that pipeline for the Goal" {
+  run grep -cF "sed -n '/^## Analysis/,/^## /p' | head -n -1 | tail -n +2" lib/boucle-ci/worker.sh
+  assert_success
+  assert_output "1"
+}
+
+# Extract the inline sub-issue record splitter from boucle_ci_triage().
+# Extract the inline sub-issue record splitter from boucle_ci_triage():
+# from its first rule to its END rule, both included.
+splitter_source() {
+  awk '/boucle:sub-issue\/ \{ next \}/,/\{ if \(rec > 0\) print "---END---" \}/' lib/boucle-ci/triage.sh
+}
+
+subissue_records() {
+  local fn
+  fn="$(mktemp)"
+  splitter_source > "$fn"
+  # The section slice the job feeds it, closing tag included.
+  printf '%s\n' "$1" | sed -n '/^## Sub-issues/,/^## /p' | sed -e '${/^## /d}' | awk -f "$fn"
+  rm -f "$fn"
+}
+
+@test "fold: a sub-issue record never carries the closing fold tag" {
+  local spec='## Sub-issues
+<!-- boucle:sub-issue v=1 -->
+### Sub-issue 1: Add the link
+Add a link in the menu.
+
+Acceptance criteria:
+- [ ] **Happy path** — Given a visitor, Then the link shows
+
+Size: S
+
+</details>
+
+## Metadata
+- **Disposition** — NEEDS-SPLIT'
+  run subissue_records "$spec"
+  assert_output --partial 'TITLE:Add the link'
+  refute_output --partial 'details'
+  # One record, closed once.
+  run bash -c "printf '%s\n' \"\$1\" | grep -c '^---END---\$'" bash "$output"
+  [ "$output" -ge 1 ]
+}
+
+@test "fold: the splitter drops the closing tag (guard on the parser)" {
+  local src
+  src="$(splitter_source)"
+  [ -n "$src" ]
+  run bash -c "printf '%s\n' \"\$1\" | grep -cF 'details>/ { next }'" bash "$src"
+  assert_success
+  assert_output "1"
+}
+
+# ── The layout itself, pinned on both templates ───────────────────────
+
+@test "layout: the agent format puts Questions and proposals before the fold" {
+  local block
+  block=$(awk '/^## Output format/,/^\*\*`## Criteria` is ONE section/' .jcode/agents/triage.md)
+  run bash -c "printf '%s\n' '$block' | grep -E '^(## (TL;DR|Diagram|Analysis|Questions|Creative proposals|Consequences)|<details><summary>|</details>)' | sed 's/[[:space:]]*\*.*//; s/<details><summary>.*/FOLD-OPEN/' | paste -sd' ' -"
+  assert_output '## TL;DR ## Diagram ## Questions ## Creative proposals ## Consequences FOLD-OPEN ## Analysis </details> FOLD-OPEN </details>'
+}
+
+@test "layout: the static template puts Questions and proposals before the fold" {
+  run bash -c "grep -E '^(## (TL;DR|Diagram|Analysis|Questions|Creative proposals|Consequences|Metadata)|<details><summary>)' templates/triage.md | sed 's/ \*.*//; s/<details><summary>.*/FOLD-OPEN/' | paste -sd' ' -"
+  assert_output '## TL;DR ## Diagram ## Questions ## Creative proposals ## Consequences FOLD-OPEN ## Analysis ## Metadata FOLD-OPEN'
+  run bash -c "grep -c '^</details>$' templates/triage.md"
+  assert_output "2"
+}
+
+@test "layout: the fold summary names its content for a non-technical author" {
+  run grep -c 'Detailed spec — analysis and criteria' templates/triage.md
+  assert_output "1"
+  run grep -c 'Detailed spec — analysis and criteria' .jcode/agents/triage.md
+  assert_output "2"
+}
+
+@test "layout: the prompt forbids folding the questions" {
+  run grep -q 'Never fold the questions' .jcode/agents/triage.md
+  assert_success
+}
+
 @test "approval: the appended block does not disturb field parsing" {
   # ## Validation closes the ## Metadata section — the fields are before
   # it, so the disposition still parses after CI appends the block.
@@ -425,11 +598,12 @@ React to approve.' | grep '^## ' | paste -sd' ' -" bash "$body"
 
 # ── The two visual sections open the spec ─────────────────────────────
 
-@test "layout: ## Diagram comes before ## Analysis in the template" {
-  run bash -c "grep '^## ' templates/triage.md | head -3 | paste -sd' ' -"
-  assert_output --partial '## TL;DR'
-  # TL;DR, then the diagram, then the prose.
-  [[ "$output" =~ TL\;DR.*Diagram.*Analysis ]]
+@test "layout: Diagram, Questions and proposals open the template, before the analysis" {
+  run bash -c "grep '^## ' templates/triage.md | head -6 | paste -sd' ' -"
+  # TL;DR, then the diagram, then the questions the author answers, the
+  # proposals and consequences they may be asked about, and only then the
+  # prose — which sits inside the fold.
+  [[ "$output" =~ TL\;DR.*Diagram.*Questions.*Creative\ proposals.*Consequences.*Analysis ]]
 }
 
 @test "layout: ## Diagram comes before ## Analysis in the prompt's output format" {
@@ -525,8 +699,9 @@ Size: L
 }
 
 @test "collapsed: the prompt shows the wrapper in its output format" {
+  # Two folds: the detailed spec, then the machine block.
   run bash -c "awk '/^## Output format/,0' .jcode/agents/triage.md | grep -c '<details><summary>'"
-  assert_output "1"
+  assert_output "2"
   run grep -q 'wrap the fields in the `<details>` block exactly as' .jcode/agents/triage.md
   assert_success
 }
