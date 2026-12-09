@@ -342,8 +342,8 @@ boucle_ci_dispatch() {
     echo
     exit 1
   fi
-  OBJECT_KIND=$(jq -r '.object_kind // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null) || true
-  MR_ACTION=$(jq -r '.object_attributes.action // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null) || true
+  OBJECT_KIND=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.object_kind') || OBJECT_KIND=""
+  MR_ACTION=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.object_attributes.action') || MR_ACTION=""
 
   # The MR-note source branch is shared by the GitHub normalisation arm below
   # and the GitLab payload path further down, and must exist on every path
@@ -372,22 +372,22 @@ boucle_ci_dispatch() {
     case "${BOUCLE_PIPELINE_SOURCE:-}" in
       issues)
         OBJECT_KIND="issue"
-        ACTION=$(jq -r '.action // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null) || true
-        IID=$(jq -r '.issue.number // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null) || true
-        ACTOR=$(jq -r '.sender.login // .user.login // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null) || true
+        ACTION=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.action') || ACTION=""
+        IID=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.issue.number') || IID=""
+        ACTOR=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.sender.login // .user.login') || ACTOR=""
         ;;
       pull_request)
         OBJECT_KIND="merge_request"
         # Translated, not passed through: the router's case arms speak the
         # GitLab vocabulary, and GitHub's words never matched any of them.
         MR_ACTION=$(dispatch_github_mr_action pull_request) || true
-        ACTOR=$(jq -r '.sender.login // .user.login // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null) || true
+        ACTOR=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.sender.login // .user.login') || ACTOR=""
         ;;
       issue_comment)
         OBJECT_KIND="note"
-        ACTION=$(jq -r '.action // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null) || true
-        IID=$(jq -r '.issue.number // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null) || true
-        ACTOR=$(jq -r '.sender.login // .user.login // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null) || true
+        ACTION=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.action') || ACTION=""
+        IID=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.issue.number') || IID=""
+        ACTOR=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.sender.login // .user.login') || ACTOR=""
         # GitHub: a comment on a PULL REQUEST arrives as issue_comment with
         # .issue.number = the PR number and .issue.pull_request non-null.
         # It is NOT an issue comment: the MR-note handler (GitLab shape
@@ -400,7 +400,7 @@ boucle_ci_dispatch() {
         fi
         ;;
       pull_request_review | pull_request_review_comment)
-        ACTOR=$(jq -r '.sender.login // .user.login // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null) || true
+        ACTOR=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.sender.login // .user.login') || ACTOR=""
         # An APPROVAL (or its dismissal) is an MR action — it must reach the
         # merger, which is what the forge-native Approve button means (§4.3).
         # Every other review stays a note, so review feedback keeps
@@ -410,7 +410,7 @@ boucle_ci_dispatch() {
           OBJECT_KIND="merge_request"
         else
           OBJECT_KIND="note"
-          MR_ACTION=$(jq -r '.action // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null) || true
+          MR_ACTION=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.action') || MR_ACTION=""
         fi
         ;;
     esac
@@ -494,13 +494,15 @@ boucle_ci_dispatch() {
     # disjoint. Reading only the GitLab shape left every GitHub PR webhook
     # with an empty source branch, so each one exited as "not a boucle
     # branch" — the whole PR path was inert.
-    SOURCE_BRANCH=$(jq -r '.object_attributes.source_branch // .pull_request.head.ref // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null || echo "")
-    MR_IID=$(jq -r '.object_attributes.iid // .pull_request.number // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null || echo "")
-    # Extract issue IID from branch name boucle/<iid>-<slug> (prefix match on boucle/<iid>)
-    MR_ISSUE_IID=$(printf '%s' "$SOURCE_BRANCH" | sed -n 's/^boucle\/\([0-9]\+\).*/\1/p')
+    SOURCE_BRANCH=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.object_attributes.source_branch // .pull_request.head.ref') || SOURCE_BRANCH=""
+    MR_IID=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.object_attributes.iid // .pull_request.number') || MR_IID=""
+    # Canonicalise the branch before matching: the loop's own form is
+    # boucle/<iid>-<slug>, but a forge API may hand back the ref-qualified
+    # form and a human may rename the branch. An unrecognised branch is a
+    # skip with a stated reason, never an unset MR_ISSUE_IID (#305).
+    MR_ISSUE_IID=$(boucle_branch_issue_iid "$SOURCE_BRANCH") || MR_ISSUE_IID=""
     if [ -z "$MR_ISSUE_IID" ]; then
-      echo "MR !${MR_IID} ($MR_ACTION) but source_branch '$SOURCE_BRANCH' is not a boucle branch, skipping"
-      dispatch_noop
+      boucle_skip "MR !${MR_IID} (${MR_ACTION:-unknown}) but source_branch '${SOURCE_BRANCH:-<missing>}' is not a boucle branch"
     fi
 
     # Global guard: if the issue is already closed, skip ALL MR webhooks
@@ -690,7 +692,7 @@ boucle_ci_dispatch() {
     # update webhook, so the system note is pure redundancy. Emoji
     # events have no `system` field and are unaffected.
     if [ "$OBJECT_KIND" = "note" ]; then
-      NOTE_SYSTEM=$(jq -r '.object_attributes.system // false' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null || echo "false")
+      NOTE_SYSTEM=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.object_attributes.system' "false")
       if [ "$NOTE_SYSTEM" = "true" ]; then
         echo "System note (non-human) — skipping"
         dispatch_noop
@@ -714,7 +716,7 @@ boucle_ci_dispatch() {
     # Issue comments only at MVP: gate on the note NOT being on a MR
     # (.merge_request.iid empty in the payload).
     if [ "$OBJECT_KIND" = "note" ] && [ -z "${MR_NOTE_IID:-}" ]; then
-      CMD_PAYLOAD_MR=$(jq -r '.merge_request.iid // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null || echo "")
+      CMD_PAYLOAD_MR=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.merge_request.iid') || CMD_PAYLOAD_MR=""
       if [ -z "$CMD_PAYLOAD_MR" ]; then
         CMD_PARSED=$(boucle_command_parse "$NOTE_BODY" 2> /dev/null || echo "")
         if [ -n "$CMD_PARSED" ]; then
@@ -723,7 +725,7 @@ boucle_ci_dispatch() {
           # The issue IID for a note lives in .issue.iid / .work_item.iid /
           # .epic.iid (GitLab) or .issue.number (GitHub) — same convention
           # as the IID resolution below (line 637).
-          CMD_IID=$(jq -r '.issue.iid // .work_item.iid // .epic.iid // .issue.number // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null || true)
+          CMD_IID=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.issue.iid // .work_item.iid // .epic.iid // .issue.number') || CMD_IID=""
           if [ -n "$CMD_IID" ]; then
             if boucle_command_authorize "$CMD_IID" "$ACTOR" "$CMD_VERB"; then
               boucle_command_run "$CMD_IID" "$CMD_VERB" "$CMD_ARGS"
@@ -743,7 +745,7 @@ boucle_ci_dispatch() {
     # GitLab payload: .merge_request.iid. GitHub PR comments: resolved in
     # the normalisation (issue_comment on a PR carries .issue.number, the
     # branch is fetched via the API — not in the payload).
-    PAYLOAD_MR_NOTE_IID=$(jq -r '.merge_request.iid // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null || echo "")
+    PAYLOAD_MR_NOTE_IID=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.merge_request.iid') || PAYLOAD_MR_NOTE_IID=""
     if [ -n "$PAYLOAD_MR_NOTE_IID" ]; then
       MR_NOTE_IID="$PAYLOAD_MR_NOTE_IID"
     fi
@@ -751,20 +753,19 @@ boucle_ci_dispatch() {
       # GitLab payload carries .merge_request.source_branch; for GitHub PR
       # comments the branch was already resolved in the normalisation
       # (MR_NOTE_SOURCE_BRANCH set there). Keep whichever is available.
-      PAYLOAD_MR_NOTE_SOURCE_BRANCH=$(jq -r '.merge_request.source_branch // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null || echo "")
+      PAYLOAD_MR_NOTE_SOURCE_BRANCH=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.merge_request.source_branch') || PAYLOAD_MR_NOTE_SOURCE_BRANCH=""
       if [ -n "$PAYLOAD_MR_NOTE_SOURCE_BRANCH" ]; then
         MR_NOTE_SOURCE_BRANCH="$PAYLOAD_MR_NOTE_SOURCE_BRANCH"
       fi
-      MR_NOTE_ISSUE_IID=$(printf '%s' "$MR_NOTE_SOURCE_BRANCH" | sed -n 's/^boucle\/\([0-9]\+\).*/\1/p')
+      MR_NOTE_ISSUE_IID=$(boucle_branch_issue_iid "$MR_NOTE_SOURCE_BRANCH") || MR_NOTE_ISSUE_IID=""
       if [ -z "$MR_NOTE_ISSUE_IID" ]; then
         if [ -z "$MR_NOTE_SOURCE_BRANCH" ]; then
           # A missing payload field is NOT a foreign branch: name the
           # distinction so an operator can tell them apart (#285).
-          echo "Note on MR !${MR_NOTE_IID} but no source_branch in the payload, skipping"
+          boucle_skip "note on MR !${MR_NOTE_IID} but no source_branch in the payload"
         else
-          echo "Note on MR !${MR_NOTE_IID} but source_branch '$MR_NOTE_SOURCE_BRANCH' is not a boucle branch, skipping"
+          boucle_skip "note on MR !${MR_NOTE_IID} but source_branch '$MR_NOTE_SOURCE_BRANCH' is not a boucle branch"
         fi
-        dispatch_noop
       fi
       # Merge-gate approval contract (LESSONS.yml lesson #85 + #89): in
       # mono-user mode on GitHub, the human approves the merge by replying
@@ -811,9 +812,9 @@ boucle_ci_dispatch() {
       chain_to_role "$MR_NOTE_ISSUE_IID" "worker" "BOUCLE_ITERATION=$MR_NOTE_ITERATION"
       dispatch_noop
     fi
-    IID=$(jq -r '.issue.iid // .work_item.iid // .epic.iid // .issue.number // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null) || true
+    IID=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.issue.iid // .work_item.iid // .epic.iid // .issue.number') || IID=""
   else
-    IID=$(jq -r '.object_attributes.iid // .issue.iid // .issue.number // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null) || true
+    IID=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.object_attributes.iid // .issue.iid // .issue.number') || IID=""
   fi
 
   if [ -z "$IID" ]; then
@@ -845,7 +846,7 @@ boucle_ci_dispatch() {
       # GitLab's, .action is GitHub's. The GitLab-only read made this guard
       # blind on GitHub, where it fell through to "not an assignment" and
       # no-oped every re-trigger on a closed issue.
-      GUARD_ACTION=$(jq -r '.object_attributes.action // .action // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null || echo "")
+      GUARD_ACTION=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.object_attributes.action // .action') || GUARD_ACTION=""
       GUARD_BOT_ASSIGNED=false
       if [ "$OBJECT_KIND" = "issue" ] && dispatch_bot_just_assigned "$GUARD_ACTION"; then
         GUARD_BOT_ASSIGNED=true
@@ -967,7 +968,7 @@ boucle_ci_dispatch() {
   fi
 
   # Resolve: issue opened, body edited in triage/needs-info/todo, or author reply on needs-info
-  ACTION=$(jq -r '.object_attributes.action // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null) || true
+  ACTION=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.object_attributes.action') || ACTION=""
 
   # Parent issue split into sub-issues — waiting for them to close.
   # Do not re-triage or re-work; the doctor closes it when sub-issues complete.
@@ -1062,7 +1063,7 @@ boucle_ci_dispatch() {
       BOUCLE_LABELS_REMOVED=true
     fi
   elif [ "$ACTION" = "unlabeled" ]; then
-    REMOVED_LABEL=$(jq -r '.label.name // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null) || true
+    REMOVED_LABEL=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.label.name') || REMOVED_LABEL=""
     if echo "$REMOVED_LABEL" | grep -q '^boucle:' && ! echo "$LABELS" | grep -q 'boucle:'; then
       BOUCLE_LABELS_REMOVED=true
     fi
@@ -1091,9 +1092,9 @@ boucle_ci_dispatch() {
     if [ "$OBJECT_KIND" = "note" ] && dispatch_human_actor; then
       SHOULD_TRIAGE=true
     elif [ "$OBJECT_KIND" = "emoji" ] && dispatch_human_actor; then
-      EMOJI_NAME=$(jq -r '.object_attributes.name // empty' "$BOUCLE_TRIGGER_PAYLOAD")
-      EMOJI_ACTION=$(jq -r '.object_attributes.action // empty' "$BOUCLE_TRIGGER_PAYLOAD")
-      AWARDABLE_TYPE=$(jq -r '.object_attributes.awardable_type // empty' "$BOUCLE_TRIGGER_PAYLOAD")
+      EMOJI_NAME=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.object_attributes.name') || EMOJI_NAME=""
+      EMOJI_ACTION=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.object_attributes.action') || EMOJI_ACTION=""
+      AWARDABLE_TYPE=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.object_attributes.awardable_type') || AWARDABLE_TYPE=""
       EMOJI_CANON=$(forge_reaction_canonical "$EMOJI_NAME" 2> /dev/null || echo "")
       if [ "$EMOJI_ACTION" = "award" ] \
         && [ "$AWARDABLE_TYPE" = "Note" ] \
@@ -1171,9 +1172,9 @@ boucle_ci_dispatch() {
       return 1
     }
     if [ "$OBJECT_KIND" = "emoji" ] && spec_approver_ok; then
-      EMOJI_NAME=$(jq -r '.object_attributes.name // empty' "$BOUCLE_TRIGGER_PAYLOAD")
-      EMOJI_ACTION=$(jq -r '.object_attributes.action // empty' "$BOUCLE_TRIGGER_PAYLOAD")
-      AWARDABLE_TYPE=$(jq -r '.object_attributes.awardable_type // empty' "$BOUCLE_TRIGGER_PAYLOAD")
+      EMOJI_NAME=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.object_attributes.name') || EMOJI_NAME=""
+      EMOJI_ACTION=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.object_attributes.action') || EMOJI_ACTION=""
+      AWARDABLE_TYPE=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.object_attributes.awardable_type') || AWARDABLE_TYPE=""
       if [ "$EMOJI_ACTION" = "award" ] \
         && [ "$AWARDABLE_TYPE" = "Note" ] \
         && echo "$EMOJI_NAME" | grep -Eq "^($BOUCLE_SPEC_APPROVAL_EMOJIS)$"; then
@@ -1186,7 +1187,7 @@ boucle_ci_dispatch() {
       # .object_attributes.label (GitLab). Match against the canonical
       # approval label. LESSONS.yml lesson #89: GitHub has no reaction
       # webhook, so the label rides on `issues: labeled` instead.
-      ADDED_LABEL=$(jq -r '.label.name // .object_attributes.label // empty' "$BOUCLE_TRIGGER_PAYLOAD" 2> /dev/null) || true
+      ADDED_LABEL=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.label.name // .object_attributes.label') || ADDED_LABEL=""
       if [ "$ADDED_LABEL" = "boucle:approved" ]; then
         # Label approval → worker. The label is consumed (stripped) by the
         # subsequent set_boucle_label "boucle:todo" in the SHOULD_WORK path.
