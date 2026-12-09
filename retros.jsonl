@@ -21,3 +21,4 @@
 {"schema":1,"timestamp":"2026-12-02T18:18:31Z","window":"2026-11-30T14:26:25Z","created":0,"enriched":1,"report":"","implementable":"","dry_run":false}
 {"schema":1,"timestamp":"2026-12-04T18:56:10Z","window":"2026-12-02T18:18:31Z","created":1,"enriched":1,"report":"257","implementable":"258","dry_run":false}
 {"schema":1,"timestamp":"2026-12-07T04:06:17Z","window":"2026-12-04T18:56:10Z","created":0,"enriched":1,"report":"299","implementable":"258","dry_run":false,"blackout":"wired-mid-window"}
+{"schema":1,"timestamp":"2026-12-09T13:19:27Z","window":"2026-12-07T04:06:17Z","created":1,"enriched":2,"report":"304","implementable":"305","dry_run":false,"blackout":"wired-failing"}
