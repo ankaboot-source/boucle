@@ -1600,6 +1600,7 @@ run_dispatch_note_payload() {
   run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"please fix","noteable_type":"MergeRequest"},"merge_request":{"iid":7},"user":{"username":"alice"}}'
   assert_success
   refute_output --partial "unbound variable"
+  assert_output --partial "[boucle] skip:"
   assert_output --partial "no source_branch in the payload"
   [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
 }
@@ -1607,6 +1608,7 @@ run_dispatch_note_payload() {
 @test "MR note: an empty .merge_request.source_branch names the missing field, not a foreign branch (#285)" {
   run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"please fix","noteable_type":"MergeRequest"},"merge_request":{"iid":7,"source_branch":""},"user":{"username":"alice"}}'
   assert_success
+  assert_output --partial "[boucle] skip:"
   assert_output --partial "no source_branch in the payload"
   refute_output --partial "is not a boucle branch"
   [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
@@ -1617,6 +1619,7 @@ run_dispatch_note_payload() {
   # different operator problem from a missing payload field.
   run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"please fix","noteable_type":"MergeRequest"},"merge_request":{"iid":7,"source_branch":"feature/foo"},"user":{"username":"alice"}}'
   assert_success
+  assert_output --partial "[boucle] skip:"
   assert_output --partial "source_branch 'feature/foo' is not a boucle branch"
   refute_output --partial "no source_branch in the payload"
   [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
@@ -1625,6 +1628,18 @@ run_dispatch_note_payload() {
 @test "MR note: a boucle/<iid>-<slug> branch still re-triggers the worker (#285)" {
   run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"please fix","noteable_type":"MergeRequest"},"merge_request":{"iid":7,"source_branch":"boucle/123-slug"},"user":{"username":"alice"}}'
   assert_success
+  assert_output --partial "re-triggering worker with feedback"
+  assert_output --partial "CHAIN 123 worker"
+  [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
+}
+
+@test "MR note: a ref-qualified boucle branch is normalized, not treated as foreign (#305)" {
+  # A forge API can return the branch as refs/heads/boucle/<iid>-<slug>.
+  # boucle_branch_issue_iid strips the ref and loop prefixes, so the note
+  # still re-triggers the worker instead of skipping a valid branch.
+  run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"please fix","noteable_type":"MergeRequest"},"merge_request":{"iid":7,"source_branch":"refs/heads/boucle/123-slug"},"user":{"username":"alice"}}'
+  assert_success
+  refute_output --partial "not a boucle branch"
   assert_output --partial "re-triggering worker with feedback"
   assert_output --partial "CHAIN 123 worker"
   [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]

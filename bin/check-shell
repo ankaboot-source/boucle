@@ -14,7 +14,7 @@
 # quoting class (SC2086) was invisible. This gate closes that hole and adds the
 # definition-order check shellcheck cannot express.
 #
-# Four layers for shell files:
+# Five layers for shell files:
 #   1. `bash -n` over every engine shell file (syntax baseline).
 #   2. shellcheck at `--severity=info` with a documented exclusion list — the
 #      warning threshold alone skips the info-level quoting class (SC2086),
@@ -31,12 +31,20 @@
 #      explicitly. A variable already assigned before the case is skipped
 #      (it cannot be unset), which keeps the check off numeric-guard idioms
 #      such as `case "$n" in '' | *[!0-9]*) n=0 ;; esac`.
+#   5. A payload-expansion check: a webhook payload, a forge list response and
+#      a human's branch/label naming are input the pipeline does not control.
+#      Under `set -u` a bare expansion of a payload-derived variable that a
+#      variant shape omitted is a hard job kill with no skip reason (#305).
+#      Every shell file that reads the trigger payload MUST either initialise
+#      these names before use or expand them with a default operator.
+#      `require_json_field`/`boucle_skip` in lib/boucle.sh are the read-side
+#      counterpart.
 #
 # `.bats` files are bats DSL, not bash: `bash -n` rejects every `@test` block,
 # and shellcheck reports bats idioms as defects (SC2329 "function never
 # invoked", SC2030/SC2031 subshell scoping). When a `.bats` file is passed
 # explicitly — the pre-commit hook classifies `.bats` as `shell`, so a commit
-# that touches one lands here — layers 1-4 are replaced by `bats --count`:
+# that touches one lands here — layers 1-5 are replaced by `bats --count`:
 # bats' gather phase parses the file without running a test, so a malformed
 # file fails and a valid one costs milliseconds. The full suite (`make test`)
 # remains the real behavioural validation. The discovery walk in
@@ -287,6 +295,61 @@ check_case_exhaustive() {
   return 0
 }
 
+# check_payload_expansions <file>: payload-derived variables are input the
+# pipeline does not control (webhook shape, forge list content, a human's
+# naming). Under `set -u` a bare expansion of one that a variant shape
+# omitted is a hard job kill with no skip reason (#305). This check is the
+# systemic guard: a script that reads the trigger payload must either
+# initialise a payload-derived name before use or expand it with a default
+# operator. `require_json_field`/`boucle_skip` in lib/boucle.sh are the
+# read-side counterpart.
+PAYLOAD_DERIVED_VARS=(
+  ACTOR ACTION OBJECT_KIND MR_ACTION IID SOURCE_BRANCH MR_IID MR_ISSUE_IID
+  MR_NOTE_IID MR_NOTE_SOURCE_BRANCH MR_NOTE_ISSUE_IID PAYLOAD_MR_NOTE_IID
+  PAYLOAD_MR_NOTE_SOURCE_BRANCH NOTE_SYSTEM GUARD_ACTION EMOJI_NAME
+  EMOJI_ACTION AWARDABLE_TYPE ADDED_LABEL REMOVED_LABEL CMD_IID
+  CMD_PAYLOAD_MR
+)
+
+check_payload_expansions() {
+  local file="$1" line var op rest rc=0 n=0
+  local -A assigned=()
+  # Only webhook-driven scripts are in scope: the names are generic enough
+  # that another tool's local IID must not be judged.
+  grep -q 'BOUCLE_TRIGGER_PAYLOAD' "$file" 2> /dev/null || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    # Pure comment lines describe payload fields; they are not expansions.
+    if [[ "$line" =~ ^[[:space:]]*# ]]; then
+      continue
+    fi
+    # Record an initialisation before judging the line, so `VAR=...` and a
+    # `local VAR=...` declaration both count as the guard.
+    for var in "${PAYLOAD_DERIVED_VARS[@]}"; do
+      if [[ "$line" =~ ^[[:space:]]*(local[[:space:]]+|declare[[:space:]]+|export[[:space:]]+|readonly[[:space:]]+)?$var= ]]; then
+        assigned["$var"]=1
+      fi
+    done
+    for var in "${PAYLOAD_DERIVED_VARS[@]}"; do
+      rest="$line"
+      # Remove the only safe forms: a defaulting expansion. Everything else
+      # (`$VAR`, `${VAR}`, `${VAR#...}`, `${VAR:1}`) errors under `set -u`
+      # when the payload omitted the field.
+      for op in ':-' '-' ':=' '=' ':?' '?' ':+' '+'; do
+        rest=${rest//"\${$var$op"/@@SAFE@@}
+      done
+      if [[ "$rest" =~ \$$var([^A-Za-z0-9_]|$) ]] \
+        || [[ "$rest" =~ \$\{$var([^A-Za-z0-9_]|$) ]]; then
+        if [ "${assigned[$var]:-0}" != "1" ]; then
+          echo "$file:$n: error: payload-derived variable \$$var is expanded before it is initialised — use require_json_field/boucle_skip or default it [payload-expansion]"
+          rc=1
+        fi
+      fi
+    done
+  done < "$file"
+  return "$rc"
+}
+
 run_shellcheck() {
   # `check-unassigned-uppercase` is also enabled in .shellcheckrc, but an
   # explicit-argument run (pre-commit, a fixture outside the repo) does not
@@ -349,6 +412,11 @@ main() {
     echo ">> case exhaustiveness (set -u assignment consumed after esac)"
     for f in "${shell_files[@]}"; do
       check_case_exhaustive "$f" || rc=1
+    done
+
+    echo ">> payload-derived expansion safety (set -u)"
+    for f in "${shell_files[@]}"; do
+      check_payload_expansions "$f" || rc=1
     done
   fi
 

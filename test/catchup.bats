@@ -13,6 +13,9 @@ setup() {
   load 'test_helper/bats-support/load'
   load 'test_helper/bats-assert/load'
   export BOUCLE_HOME="$PWD"
+  # Production sources lib/boucle.sh before every stage (lib/boucle-ci.sh).
+  # catchup_detail_state calls boucle_normalize_label from it.
+  source lib/boucle.sh
   source lib/boucle-ci/catchup.sh
 }
 
@@ -31,6 +34,7 @@ run_catchup_with_labels() {
     CHAIN_FILE="$CHAIN_FILE" \
     bash -c '
       set -u
+      source lib/boucle.sh
       source lib/boucle-ci/catchup.sh
       forge_issue_get() { printf "%s\n" "$ISSUE_JSON"; }
       forge_issue_note() { printf "%s\n" "$2" > "$NOTE_FILE"; }
@@ -132,11 +136,23 @@ run_catchup_with_labels() {
   assert_output "skip"
 }
 
-@test "catchup_route_state fails loud on an unrecognised state" {
+@test "catchup_route_state skips an unrecognised state with a stated reason" {
   run catchup_route_state bogus 399
-  assert_failure
-  assert_output --partial "catchup: issue #399 has unrecognised detail label 'bogus'"
+  assert_success
+  assert_output --partial "skip"
+  assert_output --partial "[boucle] skip: catchup cannot route issue #399"
+  assert_output --partial "unrecognised detail label bogus"
   refute_output --partial "unbound variable"
+}
+
+@test "catchup_detail_state canonicalizes boucle label spellings" {
+  run catchup_detail_state "boucle::todo"
+  assert_success
+  assert_output "todo"
+
+  run catchup_detail_state "boucle: todo"
+  assert_success
+  assert_output "todo"
 }
 
 @test "catchup: every state in the vocabulary routes without an unrecognised-label error" {
@@ -217,5 +233,21 @@ run_catchup_with_labels() {
   [ ! -e "$NOTE_FILE" ]
   [ ! -e "$LABEL_FILE" ]
   [ ! -e "$CHAIN_FILE" ]
+  rm -f "$NOTE_FILE" "$LABEL_FILE" "$CHAIN_FILE"
+}
+
+@test "catchup run: a doubled-colon boucle label reconciles instead of leaving TARGET unset (#305)" {
+  NOTE_FILE="$(mktemp)"
+  LABEL_FILE="$(mktemp)"
+  CHAIN_FILE="$(mktemp)"
+  rm -f "$NOTE_FILE" "$LABEL_FILE" "$CHAIN_FILE"
+  run_catchup_with_labels '[{"name":"boucle::status::human"},{"name":"boucle::todo"},{"name":"size:s"}]'
+  assert_success
+  assert_output --partial "carries boucle detail state 'todo'"
+  assert_output --partial "was boucle:todo → now boucle:human"
+  refute_output --partial "unbound variable"
+  grep -q 'state=todo target=human' "$NOTE_FILE"
+  [ "$(cat "$LABEL_FILE")" = "boucle:merging" ]
+  [ "$(cat "$CHAIN_FILE")" = "post-merge" ]
   rm -f "$NOTE_FILE" "$LABEL_FILE" "$CHAIN_FILE"
 }
