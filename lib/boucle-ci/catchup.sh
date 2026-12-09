@@ -43,11 +43,13 @@ BOUCLE_CATCHUP_TERMINAL="done human split blocked merging"
 BOUCLE_CATCHUP_STATES="$BOUCLE_CATCHUP_TO_DONE $BOUCLE_CATCHUP_TO_HUMAN $BOUCLE_CATCHUP_TERMINAL"
 
 # catchup_detail_state <comma-separated-labels> — echo the bare detail state
-# (no "boucle:" prefix) of the first label that is exactly boucle:<word> for
-# a word in BOUCLE_CATCHUP_STATES. Gross-axis labels (boucle::status::*),
-# transient flags, reserved labels (boucle:board, boucle:retro, ...) and
-# non-boucle labels are ignored by construction. Empty output means the issue
-# carries no routable detail label — it is outside the loop.
+# (no "boucle:" prefix) of the first boucle label that canonicalizes to a word
+# in BOUCLE_CATCHUP_STATES. Canonicalization accepts the normal spelling plus
+# the human variants `boucle::<word>` and `boucle: <word>` (#305). Gross-axis
+# labels (boucle::status::*), transient flags, reserved labels (boucle:board,
+# boucle:retro, ...) and non-boucle labels are ignored by construction.
+# Empty output means the issue carries no routable detail label — it is
+# outside the loop.
 catchup_detail_state() {
   local label rest="${1-}" word
   while [ -n "$rest" ]; do
@@ -57,8 +59,17 @@ catchup_detail_state() {
     else
       rest=${rest#*,}
     fi
+    # Only boucle-managed labels are routable: a bare `todo` belongs to
+    # someone else. A boucle label is canonicalized before matching, so
+    # `boucle:todo`, `boucle::todo` and `boucle: todo` all reach the same
+    # detail state instead of falling through with TARGET unset (#305).
+    case "$label" in
+      boucle:*) ;;
+      *) continue ;;
+    esac
+    label=$(boucle_normalize_label "$label")
     for word in $BOUCLE_CATCHUP_STATES; do
-      if [ "$label" = "boucle:$word" ]; then
+      if [ "$label" = "$word" ]; then
         printf '%s\n' "$word"
         return 0
       fi
@@ -71,8 +82,9 @@ catchup_detail_state() {
 # `human`, or `skip`, and return 0. An empty state is an issue outside the
 # loop (`skip`); a terminal/in-progress state is a duplicate or in-flight run
 # (`skip`). A non-empty state in none of the lists is vocabulary/routing
-# drift: fail non-zero and name the issue and the label on stderr — never an
-# unbound TARGET, never a silent fall-through.
+# drift: skip with the issue and label named on stderr — never an unbound
+# TARGET, never a silent fall-through, and never a hard job kill that leaves
+# a direct human merge unreconciled.
 catchup_route_state() {
   local state="${1-}" iid="${2-}" word
   if [ -z "$state" ]; then
@@ -97,7 +109,21 @@ catchup_route_state() {
       return 0
     fi
   done
-  printf "catchup: issue #%s has unrecognised detail label '%s'\n" "$iid" "$state" >&2
+  printf '[boucle] skip: catchup cannot route issue #%s — unrecognised detail label %s\n' "$iid" "$state" >&2
+  printf 'skip\n'
+  return 0
+}
+
+# catchup_is_terminal_state <bare-state> — true for a state in the
+# terminal/in-progress vocabulary. The caller uses it to keep the duplicate
+# message precise while an unrecognised label gets its own skip message.
+catchup_is_terminal_state() {
+  local state="${1-}" word
+  for word in $BOUCLE_CATCHUP_TERMINAL; do
+    if [ "$state" = "$word" ]; then
+      return 0
+    fi
+  done
   return 1
 }
 
@@ -171,13 +197,18 @@ boucle_ci_catchup() {
   fi
 
   if [ "$ROUTE" = "skip" ]; then
-    if [ -n "$CURRENT_BOUCLE" ]; then
+    if [ -n "$CURRENT_BOUCLE" ] && catchup_is_terminal_state "$CURRENT_BOUCLE"; then
       # merging is in-progress (a prior catchup set it and chained to
       # post-merge → e2e). A duplicate catchup run must NOT re-chain — the
       # in-flight e2e applies the terminal label. The doctor's merging scan
       # (open issues) and the closed-issue non-terminal-label scan (closed
       # issues) are the backstop if the chain failed.
       echo "Issue #$BOUCLE_ISSUE already at terminal/in-progress state boucle:$CURRENT_BOUCLE — skipping."
+    elif [ -n "$CURRENT_BOUCLE" ]; then
+      # catchup_route_state already named the unrecognised label on stderr.
+      # Do not chain, do not guess a terminal label: a skip with a stated
+      # reason is a completed job.
+      echo "Issue #$BOUCLE_ISSUE carries an unrecognised boucle detail state boucle:$CURRENT_BOUCLE — skipping."
     else
       # No boucle label — issue is outside the loop. Don't touch it.
       echo "Issue #$BOUCLE_ISSUE has no boucle label — outside the loop, skipping."
