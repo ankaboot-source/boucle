@@ -1007,9 +1007,9 @@ boucle_ci_dispatch() {
   # over label-based routing so assigning the bot works from ANY idle state
   # (boucle:human, boucle:needs-info without reply, unlabeled, etc.).
   #
-  # boucle:approval is deliberately NOT in that skip list (#432): the loop
-  # is idle there — reviewer PASS'd, the MR waits on the human — so
-  # assigning the bot is the documented "wake the loop" gesture, an
+  # boucle:approval is deliberately NOT in that skip list (consumer issue
+  # #432): the loop is idle there — reviewer PASS'd, the MR waits on the
+  # human — so assigning the bot is the documented "wake the loop" gesture, an
   # explicit take-it-back. It falls through to the label routing below,
   # where the review/approval branch re-triggers the worker on the EXISTING
   # branch/MR. Triage would be wrong here: the implementation already
@@ -1266,7 +1266,7 @@ boucle_ci_dispatch() {
       SHOULD_WORK=true
     fi
   elif echo "$LABELS" | grep -qE "boucle:(review|approval)"; then
-    # Human feedback at boucle:review / boucle:approval (#432, consumer).
+    # Human feedback at boucle:review / boucle:approval (consumer issue #432).
     # Both are "waiting on a decision" states — at review the reviewer is
     # judging the MR, at approval the human is — but a text note on the
     # ISSUE there is still feedback, a change request or a question the

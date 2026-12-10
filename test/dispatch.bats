@@ -1630,8 +1630,8 @@ run_dispatch_note_payload() {
   [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
 }
 
-# ── Human feedback at boucle:review / boucle:approval (#432) ───────────
-# Consumer #432: the issue sat at boucle:approval (reviewer PASS'd, the MR
+# ── Human feedback at boucle:review / boucle:approval (consumer issue #432)
+# Consumer issue #432: the issue sat at boucle:approval (reviewer PASS'd, the MR
 # waiting for the human). A human comment on the ISSUE logged
 # "No action needed" — silently ignored. Re-assigning the bot (the
 # documented "wake the loop" gesture) hit the BOT_JUST_ASSIGNED skip that
@@ -1688,7 +1688,7 @@ run_dispatch_issue_event() {
 ISSUE_NOTE_JSON='{"object_kind":"note","object_attributes":{"note":"please also cover the mobile layout","noteable_type":"Issue"},"issue":{"iid":432},"user":{"username":"alice"}}'
 BOT_ASSIGNED_JSON='{"object_kind":"issue","object_attributes":{"action":"update","iid":432},"changes":{"assignees":{"previous":[],"current":[{"id":42,"username":"up-bot"}]}},"user":{"username":"alice"}}'
 
-@test "approval: a human note on the issue re-triggers the worker (#432)" {
+@test "approval: a human note on the issue re-triggers the worker (consumer issue #432)" {
   run run_dispatch_issue_event "$ISSUE_NOTE_JSON" "boucle:approval,boucle::status::human,size:s"
   assert_success
   refute_output --partial "No action needed"
@@ -1707,7 +1707,7 @@ BOT_ASSIGNED_JSON='{"object_kind":"issue","object_attributes":{"action":"update"
   assert_output --partial "CHAIN 432 worker"
 }
 
-@test "approval: bot re-assignment by a human re-triggers the worker, not triage (#432)" {
+@test "approval: bot re-assignment by a human re-triggers the worker, not triage (consumer issue #432)" {
   run run_dispatch_issue_event "$BOT_ASSIGNED_JSON" "boucle:approval,boucle::status::human,size:s"
   assert_success
   refute_output --partial "skipping"
