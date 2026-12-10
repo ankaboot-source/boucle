@@ -220,9 +220,11 @@ stateDiagram-v2
     review --> approval: reviewer PASS
     review --> todo: reviewer FAIL (retry, iter < max)
     review --> human: reviewer FAIL (iter cap) / UNCERTAIN / no verdict
+    review --> todo: human comment on the issue (amend)
     approval --> merging: human approved MR (native Approve button)
     approval --> review: MR updated (push to boucle/<iid>-<slug>)
     approval --> human: MR closed without merge
+    approval --> todo: human comment on the issue / bot re-assigned (take back)
     merging --> done: merge succeeded + e2e PASS
     merging --> human: merge conflict / not mergeable
     done --> [*]
@@ -367,7 +369,9 @@ When a human assigns the bot to an issue (any idle state: `boucle:human`,
 `boucle:needs-info` without reply, unlabeled, `boucle:todo`, `boucle:spec-review`),
 the `issue update` webhook fires with an assignee change. Dispatch detects
 `BOT_JUST_ASSIGNED` (dispatch.sh:504-539) and routes to triage from any idle
-state. This is the explicit "reopen and resume" signal.
+state — EXCEPT `boucle:approval`, where the implementation and the MR already
+exist: there the assignment is a take-it-back and re-triggers the **worker**
+(§4.6b), never triage. This is the explicit "reopen and resume" signal.
 
 **A local harness that wants to re-queue a `boucle:human` issue MUST
 re-assign the bot, not post a comment.** (LESSONS.yml lesson #11, #44.)
@@ -485,6 +489,18 @@ non-null. dispatch must detect this via `dispatch_is_github_pr_comment`
 PR's source branch via `forge_mr_get` (it is not in the payload). Without
 this, the PR's (empty) labels would trip the dispatch ABORT gate and human PR
 feedback could never re-trigger the worker.
+
+### 4.6b Comment on the issue at `boucle:review` / `boucle:approval` — worker re-run
+
+A human note on the **issue** (not the MR) while it sits at `boucle:review`
+or `boucle:approval` is feedback, a change request or a question. Dispatch
+rewrites the label to `boucle:todo` and re-triggers the worker with the note
+thread — exactly like `boucle:human` and the in-flight amend at
+`boucle:working`: the existing branch and MR are reused, no new
+implementation starts. Only a text note triggers work; an emoji award or
+label churn does not. Re-assigning the bot at `boucle:approval` is the same
+signal (a take-it-back), routed to the worker rather than triage (§4.1).
+Consumer #432: both signals were silent no-ops before this branch existed.
 
 ### 4.7 Closed-issue guard
 
