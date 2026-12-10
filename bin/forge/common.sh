@@ -593,13 +593,18 @@ forge_reaction_canonical() {
 #   token kills the webhook AND every chained re-trigger, both fail-open
 #   and silent). Returns exactly one word on stdout, never exits non-zero:
 #   "ok"      — the configured token matches an existing trigger
-#   "missing" — the token no longer matches any trigger (loud alarm)
+#   "missing" — the token no longer matches any trigger AND the probe passed
+#               its positive controls (same project, readable tokens): loud alarm
 #   "skipped" — the forge has no separate trigger token concept (GitHub
 #               dispatches use the bot PAT; the forge_trigger_role WARN
 #               covers that failure mode)
-#   "unknown" — API failure or redacted token list (fail open, no alarm)
+#   "unknown" — API failure, redacted token list, or a failed positive control
+#               (fail open, no alarm). "missing" MUST never be reported on a
+#               probe that could not confirm its own preconditions; a redacted
+#               stderr diagnostic accompanies the non-match path.
 #   (GitLab: GET /projects/:id/triggers, exact token match; the comparison
-#    only reports "missing" when the list looks unredacted — see comment.
+#    only reports "missing" when the list looks unredacted and the queried
+#    project is the running one — see comment.
 #    GitHub: stub returning "skipped".)
 
 # ── Contract: attachment upload (triage visual preview, deliverables) ────

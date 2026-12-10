@@ -6,6 +6,7 @@
 setup() {
   load 'test_helper/bats-support/load'
   load 'test_helper/bats-assert/load'
+  bats_require_minimum_version 1.5.0
 }
 
 @test "gitlab forge_ci_var_set is unbound-safe when BOUCLE_PROJECT_ID is unset (set -u)" {
@@ -107,10 +108,14 @@ setup() {
 }
 
 # ── forge_trigger_token_status (silent-dead-token incident) ───────────────
+# Issue #254: "missing" is destructive advice (rotate the token), so it is
+# only allowed when positive controls hold. Every non-match fixture also
+# asserts the redacted diagnostic never leaks the token.
 
 @test "gitlab forge_trigger_token_status: ok when the list contains our token" {
-  run bash -c '
+  run --separate-stderr bash -c '
     BOUCLE_PROJECT_ID="126561"
+    BOUCLE_CI_PROJECT_ID="126561"
     BOUCLE_FORGE_HOST="gitlab.example.com"
     BOUCLE_TRIGGER_TOKEN="glptt-abcdefghijklmnopqrstuvwx"
     glab() { echo "[{\"id\":1,\"token\":\"glptt-abcdefghijklmnopqrstuvwx\",\"description\":\"boucle-loop\"}]"; }
@@ -119,11 +124,13 @@ setup() {
   '
   assert_success
   assert_output "ok"
+  refute_stderr --partial "glptt-abcdefghijklmnopqrstuvwx"
 }
 
-@test "gitlab forge_trigger_token_status: missing when an unredacted list lacks our token" {
-  run bash -c '
+@test "gitlab forge_trigger_token_status: missing when an unredacted list lacks our token and controls hold" {
+  run --separate-stderr bash -c '
     BOUCLE_PROJECT_ID="126561"
+    BOUCLE_CI_PROJECT_ID="126561"
     BOUCLE_FORGE_HOST="gitlab.example.com"
     BOUCLE_TRIGGER_TOKEN="glptt-abcdefghijklmnopqrstuvwx"
     glab() { echo "[{\"id\":9,\"token\":\"glptt-zzzzzzzzzzzzzzzzzzzzzz\",\"description\":\"other\"}]"; }
@@ -132,11 +139,42 @@ setup() {
   '
   assert_success
   assert_output "missing"
+  # Redacted diagnostic: counts, project id and 12-hex fingerprints only.
+  assert_stderr --partial "reason=no-match"
+  assert_stderr --partial "project_id=126561 triggers=1 full_length=1"
+  assert_stderr --partial "local_token_fp=41a366b9c2ac"
+  assert_stderr --partial "listed_token_fps=3560b6bd9a9c"
+  refute_output --partial "glptt-abcdefghijklmnopqrstuvwx"
+  refute_stderr --partial "glptt-abcdefghijklmnopqrstuvwx"
+  refute_stderr --partial "glptt-zzzzzzzzzzzzzzzzzzzzzz"
+}
+
+@test "gitlab forge_trigger_token_status: unknown when the queried project is not the running project (#254)" {
+  # Our token is live on the intended project; the probe queried another
+  # project whose list still has a full-length token. Old code returned
+  # "missing" and ordered a rotation of a working token.
+  run --separate-stderr bash -c '
+    BOUCLE_PROJECT_ID="999999"
+    BOUCLE_CI_PROJECT_ID="126561"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    BOUCLE_TRIGGER_TOKEN="glptt-abcdefghijklmnopqrstuvwx"
+    glab() { echo "[{\"id\":9,\"token\":\"glptt-zzzzzzzzzzzzzzzzzzzzzz\",\"description\":\"other\"}]"; }
+    source bin/forge/gitlab.sh
+    forge_trigger_token_status
+  '
+  assert_success
+  assert_output "unknown"
+  assert_stderr --partial "reason=project-id-mismatch"
+  assert_stderr --partial "project_id=999999 triggers=1 full_length=1"
+  refute_output --partial "glptt-abcdefghijklmnopqrstuvwx"
+  refute_stderr --partial "glptt-abcdefghijklmnopqrstuvwx"
+  refute_stderr --partial "glptt-zzzzzzzzzzzzzzzzzzzzzz"
 }
 
 @test "gitlab forge_trigger_token_status: unknown when the token is unset" {
-  run bash -c '
+  run --separate-stderr bash -c '
     BOUCLE_PROJECT_ID="126561"
+    BOUCLE_CI_PROJECT_ID="126561"
     BOUCLE_FORGE_HOST="gitlab.example.com"
     unset BOUCLE_TRIGGER_TOKEN
     glab() { echo "[{\"id\":9,\"token\":\"glptt-zzzzzzzzzzzzzzzzzzzzzz\"}]"; }
@@ -148,8 +186,9 @@ setup() {
 }
 
 @test "gitlab forge_trigger_token_status: unknown when every listed token is truncated" {
-  run bash -c '
+  run --separate-stderr bash -c '
     BOUCLE_PROJECT_ID="126561"
+    BOUCLE_CI_PROJECT_ID="126561"
     BOUCLE_FORGE_HOST="gitlab.example.com"
     BOUCLE_TRIGGER_TOKEN="glptt-abcdefghijklmnopqrstuvwx"
     glab() { echo "[{\"id\":2,\"token\":\"QWe9\"},{\"id\":3,\"token\":\"Ab12\"}]"; }
@@ -158,11 +197,13 @@ setup() {
   '
   assert_success
   assert_output "unknown"
+  refute_stderr --partial "glptt-abcdefghijklmnopqrstuvwx"
 }
 
 @test "gitlab forge_trigger_token_status: unknown when the glab call fails" {
-  run bash -c '
+  run --separate-stderr bash -c '
     BOUCLE_PROJECT_ID="126561"
+    BOUCLE_CI_PROJECT_ID="126561"
     BOUCLE_FORGE_HOST="gitlab.example.com"
     BOUCLE_TRIGGER_TOKEN="glptt-abcdefghijklmnopqrstuvwx"
     glab() { return 1; }
