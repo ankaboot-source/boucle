@@ -967,7 +967,7 @@ FIX
   # measurement).
   refute_line --regexp '^  (zz|e4) .*0\.00'
   assert_line --regexp '^  e4 +1 +0 +n/a'
-  assert_line --regexp '^  zz +1 +0 +n/a' 
+  assert_line --regexp '^  zz +1 +0 +n/a'
 }
 
 # ── A row that says what it could NOT measure (coverage) ───────────────
@@ -1063,6 +1063,80 @@ FIX
   assert_output --partial '"telemetry_gap":["no_health_data"]'
   assert_output --partial '"iterations":null'
   refute_output --partial '"iterations":0'
+}
+
+@test "publish: the same issue is published once, not once per call" {
+  # The terminal hook and the close path can both observe the same finish, and
+  # a retried job calls the terminal transition twice. Every extra row has a
+  # fresh timestamp, so exact-line dedupe cannot catch it: the guard has to be
+  # per issue id, or one delivery reads as two and coverage is inflated.
+  lib
+  metrics_remote
+  boucle_metrics_publish 55 done
+  boucle_metrics_publish 55 done
+  run bash -c "git -C '$TMP/origin.git' show '$BOUCLE_METRICS_BRANCH:metrics.jsonl' \
+    | jq -s 'map(select(.issue == \"55\")) | length'"
+  assert_output "1"
+}
+
+@test "close collectable: unlabelled and terminal-labelled closes are collected" {
+  # The defect is a close outside the loop: no label, or a terminal label whose
+  # publish failed. Both must yield a row.
+  lib
+  run boucle_metrics_close_collectable ""
+  assert_success
+  run boucle_metrics_close_collectable "bug,enhancement"
+  assert_success
+  run boucle_metrics_close_collectable "boucle:done"
+  assert_success
+  run boucle_metrics_close_collectable "boucle:human"
+  assert_success
+}
+
+@test "close collectable: bookkeeping and in-flight loop closes are left alone" {
+  # A row written while the loop still owns the close would shadow the real
+  # terminal row: the later terminal publish is idempotent and would skip.
+  lib
+  for labels in "boucle:report" "boucle:retro" "boucle:board" \
+    "boucle:triage" "boucle:needs-info" "boucle:spec-review" \
+    "boucle:todo" "boucle:working" "boucle:review" "boucle:approval" \
+    "boucle:merging" "boucle:split" "boucle:blocked" "bug,boucle:todo"; do
+    run boucle_metrics_close_collectable "$labels"
+    assert_failure
+  done
+}
+
+@test "publish: a close without a collected run names close_without_collected_run" {
+  # Closed outside the loop (interactive harness, `Closes #N`, manual close).
+  # The row records that the issue was closed with no collected run — it must
+  # not read as a delivered loop run, and it must stay out of usable coverage.
+  # `no_health_data` is what the digest already excludes on; the second reason
+  # is the new diagnosis (#229/#236).
+  lib
+  metrics_remote
+  boucle_metrics_publish 77 closed "no_health_data close_without_collected_run"
+  run bash -c "git -C '$TMP/origin.git' show '$BOUCLE_METRICS_BRANCH:metrics.jsonl' \
+    | jq -c 'select(.issue == \"77\")
+        | {terminal, coverage, gaps: .telemetry_gap, runs, iterations}'"
+  assert_output '{"terminal":"closed","coverage":"no-data","gaps":["no_health_data","close_without_collected_run"],"runs":null,"iterations":null}'
+}
+
+@test "publish: a terminal row already on the branch is not replaced by the close path" {
+  # The loop publishes a measured row at boucle:done, then closes the issue and
+  # the close webhook calls the collector again. The measured row must win: the
+  # close path is a backstop for a MISSING row, never a downgrade to no-data.
+  lib
+  health_fixture
+  metrics_remote
+  boucle_metrics_publish 7 done
+  boucle_metrics_publish 7 closed "no_health_data close_without_collected_run"
+  run bash -c "git -C '$TMP/origin.git' show '$BOUCLE_METRICS_BRANCH:metrics.jsonl' \
+    | jq -s 'map(select(.issue == \"7\")) | length'"
+  assert_output "1"
+  run remote_file "metrics.jsonl"
+  assert_success
+  assert_output --partial '"terminal":"done"'
+  refute_output --partial '"terminal":"closed"'
 }
 
 @test "stats: a coverage row is counted, never averaged as 0 iterations" {
@@ -1198,6 +1272,23 @@ digest_liveness_run() {
   run cat "$TMP/lost.md"
   assert_output --partial "wired-ok, rows lost — the collector reported a successful publish, but no row is visible in the window"
   refute_output --partial "unwired"
+}
+
+@test "digest: a close-path coverage row is named, never counted as usable coverage" {
+  # The close path adds a row so the delivery is VISIBLE, not so it reads as
+  # measured. The digest must keep it out of `usable` (that is what carrying
+  # `no_health_data` alongside the new reason buys) and report it as a
+  # coverage row, or 0/N would silently become 1/N on a no-data row.
+  lib
+  WORK="$TMP/liveness-close"
+  digest_liveness_setup "$WORK" \
+    '{"schema":3,"timestamp":"2026-10-02T12:00:00Z","project":"x","issue":"4242","terminal":"closed","coverage":"no-data","telemetry_gap":["no_health_data","close_without_collected_run"]}' ""
+  run digest_liveness_run "$WORK" "$TMP/close.md"
+  assert_success
+  run cat "$TMP/close.md"
+  assert_output --partial "metrics_coverage: 0/1"
+  assert_output --partial "coverage rows: 1"
+  refute_output --partial "metrics_coverage: 1/1"
 }
 
 @test "digest: a publish event outside the bounded raw slice is still found" {

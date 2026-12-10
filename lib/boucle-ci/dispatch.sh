@@ -177,6 +177,54 @@ dispatch_retro_artifact() {
   printf '%s\n' "$labels" | tr ',' '\n' | grep -qxE 'boucle:(retro|report)'
 }
 
+# dispatch_issue_close_action [action]
+#
+# True when this issue webhook is a CLOSE. The two forges spell it differently:
+# GitHub sends action=closed, GitLab sends object_attributes.action=close. The
+# closed-issue guard below sees both and must not mistake one for the other.
+dispatch_issue_close_action() {
+  local action="${1:-${ACTION:-}}"
+  case "$action" in
+    close | closed) return 0 ;;
+  esac
+  return 1
+}
+
+# dispatch_metrics_close_reconcile <iid>
+#
+# Guarantee a metrics row for an issue closed OUTSIDE the loop's terminal label
+# transition. `set_boucle_label` is the only other publisher, so an interactive
+# harness, a PR body `Closes #N`, or a manual close used to leave no row at all
+# while the retro digest still counted the issue as a delivery (#229/#236/#239/
+# #243). This is the close event's seam: it runs on the dispatcher that already
+# exists for every issue webhook, adds no job and no pipeline, and is
+# idempotent — boucle_metrics_publish skips when a row already exists, so an
+# issue that went through the loop's terminal hook is not double-written.
+#
+# The synthesized row is a coverage row, not a delivery: `coverage:no-data`,
+# every measurement null, and `telemetry_gap` names
+# `close_without_collected_run` (alongside `no_health_data`, which is what
+# keeps the digest from counting it as a measured row).
+#
+# Only closes the loop does NOT still own are collected: an in-flight boucle
+# state label (`boucle:working`, `boucle:merging`, ...) means its terminal hook
+# will publish, and a row written now would shadow the real one (the terminal
+# publish is idempotent and would skip). Bookkeeping issues
+# (`boucle:report`/`retro`/`board`) are never deliveries. The doctor backstop
+# collects a close whose terminal hook never lands. Fail-open throughout: a
+# metrics write must never be the thing that fails a close webhook.
+dispatch_metrics_close_reconcile() {
+  local iid="${1:-}" labels
+  [ -n "$iid" ] || return 0
+  type boucle_metrics_publish > /dev/null 2>&1 || return 0
+  labels=$(forge_issue_labels_get "$iid" 2> /dev/null || echo "")
+  if ! boucle_metrics_close_collectable "$labels"; then
+    echo "boucle: issue #$iid is bookkeeping or still owned by an in-flight boucle state — no synthesized metrics row"
+    return 0
+  fi
+  boucle_metrics_publish "$iid" "closed" "no_health_data close_without_collected_run" || true
+}
+
 # dispatch_auto_entry_enabled
 #
 # Entry policy: does a NEWLY OPENED issue that carries no boucle: label
@@ -851,6 +899,16 @@ boucle_ci_dispatch() {
         GUARD_BOT_ASSIGNED=true
       fi
       if [ "$GUARD_BOT_ASSIGNED" != "true" ]; then
+        # A close is the one event that must always leave a measurement, even
+        # when it never passed through the loop (interactive harness, PR body
+        # `Closes #N`, manual close). Collect it BEFORE the no-op — the write
+        # is a side effect of the close, not loop work, so the job still exits
+        # via dispatch_noop: .boucle-issue would re-trigger triage on a closed
+        # issue, and .boucle-noop is precisely what keeps the anti-accumulation
+        # EXIT trap from turning a legitimate metadata write into a failure.
+        if [ "$OBJECT_KIND" = "issue" ] && dispatch_issue_close_action "$GUARD_ACTION"; then
+          dispatch_metrics_close_reconcile "$IID" || true
+        fi
         echo "boucle: issue #$IID is closed — skipping $OBJECT_KIND webhook (no-op on closed issue)"
         dispatch_noop
       fi

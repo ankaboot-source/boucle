@@ -1441,6 +1441,21 @@ measurement log never enters the consumer's history or triggers their CI, and
 fail-open throughout: a metrics write must never be what stops an issue
 reaching done.
 
+**A closed issue always ends with exactly one metrics row.** The terminal
+`boucle:done` / `boucle:human` hook is not the only seam: the `issues: closed`
+dispatch path appends a row for a close outside the loop — an interactive
+harness, a PR body `Closes #N`, a manual close — and a bounded doctor sweep
+repairs a close whose webhook was lost or whose terminal publish failed. A
+close still carrying an in-flight `boucle:*` state is left to its terminal
+hook, so a synthesized row never shadows the real one. That synthesized row is
+a coverage row, never a delivery: `coverage: "no-data"`, every measurement
+null, and `telemetry_gap` names `close_without_collected_run` (with
+`no_health_data`, which keeps the digest from counting it as measured). The
+write is idempotent on issue id, so a close and a terminal transition for the
+same issue produce one row. An interactive harness contributes nothing to
+metrics by itself; the close path is the guarantee, and bookkeeping issues
+(`boucle:report`, `boucle:retro`, `boucle:board`) are never measured.
+
 **Every loop run leaves a heartbeat.** The publish path is fail-open by design,
 so a collector that was never wired — or whose pushes always fail — used to
 leave nothing anywhere a machine step could see. Every loop-run stage

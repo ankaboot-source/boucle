@@ -43,6 +43,80 @@ doctor_human_reply_count() {
       ' 2> /dev/null || echo 0
 }
 
+# doctor_metrics_reconcile_closed [days]
+#
+# Backstop for the close-path metrics collector (dispatch's `issues: closed`
+# seam, #229). That seam covers every close the forge delivers, but a webhook
+# can be lost and a close can land while the collector is failing. This sweep
+# looks at issues closed in the last [days] (default
+# BOUCLE_METRICS_RECONCILE_DAYS=7), makes ONE closed-issue list call, and
+# publishes the coverage row for each one that has no row yet. Bounded by
+# BOUCLE_METRICS_RECONCILE_MAX (default 20) so a backlog cannot turn a doctor
+# pass into a storm of remote writes; the next sweep picks up the rest.
+#
+# Bookkeeping issues (boucle:report/retro/board) are never deliveries, and an
+# issue still carrying an in-flight loop label is left to its terminal hook (a
+# synthesized row now would shadow the real one), so both are skipped.
+# Idempotent by construction: boucle_metrics_publish skips an issue
+# that already has a row, and the list is filtered against the branch's issue
+# ids before any publish. Fail-open: an unreadable metrics branch or issue list
+# skips the sweep, never fails the doctor.
+# shellcheck disable=SC2120 # the optional argument exists for tests; the sweep uses the env default
+doctor_metrics_reconcile_closed() {
+  local days="${1:-${BOUCLE_METRICS_RECONCILE_DAYS:-7}}"
+  case "$days" in '' | *[!0-9]*) days=7 ;; esac
+  local cap="${BOUCLE_METRICS_RECONCILE_MAX:-20}"
+  case "$cap" in '' | *[!0-9]*) cap=20 ;; esac
+  type boucle_metrics_issue_ids > /dev/null 2>&1 || return 0
+  boucle_metrics_enabled 2> /dev/null || return 0
+  local since
+  since=$(date -u -d "-${days} days" +%Y-%m-%dT%H:%M:%SZ 2> /dev/null \
+    || date -u -v-"${days}"d +%Y-%m-%dT%H:%M:%SZ 2> /dev/null || echo "")
+  [ -n "$since" ] || return 0
+
+  local rows existing
+  rows=$(forge_issue_list_all closed 2> /dev/null || echo "[]")
+  existing=$(boucle_metrics_issue_ids 2> /dev/null) || {
+    echo "  → metrics reconciliation skipped: cannot read $BOUCLE_METRICS_BRANCH"
+    return 0
+  }
+  local candidates published=0 iid
+  candidates=$(printf '%s' "$rows" | jq -r --arg since "$since" '
+    .[]
+    | select((.pull_request // null) == null)
+    | select((.closed_at // "") >= $since)
+    # Bookkeeping issues are never deliveries; an in-flight loop label means
+    # the loop still owns the close and its terminal hook will publish — a
+    # synthesized row now would shadow the real one. The terminal labels
+    # (done/human) stay collectable: a missing row there is a failed publish.
+    # Keep this label set in sync with boucle_metrics_close_collectable.
+    | select(
+        (.labels // [] | map(if type == "object" then (.name // "") else tostring end)) as $l
+        | (["boucle:report", "boucle:retro", "boucle:board",
+            "boucle:triage", "boucle:needs-info", "boucle:spec-review",
+            "boucle:todo", "boucle:working", "boucle:review",
+            "boucle:approval", "boucle:merging", "boucle:split",
+            "boucle:blocked"]
+           | any(. as $x | ($l | index($x))))
+        | not
+      )
+    | (.iid // .number // empty) | tostring
+  ' 2> /dev/null) || return 0
+  for iid in $candidates; do
+    [ -n "$iid" ] || continue
+    if printf '%s\n' "$existing" | grep -qxF "$iid"; then
+      continue
+    fi
+    if [ "$published" -ge "$cap" ]; then
+      echo "  → metrics reconciliation: cap ($cap) reached — remaining closes wait for the next sweep"
+      break
+    fi
+    boucle_metrics_publish "$iid" "closed" "no_health_data close_without_collected_run" || true
+    published=$((published + 1))
+  done
+  [ "$published" -eq 0 ] || echo "  → reconciled metrics for $published recently closed issue(s)"
+}
+
 boucle_ci_doctor() {
   # Disable pipefail: grep in $(...) exits 1 on no-match, killing the script
   # under set -eo pipefail. Without pipefail, the var is just empty (which
@@ -1026,6 +1100,12 @@ boucle_ci_doctor() {
       RECOVERED=$((RECOVERED + 1))
     done
   done
+
+  # ── Metrics backstop for closes the webhook did not collect (#229) ─────
+  # The dispatch close path is the primary seam; this sweep repairs a close
+  # whose webhook was lost or whose publish failed. Bounded look-back and a
+  # hard cap — a backlog must not turn a doctor pass into a write storm.
+  doctor_metrics_reconcile_closed || true
 
   # ── Recover boucle:human AND boucle:approval issues with approved MRs ──
   # The reviewer agent may escalate to boucle:human after 3 failed
