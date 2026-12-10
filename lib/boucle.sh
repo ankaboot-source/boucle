@@ -2169,13 +2169,14 @@ boucle_mono_user() {
 # boucle_branch_name <iid>
 #
 # Deterministic readable worker branch name: boucle/<iid>-<slug>. The slug is
-# derived from the issue title (lowercase, kebab-case, max 40 chars, truncated
-# at a word boundary when possible). The <iid> prefix keeps the protocol
-# identifier stable for lookups — forge_mr_lookup_by_branch prefix-matches on
-# boucle/<iid>, so a title edit that changes the slug does not break the
-# lookup. Falls back to the legacy boucle/<iid> when the title is empty or the
-# fetch fails. MUST be deterministic: same issue → same branch name across
-# iterations.
+# derived from the issue title (ASCII only, lowercase, kebab-case, max 40
+# chars, truncated at a word boundary when possible). The <iid> prefix keeps
+# the protocol identifier stable for lookups — forge_mr_lookup_by_branch
+# prefix-matches on boucle/<iid>, so a title edit that changes the slug does
+# not break the lookup. Falls back to the legacy boucle/<iid> when the title
+# is empty, the fetch fails, or the title has no ASCII letters. MUST be
+# deterministic: same issue → same branch name across iterations — and across
+# runners, whatever locale the runner/image exports (see the fold below).
 boucle_branch_name() {
   local iid="$1"
   local title slug cut
@@ -2184,10 +2185,49 @@ boucle_branch_name() {
     echo "boucle/$iid"
     return 0
   fi
-  # Lowercase, replace non-alphanumeric runs with '-', trim leading/trailing '-'.
-  slug=$(printf '%s' "$title" \
-    | tr '[:upper:]' '[:lower:]' \
-    | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')
+  # Locale-independent, ASCII-only slug. The pipeline runs under LC_ALL=C so
+  # tr/sed always see the same BYTES: under a UTF-8 locale `é` is one
+  # multi-byte character that the negated class below leaves in place, under
+  # C it is two bytes collapsed to '-' — the same title then produced two
+  # branch names on two runners (consumer incident: `boucle/432-réponses-…`
+  # and `boucle/432-r-ponses-…`), i.e. a second branch and a second open MR
+  # for one issue.
+  #
+  # Accented Latin letters are folded to their ASCII base BEFORE the
+  # non-alnum collapse: an accent must read as its letter, not as a word
+  # break (é→e, à→a, ç→c, ñ→n, ô→o, ù→u, î→i, œ→oe, æ→ae, ß→ss, upper-case
+  # equivalents included). Plain ASCII titles are untouched. A title with no
+  # transliterable letter (CJK, Arabic, …) collapses to the bare protocol
+  # key instead of a slug made of dashes.
+  #
+  # bash + tr/sed only: this function is sourced by minimal CI shells where
+  # iconv/perl/python are not guaranteed. Each accented letter is spelled out
+  # as a full byte SEQUENCE — never inside a bracket expression, which under
+  # LC_ALL=C would degrade into a set of single bytes and corrupt unrelated
+  # characters sharing a leading byte.
+  slug=$(
+    export LC_ALL=C
+    printf '%s' "$title" \
+      | sed -e '
+        s/à/a/g; s/á/a/g; s/â/a/g; s/ã/a/g; s/ä/a/g; s/å/a/g;
+        s/À/a/g; s/Á/a/g; s/Â/a/g; s/Ã/a/g; s/Ä/a/g; s/Å/a/g;
+        s/æ/ae/g; s/Æ/ae/g;
+        s/ç/c/g; s/Ç/c/g;
+        s/è/e/g; s/é/e/g; s/ê/e/g; s/ë/e/g;
+        s/È/e/g; s/É/e/g; s/Ê/e/g; s/Ë/e/g;
+        s/ì/i/g; s/í/i/g; s/î/i/g; s/ï/i/g;
+        s/Ì/i/g; s/Í/i/g; s/Î/i/g; s/Ï/i/g;
+        s/ñ/n/g; s/Ñ/n/g;
+        s/ò/o/g; s/ó/o/g; s/ô/o/g; s/õ/o/g; s/ö/o/g; s/ø/o/g;
+        s/Ò/o/g; s/Ó/o/g; s/Ô/o/g; s/Õ/o/g; s/Ö/o/g; s/Ø/o/g;
+        s/œ/oe/g; s/Œ/oe/g;
+        s/ß/ss/g;
+        s/ù/u/g; s/ú/u/g; s/û/u/g; s/ü/u/g;
+        s/Ù/u/g; s/Ú/u/g; s/Û/u/g; s/Ü/u/g;
+        s/ý/y/g; s/ÿ/y/g; s/Ý/y/g; s/Ÿ/y/g' \
+      | tr '[:upper:]' '[:lower:]' \
+      | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//'
+  )
   # Truncate to 40 chars at a word boundary if possible.
   if [ "${#slug}" -gt 40 ]; then
     cut="${slug:0:40}"

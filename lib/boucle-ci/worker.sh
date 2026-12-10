@@ -147,11 +147,71 @@ boucle_ci_worker() {
   echo "[boucle] retry strategy=$retry_strategy previous_outcome=${prev_outcome:-none} reset=$want_reset"
 
   # ── Branch checkout ──────────────────────────────────────────────
-  BRANCH=$(boucle_branch_name "$BOUCLE_ISSUE")
+  # An OPEN MR for this issue, when one exists, owns the branch: its
+  # source_branch is where the issue's work already lives. Recomputing the
+  # slug can disagree with it — a title edited after the first run, or (before
+  # boucle_branch_name became locale-independent) a runner carrying a
+  # different locale — and checking out a NEW branch forked a second MR the
+  # human then had to choose between (consumer incident: issue #432 ended up
+  # with two open MRs). The protocol key boucle/<iid> prefix-matches in the
+  # forge layer, so this finds the issue's open MR whatever its slug.
+  local mr_iid_for_branch mr_branch=""
+  mr_iid_for_branch=$(forge_mr_lookup_by_branch "boucle/${BOUCLE_ISSUE}" "opened" 2> /dev/null || echo "")
+  if [ -n "${mr_iid_for_branch}" ]; then
+    mr_branch=$(forge_mr_get "${mr_iid_for_branch}" 2> /dev/null | jq -r '.source_branch // .head.ref // empty' 2> /dev/null || echo "")
+    # Trust only a branch that carries THIS issue's protocol key: the forge
+    # prefix match is textual ("boucle/432" also matches "boucle/4320-…"),
+    # and another issue's branch must never capture this checkout.
+    case "${mr_branch}" in
+      "boucle/${BOUCLE_ISSUE}" | "boucle/${BOUCLE_ISSUE}"-*) : ;;
+      *) mr_branch="" ;;
+    esac
+  fi
+  if [ -n "${mr_branch}" ]; then
+    BRANCH="${mr_branch}"
+    echo "[boucle] Reusing the open MR branch for issue #${BOUCLE_ISSUE}: ${BRANCH} (MR !${mr_iid_for_branch})"
+  else
+    BRANCH=$(boucle_branch_name "${BOUCLE_ISSUE}")
+  fi
   DISCARDED_SHA=""
   DISCARDED_TAG=""
-  if git show-ref --verify --quiet "refs/heads/$BRANCH"; then
-    git checkout "$BRANCH"
+  # Materialize BRANCH as a local, checked-out branch: an existing local
+  # branch (warm runner), the open MR's branch fetched from origin (fresh
+  # runner — it carries the issue's prior iterations), or a fresh branch from
+  # the default branch. The retry strategy below then applies in ALL cases: a
+  # contaminated previous iteration must stay resettable on a fresh runner too.
+  local branch_ready=0
+  if git show-ref --verify --quiet "refs/heads/${BRANCH}"; then
+    git checkout "${BRANCH}"
+    branch_ready=1
+  elif [ -n "${mr_branch}" ]; then
+    # The branch belongs to an open MR: check out the branch the MR points
+    # at, so the worker's push updates the SAME MR. The fetch pins the
+    # explicit refspec (a CI clone may not have the branch locally, and a
+    # reused runner may hold a stale ref). If the branch vanished from the
+    # remote while its MR stayed open, recreate it from the default branch —
+    # never a second name, never a second MR.
+    if git fetch origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" 2> /dev/null \
+      && git checkout -b "${BRANCH}" "origin/${BRANCH}"; then
+      echo "[boucle] Checked out the open MR branch ${BRANCH} from origin."
+      branch_ready=1
+    else
+      echo "[boucle] WARN: could not fetch the open MR branch ${BRANCH} — recreating it from origin/${BOUCLE_DEFAULT_BRANCH}." >&2
+      git checkout -b "${BRANCH}" "origin/${BOUCLE_DEFAULT_BRANCH}"
+    fi
+  else
+    # Create the branch from origin/$BOUCLE_DEFAULT_BRANCH, NOT from the
+    # local HEAD. bin/update (self-update) runs BEFORE the worker and may
+    # have committed engine-owned files (submodule pointer bump, propagated
+    # .github/workflows/boucle.yml, charter docs) to the local default
+    # branch — and its push may have FAILED (GitHub App token lacks
+    # `workflows` permission). Starting the branch from local HEAD inherits
+    # that unpushed dirt; the worker's push is then remote-rejected on the
+    # workflow file, stranding the issue at boucle:working with no branch.
+    # origin/$BOUCLE_DEFAULT_BRANCH is the clean remote ref (fetched above).
+    git checkout -b "$BRANCH" "origin/$BOUCLE_DEFAULT_BRANCH"
+  fi
+  if [ "${branch_ready}" -eq 1 ]; then
     if git log --oneline "origin/$BOUCLE_DEFAULT_BRANCH..$BRANCH" 2> /dev/null | grep -q .; then
       if [ "$want_reset" -eq 1 ]; then
         # Never lose work silently: the discarded head is tagged and named
@@ -172,17 +232,6 @@ boucle_ci_worker() {
     else
       git reset --hard "origin/$BOUCLE_DEFAULT_BRANCH"
     fi
-  else
-    # Create the branch from origin/$BOUCLE_DEFAULT_BRANCH, NOT from the
-    # local HEAD. bin/update (self-update) runs BEFORE the worker and may
-    # have committed engine-owned files (submodule pointer bump, propagated
-    # .github/workflows/boucle.yml, charter docs) to the local default
-    # branch — and its push may have FAILED (GitHub App token lacks
-    # `workflows` permission). Starting the branch from local HEAD inherits
-    # that unpushed dirt; the worker's push is then remote-rejected on the
-    # workflow file, stranding the issue at boucle:working with no branch.
-    # origin/$BOUCLE_DEFAULT_BRANCH is the clean remote ref (fetched above).
-    git checkout -b "$BRANCH" "origin/$BOUCLE_DEFAULT_BRANCH"
   fi
 
   # ── Restore engine-owned CI file from origin ─────────────────────
