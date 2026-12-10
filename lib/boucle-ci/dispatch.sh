@@ -997,28 +997,39 @@ boucle_ci_dispatch() {
   BOT_JUST_ASSIGNED=false
   if [ "$OBJECT_KIND" = "issue" ] && dispatch_bot_just_assigned "$ACTION"; then
     BOT_JUST_ASSIGNED=true
-    echo "Issue #$IID: bot was just assigned — will trigger triage"
+    echo "Issue #$IID: bot was just assigned — routing"
   fi
 
   # If the bot was just assigned by a human, trigger triage — unless the
   # loop is already actively processing or has finished this issue. Active
-  # states (working/review/approval/merging) and terminal states (done/split)
-  # are skipped to avoid disrupting in-progress work. This takes precedence
+  # states (working/review/merging) and terminal states (done/split) are
+  # skipped to avoid disrupting in-progress work. This takes precedence
   # over label-based routing so assigning the bot works from ANY idle state
   # (boucle:human, boucle:needs-info without reply, unlabeled, etc.).
+  #
+  # boucle:approval is deliberately NOT in that skip list (#432): the loop
+  # is idle there — reviewer PASS'd, the MR waits on the human — so
+  # assigning the bot is the documented "wake the loop" gesture, an
+  # explicit take-it-back. It falls through to the label routing below,
+  # where the review/approval branch re-triggers the worker on the EXISTING
+  # branch/MR. Triage would be wrong here: the implementation already
+  # exists, and re-triaging would post a new spec over it.
   if [ "$BOT_JUST_ASSIGNED" = "true" ]; then
-    if echo "$LABELS" | grep -qE 'boucle:(working|review|approval|merging|done)'; then
+    if echo "$LABELS" | grep -qE 'boucle:(working|review|merging|done)'; then
       echo "Issue #$IID: bot assigned but issue is at an active/terminal boucle state ($LABELS) — skipping"
       dispatch_noop
     fi
-    echo "Issue #$IID: bot assigned by human — triggering triage"
-    echo "$IID" > .boucle-issue
-    if ! echo "$LABELS" | grep -q "boucle:triage"; then
-      set_boucle_label "$IID" "boucle:triage" "boucle::status::bot"
+    if ! echo "$LABELS" | grep -qE 'boucle:approval'; then
+      echo "Issue #$IID: bot assigned by human — triggering triage"
+      echo "$IID" > .boucle-issue
+      if ! echo "$LABELS" | grep -q "boucle:triage"; then
+        set_boucle_label "$IID" "boucle:triage" "boucle::status::bot"
+      fi
+      # Skip the label-based routing below — triage is already triggered.
+      # The triage job (needs: dispatch, optional) picks up .boucle-issue.
+      dispatch_noop
     fi
-    # Skip the label-based routing below — triage is already triggered.
-    # The triage job (needs: dispatch, optional) picks up .boucle-issue.
-    dispatch_noop
+    echo "Issue #$IID: bot assigned at boucle:approval — routing to the worker on the existing branch/MR"
   fi
 
   SHOULD_TRIAGE=false
@@ -1252,6 +1263,32 @@ boucle_ci_dispatch() {
     # dispatch_human_actor handles mono-user mode.
     if [ "$OBJECT_KIND" = "note" ] && dispatch_human_actor; then
       echo "Amend-in-flight: human comment on issue #$IID at boucle:working — re-triggering worker with the comment as additional context"
+      SHOULD_WORK=true
+    fi
+  elif echo "$LABELS" | grep -qE "boucle:(review|approval)"; then
+    # Human feedback at boucle:review / boucle:approval (#432, consumer).
+    # Both are "waiting on a decision" states — at review the reviewer is
+    # judging the MR, at approval the human is — but a text note on the
+    # ISSUE there is still feedback, a change request or a question the
+    # worker must act on. Without this branch it fell through to
+    # "No action needed": the comment was silently ignored, and so was
+    # re-assigning the bot to wake the loop (BOT_JUST_ASSIGNED skips
+    # working|review|merging|done but falls through at approval).
+    #
+    # Route it exactly like boucle:human: relabel to boucle:todo and
+    # re-trigger the worker, which reuses the existing branch/MR — no new
+    # implementation. Same amendment mechanism and same security surface as
+    # the boucle:working / boucle:human branches. dispatch_human_actor
+    # handles mono-user mode; only a text note triggers work (an emoji
+    # award or label churn must not).
+    if [ "$OBJECT_KIND" = "note" ] && dispatch_human_actor; then
+      echo "Human comment on issue #$IID at boucle:review/approval — re-triggering worker with the comment as additional context"
+      SHOULD_WORK=true
+    elif [ "$BOT_JUST_ASSIGNED" = "true" ]; then
+      # Re-assigning the bot at approval is the same take-it-back. Only
+      # approval reaches here: working/review/merging/done no-op in the
+      # BOT_JUST_ASSIGNED block above.
+      echo "Bot re-assigned on issue #$IID at boucle:approval — re-triggering worker"
       SHOULD_WORK=true
     fi
   elif [ "$ACTION" = "open" ] || [ "$ACTION" = "opened" ]; then

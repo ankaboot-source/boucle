@@ -62,6 +62,14 @@ human in the loop at decision points (spec validation, MR approval).
   issue-author / maintainer amendment mechanism as `boucle:spec-review`
   and `boucle:human`). Concurrency is serialized by
   `resource_group: boucle-issue-$BOUCLE_ISSUE`. See issue #2.
+- **Feedback at review / approval** — a human comment on the ISSUE at
+  `boucle:review` or `boucle:approval` (the MR is under review, or waiting
+  for the human's approval) is feedback or a change request. Dispatch
+  relabels to `boucle:todo` and re-triggers the worker on the existing
+  branch/MR, same as a comment at `boucle:human`. Re-assigning the bot at
+  `boucle:approval` is the same take-it-back and also re-triggers the
+  worker, not triage. Emoji awards and label churn never trigger work.
+  Consumer #432: both signals were silently ignored before this branch.
 
 ## Do-Not-Disturb (DND)
 
