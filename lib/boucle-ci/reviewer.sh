@@ -145,6 +145,31 @@ boucle_review_command_evidence() {
   return 0
 }
 
+# boucle_reviewer_set_transition_label <detail-label> <gross-label>
+#
+# Reviewer-side counterpart of the worker's "amend in flight" guard
+# (worker.sh, before its boucle:review transition). A human comment on the
+# ISSUE at boucle:review/approval is routed by dispatch to the worker: it
+# sets boucle:todo + boucle::status::bot and chains an amend-worker. If this
+# reviewer run then writes its terminal label (PASS → boucle:approval,
+# FAIL/UNCERTAIN → boucle:todo or boucle:human), it overwrites boucle:todo;
+# the queued worker then refuses to run (worker.sh only accepts
+# boucle:todo / boucle:working), and the human's comment is silently lost.
+#
+# Re-read the LIVE labels at the transition site: when boucle:todo is
+# present, preserve the queue and skip the label write. The verdict itself
+# has already been posted — only the transition is deferred to the queued
+# amend-worker, which will move the issue to review when it finishes.
+boucle_reviewer_set_transition_label() {
+  local new="$1" gross="$2" current
+  current=$(forge_issue_labels_get "$BOUCLE_ISSUE" 2> /dev/null || echo "")
+  if echo "$current" | tr ',' '\n' | grep -qx "boucle:todo"; then
+    echo "[boucle] Amend-in-flight detected: issue #$BOUCLE_ISSUE is at boucle:todo (a human commented during this run). Preserving the amend queue — skipping the $new label transition; the queued amend-worker will run with the comment."
+    return 0
+  fi
+  set_boucle_label "$BOUCLE_ISSUE" "$new" "$gross"
+}
+
 boucle_ci_reviewer() {
   # Disable pipefail: grep in $(...) exits 1 on no-match, killing the script
   # under set -eo pipefail. Without pipefail, the var is just empty (which
@@ -243,7 +268,7 @@ boucle_ci_reviewer() {
         echo "FAIL: recovery note could not be posted on issue #$BOUCLE_ISSUE — NOT changing state (retry instead of muting)." >&2
         exit 1
       fi
-      set_boucle_label "$BOUCLE_ISSUE" "boucle:merging" "boucle::status::bot"
+      boucle_reviewer_set_transition_label "boucle:merging" "boucle::status::bot"
       if chain_to_role "$BOUCLE_ISSUE" "post-merge"; then
         # Refresh the board — the issue moved off boucle:review (lesson #97).
         boucle_board_upsert || true
@@ -257,7 +282,7 @@ boucle_ci_reviewer() {
         echo "FAIL: escalation note could not be posted on issue #$BOUCLE_ISSUE — NOT escalating to boucle:human (retry instead of muting)." >&2
         exit 1
       fi
-      set_boucle_label "$BOUCLE_ISSUE" "boucle:human" "boucle::status::human"
+      boucle_reviewer_set_transition_label "boucle:human" "boucle::status::human"
       boucle_board_upsert || true
       exit 1
     elif [ -n "$CLOSED_MR_STATE" ]; then
@@ -275,7 +300,7 @@ boucle_ci_reviewer() {
       case ",$ISSUE_LABELS," in
         *",boucle:review,"* | *",boucle:approval,"*)
           echo "boucle: a closed MR exists while issue #$BOUCLE_ISSUE is at review/approval — transitioning to boucle:done"
-          set_boucle_label "$BOUCLE_ISSUE" "boucle:done" "boucle::status::done"
+          boucle_reviewer_set_transition_label "boucle:done" "boucle::status::done"
           close_issue "$BOUCLE_ISSUE"
           forge_issue_note "$BOUCLE_ISSUE" "✅ Reviewer: no open $(forge_mr_term) found, but a closed $(forge_mr_term) exists for this issue. Marked boucle:done and closed."
           # Refresh the board — the issue moved to done/closed (lesson #97).
@@ -294,7 +319,7 @@ boucle_ci_reviewer() {
         echo "FAIL: escalation note could not be posted on issue #$BOUCLE_ISSUE — NOT escalating to boucle:human (retry instead of muting)." >&2
         exit 1
       fi
-      set_boucle_label "$BOUCLE_ISSUE" "boucle:human" "boucle::status::human"
+      boucle_reviewer_set_transition_label "boucle:human" "boucle::status::human"
     fi
     exit 1
   fi
@@ -350,7 +375,7 @@ boucle_ci_reviewer() {
     ITERATION="${BOUCLE_ITERATION:-1}"
     MAX_ITER="${BOUCLE_MAX_ITERATIONS:-5}"
     echo "FAIL: worker shipped zero commits (MR !${MR_IID} empty — base_sha == head_sha). Re-triggering worker (iteration $((ITERATION + 1))/$MAX_ITER)." >&2
-    set_boucle_label "$BOUCLE_ISSUE" "boucle:todo" "boucle::status::bot"
+    boucle_reviewer_set_transition_label "boucle:todo" "boucle::status::bot"
     forge_issue_note "$BOUCLE_ISSUE" "🔄 Worker shipped zero commits ($(forge_mr_ref "$MR_IID") has empty diff). Re-running the worker (iteration $((ITERATION + 1))/$MAX_ITER).$(job_link)" || true
     if [ "$ITERATION" -lt "$MAX_ITER" ]; then
       chain_to_role "$BOUCLE_ISSUE" "worker" BOUCLE_ITERATION=$((ITERATION + 1))
@@ -360,7 +385,7 @@ boucle_ci_reviewer() {
         echo "FAIL: escalation note could not be posted on issue #$BOUCLE_ISSUE — NOT escalating to boucle:human (retry instead of muting)." >&2
         exit 1
       fi
-      set_boucle_label "$BOUCLE_ISSUE" "boucle:human" "boucle::status::human"
+      boucle_reviewer_set_transition_label "boucle:human" "boucle::status::human"
     fi
     exit 1
   fi
@@ -833,7 +858,7 @@ boucle_ci_reviewer() {
       # which merges serially to avoid conflicts.
       assign_mr_to_author
       # Set boucle:approval (waits for author to approve the MR natively)
-      set_boucle_label "$BOUCLE_ISSUE" "boucle:approval" "boucle::status::human"
+      boucle_reviewer_set_transition_label "boucle:approval" "boucle::status::human"
       local mr_ref mr_term approve_instr
       mr_ref=$(forge_mr_ref "$MR_IID")
       mr_term=$(forge_mr_term)
@@ -863,6 +888,26 @@ boucle_ci_reviewer() {
           approval_suffix=$(printf '%s\n\n👍 **this comment** to approve and merge.\n\n<!-- boucle:approval-request v=1 -->' "$approval_suffix")
         fi
       fi
+      # The approval request MUST also reach the ISSUE, not only the MR
+      # verdict comment: the issue is where the human follows the loop's
+      # conversation. A consumer issue (#432) reached boucle:approval and
+      # its author wrote "je ne trouve pas … à valider" — from the issue,
+      # the only traces were bare "mentioned in merge request" system
+      # notes and a label flip. The marker is the idempotence key: it
+      # carries the MR iid, so a reviewer re-run (which posts PASS again)
+      # does not duplicate the note, while a later PASS for a DIFFERENT
+      # MR still posts. It is deliberately DISTINCT from
+      # <!-- boucle:approval-request v=1 --> (the mono-user emoji-poll
+      # marker on the MR verdict note) — never reuse that one here, or
+      # the doctor would poll an issue note nobody reacts to.
+      local approval_marker approval_notice issue_approval_notified=false
+      approval_marker="<!-- boucle:approval-notice v=1 mr=$MR_IID -->"
+      # The <!-- boucle:agent --> stamp is written explicitly so it sits
+      # BEFORE the approval marker: forge_issue_note appends the agent
+      # stamp when absent, which would otherwise make the approval marker
+      # no longer the note's last line (stamp_agent_marker is idempotent,
+      # so an explicit stamp is left untouched).
+      approval_notice=$(printf '✅ Reviewer verdict: **PASS**. %s is ready to merge.\n\nThe %s has been assigned to you for approval. To approve and merge, %s [%s](%s). The merger will then rebase the %s onto %s and merge it serially (avoiding conflicts with other approved %ss).\n\n<!-- boucle:agent -->\n%s' "$mr_ref" "$mr_term" "$approve_instr" "$mr_ref" "$MR_URL" "$mr_term" "${BOUCLE_DEFAULT_BRANCH:-${CI_DEFAULT_BRANCH:-master}}" "$mr_term" "$approval_marker")
       # Amend the verdict comment with the approval instruction. If the
       # verdict note ID is known (agent posted it, or log-scraping
       # recovered it), update in place. If not (edge case: note ID
@@ -878,6 +923,7 @@ boucle_ci_reviewer() {
           local fallback_msg
           fallback_msg=$(printf '✅ Reviewer verdict: **PASS**. %s is ready to merge.\n\nThe %s has been assigned to you for approval. To approve and merge, %s [%s](%s). The merger will then rebase the %s onto %s and merge it serially (avoiding conflicts with other approved %ss).' "$mr_ref" "$mr_term" "$approve_instr" "$mr_ref" "$MR_URL" "$mr_term" "${BOUCLE_DEFAULT_BRANCH:-${CI_DEFAULT_BRANCH:-master}}" "$mr_term")
           forge_issue_note "$BOUCLE_ISSUE" "$fallback_msg" || true
+          issue_approval_notified=true
         fi
       else
         # Edge case: verdict note ID not captured (API hiccup, jq parse
@@ -887,6 +933,21 @@ boucle_ci_reviewer() {
         local fallback_msg
         fallback_msg=$(printf '✅ Reviewer verdict: **PASS**. %s is ready to merge.\n\nThe %s has been assigned to you for approval. To approve and merge, %s [%s](%s). The merger will then rebase the %s onto %s and merge it serially (avoiding conflicts with other approved %ss).' "$mr_ref" "$mr_term" "$approve_instr" "$mr_ref" "$MR_URL" "$mr_term" "${BOUCLE_DEFAULT_BRANCH:-${CI_DEFAULT_BRANCH:-master}}" "$mr_term")
         forge_issue_note "$BOUCLE_ISSUE" "$fallback_msg" || true
+        issue_approval_notified=true
+      fi
+      # Post the approval notice on the issue (unless a fallback above
+      # already notified it in this run). Fail-open: a failed post warns
+      # and never fails the reviewer job — the MR verdict note still
+      # carries the instruction.
+      if [ "$issue_approval_notified" = false ]; then
+        if forge_issue_notes "$BOUCLE_ISSUE" 2> /dev/null \
+          | jq -e --arg marker "$approval_marker" '[.[] | select((.body // "") | contains($marker))] | length > 0' > /dev/null 2>&1; then
+          echo "Approval notice already present on issue #$BOUCLE_ISSUE for $mr_ref — skipping duplicate."
+        elif forge_issue_note "$BOUCLE_ISSUE" "$approval_notice"; then
+          echo "Posted approval notice on issue #$BOUCLE_ISSUE for $mr_ref."
+        else
+          echo "[boucle] WARN: approval notice could not be posted on issue #$BOUCLE_ISSUE — the $mr_term verdict note still carries the approval instruction." >&2
+        fi
       fi
       # Race condition recovery: the human may have approved the MR
       # BEFORE the reviewer finished (the dispatch `approved` handler
@@ -919,7 +980,7 @@ boucle_ci_reviewer() {
         # The final-attempt warning now lives in the MR description (written by
         # the worker when it starts the last iteration), so the reviewer no
         # longer posts a separate notice here.
-        set_boucle_label "$BOUCLE_ISSUE" "boucle:todo" "boucle::status::bot"
+        boucle_reviewer_set_transition_label "boucle:todo" "boucle::status::bot"
         # Chain back to worker with incremented iteration
         chain_to_role "$BOUCLE_ISSUE" "worker" BOUCLE_ITERATION=$((ITERATION + 1))
       else
@@ -931,7 +992,7 @@ boucle_ci_reviewer() {
           echo "FAIL: escalation note could not be posted on issue #$BOUCLE_ISSUE — NOT escalating to boucle:human (retry instead of muting)." >&2
           exit 1
         fi
-        set_boucle_label "$BOUCLE_ISSUE" "boucle:human" "boucle::status::human"
+        boucle_reviewer_set_transition_label "boucle:human" "boucle::status::human"
         # Assign the MR to the issue author so they're notified that human
         # intervention is required. Without this, the user never gets a
         # signal that the loop exhausted its iterations (issue #35 on
@@ -957,7 +1018,7 @@ boucle_ci_reviewer() {
         echo "FAIL: escalation note could not be posted on issue #$BOUCLE_ISSUE — NOT escalating to boucle:human (retry instead of muting)." >&2
         exit 1
       fi
-      set_boucle_label "$BOUCLE_ISSUE" "boucle:human" "boucle::status::human"
+      boucle_reviewer_set_transition_label "boucle:human" "boucle::status::human"
       # Assign the MR to the issue author on escalation (same rationale as
       # the FAIL-after-max branch above).
       assign_mr_to_author
@@ -987,7 +1048,7 @@ boucle_ci_reviewer() {
         echo "FAIL: escalation note could not be posted on issue #$BOUCLE_ISSUE — NOT escalating to boucle:human (retry instead of muting)." >&2
         exit 1
       fi
-      set_boucle_label "$BOUCLE_ISSUE" "boucle:human" "boucle::status::human"
+      boucle_reviewer_set_transition_label "boucle:human" "boucle::status::human"
       assign_mr_to_author
     fi
     exit 1

@@ -220,9 +220,11 @@ stateDiagram-v2
     review --> approval: reviewer PASS
     review --> todo: reviewer FAIL (retry, iter < max)
     review --> human: reviewer FAIL (iter cap) / UNCERTAIN / no verdict
+    review --> todo: human comment on the issue (amend)
     approval --> merging: human approved MR (native Approve button)
     approval --> review: MR updated (push to boucle/<iid>-<slug>)
     approval --> human: MR closed without merge
+    approval --> todo: human comment on the issue / bot re-assigned (take back)
     merging --> done: merge succeeded + e2e PASS
     merging --> human: merge conflict / not mergeable
     done --> [*]
@@ -328,6 +330,7 @@ harness MUST use the markers correctly or dispatch will misroute its writes.
 | `<!-- boucle:allow-list v=1 user=<username> -->` | `v=1 user=<author-username>` | boucle.sh (check_allow_list_gate — rejection note) | — | Posted on an issue whose resolved human reporter is not in `BOUCLE_ALLOWED_USERS`. The issue is not accepted by the loop (no role triggered). Fail-open when the variable is unset (legacy). |
 | `<!-- boucle:interactive v=1 -->` | `v=1` | bin/boucle (cmd_pause, cmd_resume, cmd_restart — interactive harness) | — | Marks a comment posted by the interactive harness (`boucle pause`/`resume`/`restart`). Distinguishes a voluntary human takeover from a `boucle:human` escalation. Informational — dispatch does not act on it. |
 | `<!-- boucle:approval-request v=1 -->` | `v=1` (no attrs) | reviewer agent (posted on the PR via `forge_mr_note` when `boucle_mono_user` is true) | doctor (jq: `select(.body \| contains("boucle:approval-request"))`, then `forge_note_reactions` polls for a canonical approval emoji) | Mono-user PR approval gate: GitHub blocks self-review, so the reviewer posts this note on the PR and the human reacts 👍 to approve. The doctor's `doctor_mr_approval_emoji` polls the note's reactions and triggers the merger when a non-bot user reacted with a canonical approval emoji (👍 ❤️ 🚀 🎉). Replaces the old `VERDICT: PASS` auto-merge (no human signal). |
+| `<!-- boucle:approval-notice v=1 mr=<iid> -->` | `v=1 mr=<MR-IID>` | reviewer PASS branch (`lib/boucle-ci/reviewer.sh`, via `forge_issue_note` on the ISSUE) | reviewer PASS branch itself (`forge_issue_notes` + `contains(marker)`, to avoid posting the notice twice) | The MR `<iid>` awaits the human's approval. Posted on the ISSUE — not only as a suffix on the MR verdict note — so the author sees the approval request where they follow the loop's conversation. The MR iid is the idempotence key: a reviewer re-run for the same MR does not duplicate the notice, while a PASS for a different MR posts anew. Deliberately distinct from `boucle:approval-request` (the mono-user emoji-poll marker on the MR note). |
 | `<!-- boucle:opt-out v=1 -->` | `v=1` (no attrs) | dispatch.sh:929 (human label-removal webhook, #124) | dispatch.sh:926 (idempotency — marker already present), doctor.sh:499 (unlabeled scan skip) | Posted when a human removes the `boucle:*` labels (GitLab `.changes.labels.previous` / GitHub `unlabeled` event): the explicit "leave the loop" signal. Idempotent — later events no-op against it. The doctor's unlabeled scan skips tombstones so the issue is never re-appropriated; re-adding `boucle:triage` or assigning the bot re-enters the loop normally. |
 | `<!-- boucle:propagated v=1 engine=<version> sha256=<hex> -->` | `v=1 engine=<version> sha256=<64-hex>` | `propagation_write` (bin/lib/root-doc-propagation.sh) on a consumer-root `SKILL.md` | `propagation_marker_read` / `root_doc_drift_state` (bin/update, bin/doctor) | First line of a projected engine-owned doc. Records the sha256 of the engine body so `bin/update` detects local edits and backs them up instead of overwriting silently; the same line states that the file is engine-owned and must be edited upstream. |
 
@@ -367,8 +370,11 @@ Two re-queue paths exist, and they are **not** equivalent.
 bot to an issue (any idle state: `boucle:human`, `boucle:needs-info` without
 reply, unlabeled, `boucle:todo`, `boucle:spec-review`), the `issue update`
 webhook fires with an assignee change. Dispatch detects `BOT_JUST_ASSIGNED`
-(dispatch.sh:504-539) and routes to triage from any idle state. This is the
-explicit "reopen and resume" signal.
+(dispatch.sh:504-539) and routes to triage from any idle state — EXCEPT
+`boucle:approval`, where the implementation and the MR already exist: there
+the assignment is
+a take-it-back and re-triggers the **worker** (§4.6b), never triage. This
+is the explicit "reopen and resume" signal.
 
 **A plain note on an issue at `boucle:human` is routed by whether a worker
 run ever left a durable trace** — `dispatch_human_note_work_exists` in
@@ -511,6 +517,18 @@ PR's source branch via `forge_mr_get` (it is not in the payload). Without
 this, the PR's (empty) labels would trip the dispatch ABORT gate and human PR
 feedback could never re-trigger the worker.
 
+### 4.6b Comment on the issue at `boucle:review` / `boucle:approval` — worker re-run
+
+A human note on the **issue** (not the MR) while it sits at `boucle:review`
+or `boucle:approval` is feedback, a change request or a question. Dispatch
+rewrites the label to `boucle:todo` and re-triggers the worker with the note
+thread — exactly like `boucle:human` and the in-flight amend at
+`boucle:working`: the existing branch and MR are reused, no new
+implementation starts. Only a text note triggers work; an emoji award or
+label churn does not. Re-assigning the bot at `boucle:approval` is the same
+signal (a take-it-back), routed to the worker rather than triage (§4.1).
+Consumer #432: both signals were silent no-ops before this branch existed.
+
 ### 4.7 Closed-issue guard
 
 Any webhook (note/emoji/update) on a **closed issue** is a no-op
@@ -583,10 +601,25 @@ as a human reply (I7).
 
 The worker branch is `boucle/<iid>-<slug>` (e.g. `boucle/42-fix-nav-link`).
 `boucle_branch_name` (lib/boucle.sh) derives the slug deterministically from
-the issue title: lowercase, kebab-case, max 40 chars, truncated at a word
-boundary when possible. The name MUST stay deterministic — same issue → same
-branch across iterations. When the title is empty or the fetch fails, the
-name falls back to the legacy bare `boucle/<iid>`.
+the issue title: ASCII-only (accented Latin letters are folded to their ASCII
+base, e.g. `é`→`e`, `ç`→`c`, `œ`→`oe`, `ß`→`ss`), lowercase, kebab-case, max
+40 chars, truncated at a word boundary when possible. The pipeline runs under
+`LC_ALL=C`, so the same title yields the same slug whatever locale the runner
+exports — a locale-dependent name once forked a second branch and a second MR
+for one issue. The name MUST stay deterministic — same issue → same branch
+across iterations. When the title is empty, the fetch fails, or it has no
+transliterable ASCII letter, the name falls back to the legacy bare
+`boucle/<iid>`.
+
+When an OPEN MR already exists for the issue, the worker reuses that MR's
+`source_branch` instead of the computed name: `source_branch` is authoritative
+(it carries every prior iteration, whatever the slug), it is fetched and
+checked out from `origin`, and the retry strategies (reset/preserve/rebase)
+apply to it in every runner state. This prevents a title edit (or a legacy
+slug) from forking a second branch and a second MR. The reused branch MUST
+carry the issue's `boucle/<iid>` protocol key — the same prefix-match rule as
+the lookup — so a textual near-match (`boucle/4320-…` for issue 432) never
+captures the checkout.
 
 `boucle/<iid>` remains the **protocol key**: every MR lookup
 (`forge_mr_lookup_by_branch`) prefix-matches on it, so an issue-title edit

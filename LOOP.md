@@ -72,6 +72,14 @@ human in the loop at decision points (spec validation, MR approval).
   no durable "spec approved" marker, so the absence of evidence routes to
   triage, never to the worker. Re-assigning the bot remains the
   unconditional re-queue. See issue #289.
+- **Feedback at review / approval** — a human comment on the ISSUE at
+  `boucle:review` or `boucle:approval` (the MR is under review, or waiting
+  for the human's approval) is feedback or a change request. Dispatch
+  relabels to `boucle:todo` and re-triggers the worker on the existing
+  branch/MR, same as a comment at `boucle:human`. Re-assigning the bot at
+  `boucle:approval` is the same take-it-back and also re-triggers the
+  worker, not triage. Emoji awards and label churn never trigger work.
+  Consumer #432: both signals were silently ignored before this branch.
 
 ## Do-Not-Disturb (DND)
 
