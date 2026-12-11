@@ -621,7 +621,7 @@ _Maintained by boucle. Edited in place — do not reply here; act on the linked 
           | select(($seen_ids | index($id)) | not)
           | select($ilabels | any(. as $l | $sect | index($l)))
           | [ $id,
-              "| #\($id) | \((.title // "")[0:70]) | \(($ilabels | map(select(startswith("boucle:")) | sub("^boucle:"; "")) | map(select($sect_short | index(.))) | first // "?")) | \((.updated_at // "")[0:10]) |"
+              "| #\($id) | \((.title // "")[0:70]) | \(($ilabels | map(select(startswith("boucle:")) | sub("^boucle:"; "")) | map(select(. as $l | $sect_short | index($l))) | first // "?")) | \((.updated_at // "")[0:10]) |"
             ] | @tsv
         ' 2> /dev/null || true)
     body="${body}
