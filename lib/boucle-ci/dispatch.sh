@@ -774,6 +774,19 @@ boucle_ci_dispatch() {
       # not the worker. Any other comment at boucle:approval is feedback →
       # re-trigger the worker (the human is reviewing, not approving).
       MR_NOTE_LABELS_FOR_GATE=$(forge_issue_labels_get "$MR_NOTE_ISSUE_IID" 2> /dev/null || echo "")
+      # Loop-ownership guard (#311): the `boucle/<iid>` branch prefix proves
+      # the naming convention, NOT loop ownership — the consumer charter
+      # mandates that interactive harness MRs also commit on
+      # `boucle/<iid>-<slug>` (a differently-named branch makes the merger
+      # unable to resolve it). An issue that carries no boucle label is a
+      # plain issue: a human note on its MR MUST NOT label it, assign the
+      # bot or summon the worker. Both entry routes (boucle:triage label,
+      # bot assignment) leave a boucle label before any loop job runs, so
+      # this already-fetched list is the ownership proof — no extra call.
+      if ! printf '%s\n' "$MR_NOTE_LABELS_FOR_GATE" | tr ',' '\n' | grep -qE '^boucle:{1,2}[a-z]'; then
+        echo "Note on MR !${MR_NOTE_IID} (issue #$MR_NOTE_ISSUE_IID) but the issue carries no boucle label — not the loop's, skipping"
+        dispatch_noop
+      fi
       if echo "$MR_NOTE_LABELS_FOR_GATE" | grep -q "boucle:approval"; then
         MR_NOTE_BODY=$(dispatch_note_body)
         MR_NOTE_FIRST_LINE=$(printf '%s' "$MR_NOTE_BODY" | head -n 1 | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
