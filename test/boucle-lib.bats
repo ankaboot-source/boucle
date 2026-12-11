@@ -2649,3 +2649,86 @@ SCRIPT
   assert_output --partial "WARN: BOUCLE_DEPLOY_ATTEMPT_TIMEOUT=99999 clamped to 3600"
   assert_output --partial "ATTEMPTS=1"
 }
+
+# ── boucle_branch_name: locale-independent ASCII slug ─────────────────
+# The worker computes the branch name on whatever runner/image picks the
+# job up. The slug MUST NOT depend on the process locale: the incident
+# (consumer issue #432, "Réponses aux formulaire Je rejoins") produced
+# `boucle/432-r-ponses-...` under LC_ALL=C and `boucle/432-réponses-...`
+# under a UTF-8 locale — two branches, two open MRs for one issue.
+
+# run_branch_name <locale> <title>: print boucle_branch_name 432 with the
+# issue title stubbed and the whole process forced to <locale>.
+run_branch_name() {
+  local loc="$1" title="$2"
+  LC_ALL="$loc" bash -c '
+    BOUCLE_FORGE_HOST=h CI_PROJECT_ID=1
+    TITLE="$1"
+    forge_issue_get() { jq -n --arg t "$TITLE" "{title: \$t}"; }
+    source lib/boucle.sh
+    boucle_branch_name 432
+  ' -- "$title"
+}
+
+@test "boucle_branch_name transliterates accents to ASCII under LC_ALL=C" {
+  # é must fold to e, never collapse to '-' (the old byte-wise collapse)
+  # and never survive into the branch name.
+  run run_branch_name C "Réponses aux formulaire Je rejoins"
+  assert_success
+  assert_output "boucle/432-reponses-aux-formulaire-je-rejoins"
+}
+
+@test "boucle_branch_name gives the same slug under C and every available UTF-8 locale" {
+  # The invariant: the name is a function of the title ONLY. A UTF-8
+  # locale must not keep the accented letter where C drops it.
+  local loc checked=0 out
+  while IFS= read -r loc; do
+    [ -n "$loc" ] || continue
+    checked=$((checked + 1))
+    out=$(run_branch_name "$loc" "Réponses aux formulaire Je rejoins")
+    [ "$out" = "boucle/432-reponses-aux-formulaire-je-rejoins" ] \
+      || fail "locale '$loc' produced '$out' (expected the C-locale slug)"
+  done < <(locale -a 2> /dev/null | grep -iE '^(C|fr_FR|en_US)\.utf-?8$')
+  [ "$checked" -gt 0 ] || skip "no UTF-8 locale installed (C.utf8/fr_FR.UTF-8/en_US.UTF-8)"
+}
+
+@test "boucle_branch_name transliterates the whole accented Latin set" {
+  # é/è/ê/ë→e, à/â/ä→a, ç→c, ñ→n, ô/ö→o, ù/û/ü→u, î/ï→i, œ→oe, æ→ae, ß→ss
+  # — upper-case equivalents included (they are lowercased after folding).
+  run run_branch_name C "ÉÀÇñ Ùü Îï Œ æ ß"
+  assert_success
+  assert_output "boucle/432-eacn-uu-ii-oe-ae-ss"
+}
+
+@test "boucle_branch_name leaves an ASCII title untouched" {
+  run run_branch_name C "Fix the login form"
+  assert_success
+  assert_output "boucle/432-fix-the-login-form"
+}
+
+@test "boucle_branch_name keeps ASCII-only output for a non-Latin title (falls back to boucle/<iid>)" {
+  # No Latin transliteration exists for CJK/Arabic: the slug collapses to
+  # nothing, so the protocol key alone is the deterministic branch name.
+  run run_branch_name C "日本語のタイトル"
+  assert_success
+  assert_output "boucle/432"
+
+  run run_branch_name C "إصلاح النموذج"
+  assert_success
+  assert_output "boucle/432"
+}
+
+@test "boucle_branch_name falls back to boucle/<iid> for an empty title" {
+  run run_branch_name C ""
+  assert_success
+  assert_output "boucle/432"
+}
+
+@test "boucle_branch_name emits an ASCII-only slug matching the branch grammar" {
+  local out
+  out=$(run_branch_name C "Réponses aux formulaire Je rejoins — 2026!")
+  [ "$out" = "boucle/432-reponses-aux-formulaire-je-rejoins-2026" ] \
+    || fail "unexpected slug '$out'"
+  printf '%s' "$out" | LC_ALL=C grep -qE '^boucle/[0-9]+(-[a-z0-9]+)*$' \
+    || fail "slug '$out' is not ASCII [a-z0-9-]"
+}
