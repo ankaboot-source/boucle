@@ -1629,3 +1629,104 @@ run_dispatch_note_payload() {
   assert_output --partial "CHAIN 123 worker"
   [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
 }
+
+# ── boucle:human without prior worker work (issue #289) ──────────────────
+# A human note on an issue at boucle:human used to launch the worker
+# unconditionally. That branch assumes boucle:human was reached AFTER a
+# worker run (feedback on an implementation). But an issue can sit at
+# boucle:human with no spec ever approved and no worker run (triage itself
+# escalates there pre-implementation; an author can swap
+# boucle:spec-review for boucle:human). There, the comment must re-trigger
+# TRIAGE — the worker would otherwise implement an unapproved spec.
+#
+# dispatch_human_note_work_exists <iid> decides: 0 = a worker run left a
+# durable trace (MR on boucle/<iid>[-slug] in any state, remote branch
+# boucle/<iid>[-slug], or a note carrying the state marker); 1 = no trace,
+# INCLUDING when the forge lookup fails or answers nothing.
+
+human_work_stubs_none() {
+  forge_mr_lookup_by_branch() { echo ""; }
+  forge_branch_list() { echo ""; }
+  forge_issue_notes() { echo "[]"; }
+}
+
+extract_human_note_block() {
+  awk '
+    /^  elif echo "\$LABELS" \| grep -q "boucle:human"; then$/ { p = 1 }
+    p == 1 { print }
+    p == 1 && /^  elif echo "\$LABELS" \| grep -q "boucle:working"/ { exit }
+  ' lib/boucle-ci/dispatch.sh
+}
+
+@test "human note, no worker work: no MR, no branch, no state note → no work" {
+  human_work_stubs_none
+  run dispatch_human_note_work_exists 359
+  assert_failure
+}
+
+@test "human note, no worker work: an open MR on the issue branch → work exists" {
+  human_work_stubs_none
+  forge_mr_lookup_by_branch() { [ "$2" = "opened" ] && echo 412 || echo ""; }
+  run dispatch_human_note_work_exists 359
+  assert_success
+}
+
+@test "human note, no worker work: a merged MR on the issue branch → work exists" {
+  human_work_stubs_none
+  forge_mr_lookup_by_branch() { [ "$2" = "merged" ] && echo 412 || echo ""; }
+  run dispatch_human_note_work_exists 359
+  assert_success
+}
+
+@test "human note, no worker work: a remote worker branch → work exists" {
+  human_work_stubs_none
+  forge_branch_list() { echo "boucle/359-mise-en-avant"; }
+  run dispatch_human_note_work_exists 359
+  assert_success
+}
+
+@test "human note, no worker work: a sibling branch number is NOT this issue's work" {
+  human_work_stubs_none
+  # boucle/35 is a prefix of boucle/359-…: a text prefix match must not
+  # make another issue's branch count as work on #359.
+  forge_branch_list() { printf '%s\n' "boucle/3590-other" "boucle/35-sibling"; }
+  run dispatch_human_note_work_exists 359
+  assert_failure
+}
+
+@test "human note, no worker work: a state note → work exists" {
+  human_work_stubs_none
+  forge_issue_notes() {
+    echo '[{"id":1,"body":"intro\n<!-- boucle:state v=1 -->\n<details>","author":{"username":"up-bot"},"system":false}]'
+  }
+  run dispatch_human_note_work_exists 359
+  assert_success
+}
+
+@test "human note, no worker work: a failing forge lookup → no work (triage, never the worker)" {
+  human_work_stubs_none
+  forge_mr_lookup_by_branch() { return 1; }
+  forge_branch_list() { return 1; }
+  forge_issue_notes() { return 1; }
+  run dispatch_human_note_work_exists 359
+  assert_failure
+}
+
+@test "human note, no worker work: the boucle:human branch routes to triage without work, worker with work" {
+  block=$(extract_human_note_block)
+  [ -n "$block" ] || { echo "boucle:human note block not found"; false; }
+  echo "$block" | grep -q 'OBJECT_KIND" = "note"'
+  echo "$block" | grep -q 'dispatch_human_actor; then'
+  echo "$block" | grep -q 'dispatch_human_note_work_exists'
+  echo "$block" | grep -q 'SHOULD_WORK=true'
+  echo "$block" | grep -q 'SHOULD_TRIAGE=true'
+}
+
+@test "human note, no worker work: a bot-authored or non-note event on boucle:human still does nothing" {
+  block=$(extract_human_note_block)
+  # The only two flags in the block sit inside the human-note guard.
+  flags=$(printf '%s\n' "$block" | grep -cE 'SHOULD_(WORK|TRIAGE)=true')
+  guarded=$(printf '%s\n' "$block" | grep -cE '^\s+(SHOULD_(WORK|TRIAGE)=true|\s*if dispatch_human_note_work_exists)')
+  [ "$flags" -eq 2 ]
+  printf '%s\n' "$block" | grep -qE 'if \[ "\$OBJECT_KIND" = "note" \] && dispatch_human_actor; then'
+}

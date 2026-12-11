@@ -227,6 +227,8 @@ stateDiagram-v2
     merging --> human: merge conflict / not mergeable
     done --> [*]
     human --> triage: human re-assigns bot (BOT_JUST_ASSIGNED)
+    human --> triage: human comment, no prior worker work
+    human --> todo: human comment on prior worker work
     human --> [*]: human closes issue
     split --> triage: all sub-issues closed (parent re-queued)
     blocked --> todo: dependency closed (unblock)
@@ -344,7 +346,7 @@ harness MUST use the markers correctly or dispatch will misroute its writes.
 | `## Depends on` | section header | bin/lib/depends-on.sh:57,61 (awk fallback) | Fallback parsing of dependencies when the `<!-- boucle:depends-on -->` marker is absent. Mirrors the `## Parent issue` pattern. |
 | `## Approach` | section header in `state.md` | worker.sh:482 (sed extraction), :551 (MR description) | The worker's implementation approach, extracted from `state.md` into the MR description. The reviewer reads it to verify doc conformance. |
 | `VERDICT: PASS\|FAIL\|UNCERTAIN` | line-anchored (`^VERDICT:`) | reviewer.sh:299,320,358,363; e2e.sh (same pattern) | The verdict line. MUST be start-of-line anchored in greps (LESSONS.yml lesson #41) — an unanchored grep matches shell traces containing the substring. |
-| `BOT_JUST_ASSIGNED` | assignee-change detection | dispatch.sh:504-539 | The real "re-queue after boucle:human" mechanism (§4.1). Detected from `.changes.assignees` on the `issue update` webhook, not from a comment. |
+| `BOT_JUST_ASSIGNED` | assignee-change detection | dispatch.sh:504-539 | The unconditional "re-queue after boucle:human" mechanism (§4.1). Detected from `.changes.assignees` on the `issue update` webhook, not from a comment. A human comment also re-queues, but only to triage when no worker work exists on the issue. |
 | Emoji `thumbsup` `heart` `rocket` `tada` | emoji award on a Note | dispatch.sh (`BOUCLE_SPEC_APPROVAL_EMOJIS="thumbsup heart rocket tada"`) | Spec approval + needs-info re-trigger. Valid on an issue at `boucle:spec-review` (approve spec) or `boucle:needs-info` (re-trigger after action). MR approval is the native Approve button, NOT an emoji. |
 | Emoji `eyes` (👀) | emoji award on an **Issue** | written by triage.sh (`ack_issue_taken`, `BOUCLE_ACK_EMOJI="eyes"`); discarded by dispatch.sh | **Bot → human** acknowledgement: triage has picked the issue up. The only signal boucle writes as a reaction; deliberately outside the spec-approval set so it can never read as approval. Carries no routing meaning in either direction — dispatch skips issue-level 👀 events (§4.8). |
 
@@ -357,20 +359,43 @@ interacts with the loop. Every handoff is a webhook event routed by dispatch.
 The primitives below are extracted from `lib/boucle-ci/dispatch.sh` — they are
 the real mechanisms, not invented verbs.
 
-### 4.1 Re-queue after `boucle:human` — bot reassignment
+### 4.1 Re-queue after `boucle:human` — bot reassignment, or a comment
 
-**`boucle:human` is a dead-end for comments.** A plain note on an issue at
-`boucle:human` matches no dispatch branch and falls through to `exit 0` —
-nothing happens. The ONLY re-queue path is **re-assigning the issue to the bot**.
+Two re-queue paths exist, and they are **not** equivalent.
 
-When a human assigns the bot to an issue (any idle state: `boucle:human`,
-`boucle:needs-info` without reply, unlabeled, `boucle:todo`, `boucle:spec-review`),
-the `issue update` webhook fires with an assignee change. Dispatch detects
-`BOT_JUST_ASSIGNED` (dispatch.sh:504-539) and routes to triage from any idle
-state. This is the explicit "reopen and resume" signal.
+**Re-assigning the bot** is the unconditional one. When a human assigns the
+bot to an issue (any idle state: `boucle:human`, `boucle:needs-info` without
+reply, unlabeled, `boucle:todo`, `boucle:spec-review`), the `issue update`
+webhook fires with an assignee change. Dispatch detects `BOT_JUST_ASSIGNED`
+(dispatch.sh:504-539) and routes to triage from any idle state. This is the
+explicit "reopen and resume" signal.
 
-**A local harness that wants to re-queue a `boucle:human` issue MUST
-re-assign the bot, not post a comment.** (LESSONS.yml lesson #11, #44.)
+**A plain note on an issue at `boucle:human` is routed by whether a worker
+run ever left a durable trace** — `dispatch_human_note_work_exists` in
+dispatch.sh, which checks, in order, an MR on `boucle/<iid>[-slug]` in any
+state, a remote branch `boucle/<iid>[-slug]`, and a note carrying
+`<!-- boucle:state v=1 -->`:
+
+- **A trace exists** → the comment is feedback on an implementation. The
+  worker re-runs with the full note thread injected (`BOUCLE_ISSUE_NOTES`).
+- **No trace** → no spec was ever approved and nothing was implemented. The
+  comment re-triggers **triage**, which re-reads the notes and posts an
+  updated spec at `boucle:spec-review` for another approval round. An issue
+  reaches `boucle:human` pre-implementation all the time: triage escalates
+  there on its own (size L, `NEEDS-SPLIT` without parseable sub-issues,
+  unreadable or incomplete spec, model failure), and an author can park an
+  unapproved spec there by swapping `boucle:spec-review` for `boucle:human`.
+  The worker MUST NOT run from a comment alone in that case — it would
+  implement without an approved spec. There is no durable "spec approved"
+  marker (the approval label is stripped by the next transition), so the
+  absence of a worker trace routes to triage: **evidence never defaults to
+  the worker.**
+- A bot-authored note (carrying `<!-- boucle:agent -->`) or a note from the
+  bot account is skipped before either routing.
+
+**A local harness that wants to re-queue a `boucle:human` issue it intends
+to have the worker re-implement MUST re-assign the bot, not post a comment.**
+(LESSONS.yml lesson #11, #44.)
 
 ### 4.2 Spec approval — emoji only; a reply amends
 
