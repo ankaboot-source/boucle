@@ -612,11 +612,16 @@ _Maintained by boucle. Edited in place — do not reply here; act on the linked 
           | .[]
           | (.iid // .number) as $id
           | select($id)
-          | (.labels // [] | map(.name)) as $ilabels
+          # Label shape differs by forge/endpoint: GitHub returns objects
+          # ({"name":...}), the GitLab issues list returns plain strings.
+          # Normalize both — a bare map(.name) on strings makes jq abort,
+          # and the 2>/dev/null below then renders an EMPTY board (all four
+          # sections "Nothing.") with no error anywhere.
+          | (.labels // [] | map(if type == "object" then .name else . end)) as $ilabels
           | select(($seen_ids | index($id)) | not)
           | select($ilabels | any(. as $l | $sect | index($l)))
           | [ $id,
-              "| #\($id) | \((.title // "")[0:70]) | \(($ilabels | map(select(startswith("boucle:")) | sub("^boucle:"; "")) | map(select($sect_short | index(.))) | first // "?")) | \((.updated_at // "")[0:10]) |"
+              "| #\($id) | \((.title // "")[0:70]) | \(($ilabels | map(select(startswith("boucle:")) | sub("^boucle:"; "")) | map(select(. as $l | $sect_short | index($l))) | first // "?")) | \((.updated_at // "")[0:10]) |"
             ] | @tsv
         ' 2> /dev/null || true)
     body="${body}
@@ -637,7 +642,7 @@ ${section_rows}"
   # Read from the same snapshot — no second forge call.
   local recurring_count
   recurring_count=$(printf '%s' "$snapshot" \
-    | jq -r '[.[] | select((.labels // []) | map(.name) | any(. == "boucle:recurring"))] | length' 2> /dev/null || echo 0)
+    | jq -r '[.[] | select((.labels // []) | map(if type == "object" then .name else . end) | any(. == "boucle:recurring"))] | length' 2> /dev/null || echo 0)
   if [ "${recurring_count:-0}" -gt 0 ] 2> /dev/null; then
     body="${body}
 
