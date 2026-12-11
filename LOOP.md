@@ -61,7 +61,11 @@ human in the loop at decision points (spec validation, MR approval).
   use at `boucle:review`); it adds no new security surface (same
   issue-author / maintainer amendment mechanism as `boucle:spec-review`
   and `boucle:human`). Concurrency is serialized by
-  `resource_group: boucle-issue-$BOUCLE_ISSUE`. See issue #2.
+  `resource_group: boucle-issue-$BOUCLE_ISSUE`. MR notes re-trigger the
+  worker only on a **loop-owned** issue — one carrying a `boucle:` label:
+  the `boucle/<iid>` branch prefix is a naming convention, not ownership,
+  and the consumer charter mandates it for interactive harness MRs too,
+  so a note on an unlabelled issue's MR is a no-op. See issue #2.
 
 ## Do-Not-Disturb (DND)
 

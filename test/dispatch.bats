@@ -1569,6 +1569,10 @@ extract_empty_body_guard() {
 
 run_dispatch_note_payload() {
   local json="$1"
+  # Labels the issue carries at dispatch time. Default = loop-owned (the
+  # worker could only have run on a labelled issue); pass "" or non-boucle
+  # labels to exercise the ownership guard (#311).
+  local labels="${2-boucle:working,boucle::status::bot}"
   local dir="$BATS_TEST_TMPDIR/dispatch-note"
   mkdir -p "$dir"
   printf '%s' "$json" > "$dir/payload.json"
@@ -1579,6 +1583,7 @@ run_dispatch_note_payload() {
       PATH="$PATH" \
       BOUCLE_HOME="$BOUCLE_HOME" \
       BOUCLE_FORGE=gitlab \
+      MOCK_LABELS="$labels" \
       BOUCLE_TRIGGER_PAYLOAD="$dir/payload.json" \
       bash -c '
         set -euo pipefail
@@ -1586,7 +1591,7 @@ run_dispatch_note_payload() {
         source "$BOUCLE_HOME/lib/boucle.sh"
         source "$BOUCLE_HOME/lib/boucle-ci/dispatch.sh"
         boucle_mono_user() { return 0; }
-        forge_issue_labels_get() { printf "\n"; }
+        forge_issue_labels_get() { printf "%s\n" "${MOCK_LABELS:-}"; }
         forge_mr_notes() { printf "[]\n"; }
         forge_issue_labels_set() { :; }
         boucle_board_upsert() { :; }
@@ -1622,10 +1627,43 @@ run_dispatch_note_payload() {
   [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
 }
 
-@test "MR note: a boucle/<iid>-<slug> branch still re-triggers the worker (#285)" {
-  run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"please fix","noteable_type":"MergeRequest"},"merge_request":{"iid":7,"source_branch":"boucle/123-slug"},"user":{"username":"alice"}}'
+@test "MR note: a boucle/<iid>-<slug> branch on a loop-owned issue still re-triggers the worker (#285)" {
+  run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"please fix","noteable_type":"MergeRequest"},"merge_request":{"iid":7,"source_branch":"boucle/123-slug"},"user":{"username":"alice"}}' "boucle:working,boucle::status::bot"
   assert_success
   assert_output --partial "re-triggering worker with feedback"
   assert_output --partial "CHAIN 123 worker"
   [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
+}
+
+# ── MR-note loop-ownership guard (#311) ──────────────────────────────
+# A `boucle/<iid>` branch name is a naming convention, NOT ownership: the
+# consumer charter mandates that interactive harness MRs also commit on
+# `boucle/<iid>-<slug>` so the merger can resolve them. A note on such an
+# MR must not summon the worker when the issue carries no boucle label —
+# that hijacks work the loop was never handed, labels the issue, assigns
+# the bot and opens a duplicate MR.
+
+@test "MR note: a boucle-named MR on an unlabelled issue does not summon the worker (#311)" {
+  run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"CI verte sur les deux pipelines","noteable_type":"MergeRequest"},"merge_request":{"iid":519,"source_branch":"boucle/437-404-mentions-legales-liens"},"user":{"username":"alice"}}' ""
+  assert_success
+  assert_output --partial "carries no boucle label"
+  assert_output --partial "not the loop's"
+  refute_output --partial "re-triggering worker with feedback"
+  refute_output --partial "CHAIN 437 worker"
+  [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
+}
+
+@test "MR note: non-boucle labels only do not summon the worker (#311)" {
+  run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"please fix","noteable_type":"MergeRequest"},"merge_request":{"iid":519,"source_branch":"boucle/437-slug"},"user":{"username":"alice"}}' "bug,enhancement"
+  assert_success
+  assert_output --partial "carries no boucle label"
+  refute_output --partial "CHAIN 437 worker"
+  [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
+}
+
+@test "MR note: a gross-axis boucle label alone proves loop ownership (#311)" {
+  run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"please fix","noteable_type":"MergeRequest"},"merge_request":{"iid":519,"source_branch":"boucle/437-slug"},"user":{"username":"alice"}}' "boucle::status::bot"
+  assert_success
+  assert_output --partial "re-triggering worker with feedback"
+  assert_output --partial "CHAIN 437 worker"
 }
