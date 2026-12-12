@@ -784,21 +784,50 @@ forge_trigger_role() {
 
 forge_pipeline_list_active() {
   local issue_iid="$1"
-  # List active pipelines and filter by BOUCLE_ISSUE variable
-  local pipelines
-  pipelines=$(glab api --hostname "$BOUCLE_FORGE_HOST" "/projects/$BOUCLE_PROJECT_ID/pipelines?status=running" 2> /dev/null) || {
-    echo "[]"
-    return
-  }
-  # For each pipeline, check if BOUCLE_ISSUE matches
-  local result="[]"
-  local pid vars match
-  for pid in $(echo "$pipelines" | jq -r '.[].id' 2> /dev/null); do
-    vars=$(glab api --hostname "$BOUCLE_FORGE_HOST" "/projects/$BOUCLE_PROJECT_ID/pipelines/$pid/variables" 2> /dev/null) || continue
-    match=$(echo "$vars" | jq -r --arg iid "$issue_iid" '.[] | select(.key == "BOUCLE_ISSUE" and .value == $iid) | .value' 2> /dev/null)
-    [ -n "$match" ] && result=$(echo "$result" | jq --argjson p "{\"id\":$pid,\"status\":\"running\"}" '. + [$p]')
+  # "Active" is created + pending + running: a pipeline waiting for a
+  # runner is just as in-flight as a running one, and re-triggering on
+  # top of it duplicates the role run. Querying only `running` made the
+  # guard blind to a pipeline still being scheduled.
+  local st pipelines result="[]" pid vars
+  for st in created pending running; do
+    pipelines=$(glab api --hostname "$BOUCLE_FORGE_HOST" "/projects/$BOUCLE_PROJECT_ID/pipelines?status=$st" 2> /dev/null) || continue
+    for pid in $(echo "$pipelines" | jq -r '.[].id' 2> /dev/null); do
+      vars=$(glab api --hostname "$BOUCLE_FORGE_HOST" "/projects/$BOUCLE_PROJECT_ID/pipelines/$pid/variables" 2> /dev/null) || continue
+      # Direct match: pipelines chained through the loop always propagate
+      # BOUCLE_ISSUE.
+      if echo "$vars" | jq -e --arg iid "$issue_iid" 'any(.[]; .key == "BOUCLE_ISSUE" and .value == $iid)' > /dev/null 2>&1; then
+        result=$(echo "$result" | jq --arg id "$pid" --arg s "$st" '. + [{id:($id | tonumber),status:$s}]')
+        continue
+      fi
+      # Webhook pipelines carry no BOUCLE_ISSUE — their only variable is
+      # the raw event (TRIGGER_PAYLOAD). Match an ISSUE event about
+      # $issue_iid: issue events have .object_attributes.iid, note events
+      # on issues have .issue.iid. NEVER match merge_request events (or
+      # notes on one): an MR iid is a different sequence and must not
+      # masquerade as in-flight issue work.
+      if echo "$vars" | jq -r '.[] | select(.key == "TRIGGER_PAYLOAD") | .value // empty' 2> /dev/null \
+        | jq -e --arg iid "$issue_iid" '
+            (if (.object_kind // "") == "issue" then (.object_attributes.iid // empty)
+             elif (.object_kind // "") == "note" and ((.object_attributes.noteable_type // "") == "Issue") then (.issue.iid // empty)
+             else empty end) as $ev_iid
+            | ($ev_iid | tostring) == $iid
+          ' > /dev/null 2>&1; then
+        result=$(echo "$result" | jq --arg id "$pid" --arg s "$st" '. + [{id:($id | tonumber),status:$s}]')
+      fi
+    done
   done
   echo "$result"
+}
+
+forge_issue_label_events() {
+  local issue_iid="$1"
+  # Oldest first BY CONSTRUCTION: never rely on the API's default sort
+  # order. Callers read the newest add event (`last`) — e.g. the doctor's
+  # label-age guard.
+  glab api --hostname "$BOUCLE_FORGE_HOST" \
+    "/projects/$BOUCLE_PROJECT_ID/issues/$issue_iid/resource_label_events" 2> /dev/null \
+    | jq -c 'sort_by(.created_at)' 2> /dev/null \
+    || echo "[]"
 }
 
 forge_pipeline_status_for_ref() {

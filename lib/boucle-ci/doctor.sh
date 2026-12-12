@@ -172,12 +172,14 @@ boucle_ci_doctor() {
   # issue_has_active_pipeline, doctor_should_skip_dedup and
   # doctor_mark_triggered are NOT in lib/boucle.sh, so they stay local.
 
-  # Active-pipeline guard (lesson #33): a pipeline with BOUCLE_ISSUE=$iid
-  # is already running/pending/created — skip re-trigger. Replaces the
+  # Active-pipeline guard (lesson #33): a pipeline for this issue is
+  # already created/pending/running — skip re-trigger. Replaces the
   # unreliable updated_at proxy (bumped by any issue activity, not just
-  # pipeline runs). Delegates to forge_pipeline_list_active which matches
-  # pipelines to the issue via the BOUCLE_ISSUE variable — no false
-  # positives.
+  # pipeline runs). Delegates to forge_pipeline_list_active, which matches
+  # loop-chained pipelines on the BOUCLE_ISSUE variable AND webhook
+  # pipelines on the issue iid of their TRIGGER_PAYLOAD — the latter is
+  # what made the guard blind to a triage run started by a webhook
+  # (issue #271).
   issue_has_active_pipeline() {
     local iid="$1" pipelines
     pipelines=$(forge_pipeline_list_active "$iid") || return 1
@@ -486,8 +488,10 @@ boucle_ci_doctor() {
   # ── Recover stuck boucle:triage issues ─────────────────────────────────
   # Triage label set but no active pipeline running for them — e.g. the
   # pipeline was canceled before dispatch ran. Re-trigger only if no triage
-  # comment exists at all, or the last one is older than 15 min (triage may
-  # still be in progress otherwise).
+  # comment exists at all, or the newest one (notes are newest-first, so
+  # `first`) is older than 15 min AND the boucle:triage label itself was
+  # applied more than 15 min ago (triage may still be in progress before
+  # it has posted anything).
   TRIAGE_ISSUES=$(forge_issue_list_by_label "boucle:triage" opened \
     | jq -r '.[] | .iid // .number')
 
@@ -509,6 +513,23 @@ boucle_ci_doctor() {
       AGE=$((NOW_EPOCH - LAST_EPOCH))
       if [ "$AGE" -lt 900 ]; then
         echo "  → #$IID: last triage comment is ${AGE}s old (< 15 min) — still in progress, skipping"
+        continue
+      fi
+    fi
+
+    # Label-age guard: before a triage posts anything, the only trace of an
+    # in-flight run is the label that kicked it off. If boucle:triage was
+    # (re-)applied less than 15 min ago, apply the same grace window as a
+    # recent triage note — the run may still be starting (created/pending).
+    # Fail-open: no label events (GitHub stub, API failure) never skips.
+    LABEL_ADDED_AT=$(forge_issue_label_events "$IID" 2> /dev/null \
+      | jq -r '[.[] | select((.label.name // .label // "") == "boucle:triage" and .action == "add")] | last | .created_at // empty' 2> /dev/null)
+    if [ -n "$LABEL_ADDED_AT" ]; then
+      LABEL_EPOCH=$(date -d "$LABEL_ADDED_AT" +%s 2> /dev/null || echo 0)
+      NOW_EPOCH=$(date +%s)
+      LABEL_AGE=$((NOW_EPOCH - LABEL_EPOCH))
+      if [ "$LABEL_AGE" -lt 900 ]; then
+        echo "  → #$IID: boucle:triage label applied ${LABEL_AGE}s ago (< 15 min) — triage may be in progress, skipping"
         continue
       fi
     fi

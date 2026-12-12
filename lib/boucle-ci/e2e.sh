@@ -85,9 +85,10 @@ boucle_ci_e2e() {
   issue_has_active_pipeline() {
     local iid="$1"
     local active
-    # forge_pipeline_list_active filters runs by BOUCLE_ISSUE=$iid; each
-    # forge backend decides which statuses count as "active" (GitLab:
-    # running; GitHub: in_progress). Mirrors the multi-status loop that
+    # forge_pipeline_list_active filters runs by BOUCLE_ISSUE=$iid (and,
+    # on GitLab, by the issue iid of a webhook event); "active" covers the
+    # not-yet-started states too (GitLab: created/pending/running; GitHub:
+    # queued/pending/in_progress). Mirrors the multi-status loop that
     # the GitLab e2e job used to inline.
     active=$(forge_pipeline_list_active "$iid" 2> /dev/null || echo "[]")
     echo "$active" | jq -e 'length > 0' > /dev/null 2>&1

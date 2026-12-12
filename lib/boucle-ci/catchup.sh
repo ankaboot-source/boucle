@@ -38,10 +38,11 @@ boucle_ci_catchup() {
   # the terminal close + cascade + dependent unblock is now done by the
   # e2e verdict routing (lib/boucle-ci/e2e.sh) after production verification.
 
-  # Check if a pipeline with BOUCLE_ISSUE=$iid is already active.
-  # Used by maybe_unblock_dependents to prevent double-trigger.
+  # Check if a pipeline for this issue is already active (BOUCLE_ISSUE
+  # variable, or a webhook event about the issue). Used by
+  # maybe_unblock_dependents to prevent double-trigger.
   # Delegates to forge_pipeline_list_active (lesson #33: match pipelines
-  # to the issue via the BOUCLE_ISSUE variable, not updated_at).
+  # to the issue, not updated_at).
   issue_has_active_pipeline() {
     local iid="$1" pipelines
     pipelines=$(forge_pipeline_list_active "$iid") || return 1
