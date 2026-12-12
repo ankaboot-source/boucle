@@ -18,9 +18,25 @@ description: |
 > pi, or any agent runtime that reads markdown) loads this skill to "speak
 > boucle" — interact with a boucle loop on any consumer repo correctly.
 >
-> **Projection at install:** `bin/setup` symlinks `.jcode/skills/boucle/SKILL.md`
-> → `../../SKILL.md` so the consumer's harness loads it from the conventional
-> skills directory. The source is this file; the symlink is the projection.
+> **Projection at install:** the engine ships `.jcode/skills/boucle/SKILL.md`
+> as a relative symlink to `../../../SKILL.md` so a harness loads the protocol
+> from the conventional skills directory. `bin/update` syncs this file into
+> `ENGINE_DIR` too (`.boucle/SKILL.md` in a consumer), which is where that
+> relative target resolves once the engine is nested. The source is this file;
+> the symlink is the projection.
+>
+> **Engine-owned at the consumer root:** `bin/update` also projects a copy of
+> this file to the consumer repo root. Line 1 of that copy is a
+> `<!-- boucle:propagated v=1 engine=<version> sha256=<hex> -->` marker: it
+> records the sha256 of the engine body it came from and states that the copy
+> is ENGINE-OWNED. Edit the protocol HERE, upstream in
+> `ankaboot-source/boucle` — a local edit is detected against the recorded
+> sha256, backed up to `<file>.boucle-local-<hash>`, warned about, and named
+> in the auto-update commit before the engine copy is written back.
+> `ARCHITECTURE.md` is NEVER projected: at a consumer root that name is the
+> consumer's own project document. Opt in with
+> `BOUCLE_CONSUMER_ROOT_DOCS="SKILL.md ARCHITECTURE.md"` only if the engine
+> really owns that path.
 >
 > **Enforcement:** `bin/check-doc-sync` validates that the labels and markers
 > in the engine code match this file. A label or marker in code that is absent
@@ -211,6 +227,8 @@ stateDiagram-v2
     merging --> human: merge conflict / not mergeable
     done --> [*]
     human --> triage: human re-assigns bot (BOT_JUST_ASSIGNED)
+    human --> triage: human comment, no prior worker work
+    human --> todo: human comment on prior worker work
     human --> [*]: human closes issue
     split --> triage: all sub-issues closed (parent re-queued)
     blocked --> todo: dependency closed (unblock)
@@ -298,7 +316,7 @@ harness MUST use the markers correctly or dispatch will misroute its writes.
 | Marker | Format | Written by | Parsed by | Purpose |
 |---|---|---|---|---|
 | `<!-- boucle:board v=1 -->` | `v=1` | boucle.sh:268 (status board body) | (informational — identifies the board issue) | Marks the status-board issue body. Dispatch skips `boucle:board`-labelled issues; this marker is the body's stamp. |
-| `<!-- boucle:catchup v=1 iid=N state=X target=Y -->` | `v=1 iid=<IID> state=<from> target=<to>` | catchup.sh (audit note on direct merge) | (informational — audit trail) | Posted when an MR is merged directly (not via the approval flow). Records the state at merge time for audit. The `target` field is the terminal state the loop WOULD have applied pre-e2e-on-direct-merge; the actual terminal state is decided by the e2e verdict (PASS→done, FAIL/UNCERTAIN→human). |
+| `<!-- boucle:catchup v=1 iid=N state=X target=Y -->` | `v=1 iid=<IID> state=<from> target=<to>` | catchup.sh (audit note on direct merge) | (informational — audit trail) | Posted when an MR is merged directly (not via the approval flow). `state` and `target` are bare detail words (`approval`, `done`) — no `boucle:` prefix. Records the state at merge time for audit. The `target` field is the terminal state the loop WOULD have applied pre-e2e-on-direct-merge; the actual terminal state is decided by the e2e verdict (PASS→done, FAIL/UNCERTAIN→human). An unrecognised detail state fails the catchup job non-zero instead of writing a note. |
 | `<!-- boucle:commit sha=<hex> -->` | `sha=<short-sha>` | worker.sh:421-422 (in MR description + build marker) | (preview freshness assertion — worker.sh) | Anchors the MR/build to a commit SHA for preview freshness check (invariant I6-adjacent). |
 | `<!-- boucle:diagnostic v=1 iid=N class=X trigger=Y -->` | `v=1 iid=<IID> class=<failure-class> trigger=<trigger>` | boucle.sh:475 (escalation diagnostic) | (informational — structured escalation) | Replaces the generic "human intervention needed" note with a structured diagnostic (failure class + evidence + recommended action). |
 | `<!-- boucle:schedule id=<name> -->` | `id=<schedule-name>` | boucle.sh:201 (on scheduled issues) | boucle.sh (dedup — last firing marker) | Marks a scheduled issue with its template name. Used to prevent duplicate firings across sweeps. |
@@ -311,6 +329,7 @@ harness MUST use the markers correctly or dispatch will misroute its writes.
 | `<!-- boucle:interactive v=1 -->` | `v=1` | bin/boucle (cmd_pause, cmd_resume, cmd_restart — interactive harness) | — | Marks a comment posted by the interactive harness (`boucle pause`/`resume`/`restart`). Distinguishes a voluntary human takeover from a `boucle:human` escalation. Informational — dispatch does not act on it. |
 | `<!-- boucle:approval-request v=1 -->` | `v=1` (no attrs) | reviewer agent (posted on the PR via `forge_mr_note` when `boucle_mono_user` is true) | doctor (jq: `select(.body \| contains("boucle:approval-request"))`, then `forge_note_reactions` polls for a canonical approval emoji) | Mono-user PR approval gate: GitHub blocks self-review, so the reviewer posts this note on the PR and the human reacts 👍 to approve. The doctor's `doctor_mr_approval_emoji` polls the note's reactions and triggers the merger when a non-bot user reacted with a canonical approval emoji (👍 ❤️ 🚀 🎉). Replaces the old `VERDICT: PASS` auto-merge (no human signal). |
 | `<!-- boucle:opt-out v=1 -->` | `v=1` (no attrs) | dispatch.sh:929 (human label-removal webhook, #124) | dispatch.sh:926 (idempotency — marker already present), doctor.sh:499 (unlabeled scan skip) | Posted when a human removes the `boucle:*` labels (GitLab `.changes.labels.previous` / GitHub `unlabeled` event): the explicit "leave the loop" signal. Idempotent — later events no-op against it. The doctor's unlabeled scan skips tombstones so the issue is never re-appropriated; re-adding `boucle:triage` or assigning the bot re-enters the loop normally. |
+| `<!-- boucle:propagated v=1 engine=<version> sha256=<hex> -->` | `v=1 engine=<version> sha256=<64-hex>` | `propagation_write` (bin/lib/root-doc-propagation.sh) on a consumer-root `SKILL.md` | `propagation_marker_read` / `root_doc_drift_state` (bin/update, bin/doctor) | First line of a projected engine-owned doc. Records the sha256 of the engine body so `bin/update` detects local edits and backs them up instead of overwriting silently; the same line states that the file is engine-owned and must be edited upstream. |
 
 ### 3.6 Markers NOT in code (do not emit)
 
@@ -327,7 +346,7 @@ harness MUST use the markers correctly or dispatch will misroute its writes.
 | `## Depends on` | section header | bin/lib/depends-on.sh:57,61 (awk fallback) | Fallback parsing of dependencies when the `<!-- boucle:depends-on -->` marker is absent. Mirrors the `## Parent issue` pattern. |
 | `## Approach` | section header in `state.md` | worker.sh:482 (sed extraction), :551 (MR description) | The worker's implementation approach, extracted from `state.md` into the MR description. The reviewer reads it to verify doc conformance. |
 | `VERDICT: PASS\|FAIL\|UNCERTAIN` | line-anchored (`^VERDICT:`) | reviewer.sh:299,320,358,363; e2e.sh (same pattern) | The verdict line. MUST be start-of-line anchored in greps (LESSONS.yml lesson #41) — an unanchored grep matches shell traces containing the substring. |
-| `BOT_JUST_ASSIGNED` | assignee-change detection | dispatch.sh:504-539 | The real "re-queue after boucle:human" mechanism (§4.1). Detected from `.changes.assignees` on the `issue update` webhook, not from a comment. |
+| `BOT_JUST_ASSIGNED` | assignee-change detection | dispatch.sh:504-539 | The unconditional "re-queue after boucle:human" mechanism (§4.1). Detected from `.changes.assignees` on the `issue update` webhook, not from a comment. A human comment also re-queues, but only to triage when no worker work exists on the issue. |
 | Emoji `thumbsup` `heart` `rocket` `tada` | emoji award on a Note | dispatch.sh (`BOUCLE_SPEC_APPROVAL_EMOJIS="thumbsup heart rocket tada"`) | Spec approval + needs-info re-trigger. Valid on an issue at `boucle:spec-review` (approve spec) or `boucle:needs-info` (re-trigger after action). MR approval is the native Approve button, NOT an emoji. |
 | Emoji `eyes` (👀) | emoji award on an **Issue** | written by triage.sh (`ack_issue_taken`, `BOUCLE_ACK_EMOJI="eyes"`); discarded by dispatch.sh | **Bot → human** acknowledgement: triage has picked the issue up. The only signal boucle writes as a reaction; deliberately outside the spec-approval set so it can never read as approval. Carries no routing meaning in either direction — dispatch skips issue-level 👀 events (§4.8). |
 
@@ -340,20 +359,43 @@ interacts with the loop. Every handoff is a webhook event routed by dispatch.
 The primitives below are extracted from `lib/boucle-ci/dispatch.sh` — they are
 the real mechanisms, not invented verbs.
 
-### 4.1 Re-queue after `boucle:human` — bot reassignment
+### 4.1 Re-queue after `boucle:human` — bot reassignment, or a comment
 
-**`boucle:human` is a dead-end for comments.** A plain note on an issue at
-`boucle:human` matches no dispatch branch and falls through to `exit 0` —
-nothing happens. The ONLY re-queue path is **re-assigning the issue to the bot**.
+Two re-queue paths exist, and they are **not** equivalent.
 
-When a human assigns the bot to an issue (any idle state: `boucle:human`,
-`boucle:needs-info` without reply, unlabeled, `boucle:todo`, `boucle:spec-review`),
-the `issue update` webhook fires with an assignee change. Dispatch detects
-`BOT_JUST_ASSIGNED` (dispatch.sh:504-539) and routes to triage from any idle
-state. This is the explicit "reopen and resume" signal.
+**Re-assigning the bot** is the unconditional one. When a human assigns the
+bot to an issue (any idle state: `boucle:human`, `boucle:needs-info` without
+reply, unlabeled, `boucle:todo`, `boucle:spec-review`), the `issue update`
+webhook fires with an assignee change. Dispatch detects `BOT_JUST_ASSIGNED`
+(dispatch.sh:504-539) and routes to triage from any idle state. This is the
+explicit "reopen and resume" signal.
 
-**A local harness that wants to re-queue a `boucle:human` issue MUST
-re-assign the bot, not post a comment.** (LESSONS.yml lesson #11, #44.)
+**A plain note on an issue at `boucle:human` is routed by whether a worker
+run ever left a durable trace** — `dispatch_human_note_work_exists` in
+dispatch.sh, which checks, in order, an MR on `boucle/<iid>[-slug]` in any
+state, a remote branch `boucle/<iid>[-slug]`, and a note carrying
+`<!-- boucle:state v=1 -->`:
+
+- **A trace exists** → the comment is feedback on an implementation. The
+  worker re-runs with the full note thread injected (`BOUCLE_ISSUE_NOTES`).
+- **No trace** → no spec was ever approved and nothing was implemented. The
+  comment re-triggers **triage**, which re-reads the notes and posts an
+  updated spec at `boucle:spec-review` for another approval round. An issue
+  reaches `boucle:human` pre-implementation all the time: triage escalates
+  there on its own (size L, `NEEDS-SPLIT` without parseable sub-issues,
+  unreadable or incomplete spec, model failure), and an author can park an
+  unapproved spec there by swapping `boucle:spec-review` for `boucle:human`.
+  The worker MUST NOT run from a comment alone in that case — it would
+  implement without an approved spec. There is no durable "spec approved"
+  marker (the approval label is stripped by the next transition), so the
+  absence of a worker trace routes to triage: **evidence never defaults to
+  the worker.**
+- A bot-authored note (carrying `<!-- boucle:agent -->`) or a note from the
+  bot account is skipped before either routing.
+
+**A local harness that wants to re-queue a `boucle:human` issue it intends
+to have the worker re-implement MUST re-assign the bot, not post a comment.**
+(LESSONS.yml lesson #11, #44.)
 
 ### 4.2 Spec approval — emoji only; a reply amends
 
@@ -429,6 +471,30 @@ apart, and that bit decides catchup versus a worker re-run. `synchronize` must
 also be in the workflow's `pull_request` trigger types — without it GitHub
 never delivers the event, and a PR is checked once at open and never again on
 later pushes.
+
+### 4.5c Direct merge — catchup reconciles the label
+
+A human MAY merge a `boucle/<iid>-<slug>` MR directly, bypassing the approval
+circuit. The `catchup` job then reads the issue's detail label, records the
+observed state in a `<!-- boucle:catchup -->` audit note, sets
+`boucle:merging`, and chains to post-merge → e2e. The e2e verdict applies the
+terminal label and closes the issue:
+
+- `boucle:approval` → the direct merge is trusted; the audit note records
+  target `done`, and e2e's PASS finalises `boucle:done`. The job exits 0.
+- `boucle:triage`, `boucle:needs-info`, `boucle:spec-review`,
+  `boucle:todo`, `boucle:working`, `boucle:review` → the bot did not validate
+  completion; the audit note records target `human`, and e2e's
+  FAIL/UNCERTAIN finalises `boucle:human`. The job exits 0.
+- `boucle:done`, `boucle:human`, `boucle:split`, `boucle:blocked`,
+  `boucle:merging` → terminal or in-progress; skip, because a duplicate run
+  must NOT re-chain. Exit 0.
+- No `boucle:` detail label → the issue is outside the loop; skip. Exit 0.
+
+Catchup logs the observed detail state (or `<none>`) BEFORE it routes. An
+unrecognised detail state exits non-zero with
+`catchup: issue #N has unrecognised detail label '<value>'` — never an
+unbound-variable crash and never a silent fall-through.
 
 ### 4.6 Comment on MR — worker re-run with feedback
 
@@ -533,7 +599,11 @@ The lifecycle:
 - **Reviewer** reviews the MR diff / deployed preview.
 - **Merger** rebases the MR onto `master`/`main` (serially, via
   `resource_group: boucle-merge`) and merges.
-- **Catchup** closes the issue after merge.
+- **Catchup** reconciles a direct (human) merge: it records the observed
+  detail state in a `<!-- boucle:catchup -->` audit note, sets
+  `boucle:merging`, and chains to post-merge → e2e, which applies the
+  terminal label and closes the issue. An unrecognised detail state fails
+  the job loudly (see §4.5c).
 
 A local harness taking over an issue at `boucle:human` SHOULD work on the
 existing worker branch — `bin/boucle pause` prints its exact name — (not a
@@ -610,7 +680,7 @@ carry what `/boucle` observes.
 
 ### Commands
 
-The `bin/boucle` wrapper exposes eight verbs. Forge identity (project,
+The `bin/boucle` wrapper exposes nine verbs. Forge identity (project,
 host, forge type) is auto-detected from the `origin` git remote when CI
 vars are absent — see §Forge auth below.
 
@@ -624,6 +694,7 @@ vars are absent — see §Forge auth below.
 | `bin/boucle pause <iid>` | Human takes over. Sets `boucle:human`, saves previous state, posts a comment. |
 | `bin/boucle resume <iid>` | Loop resumes. If the worker branch (`boucle/<iid>-<slug>`) has commits ahead → `boucle:review` (reviewer + merger). Otherwise restores the previous label. |
 | `bin/boucle restart <iid>` | Loop takes the issue from scratch (`boucle:todo`). Does not restore previous state. |
+| `bin/boucle done <iid>` | Interactive-mode housekeeping. Closes an issue that carries **no** `boucle:*` label (the harness owns it) once its work has landed: posts one stamped evidence note, deletes the `boucle/<iid>*` branches, closes the issue and reads the state back, then cascades (parent close, dependent unblock). Refuses an issue the loop owns, and refuses to close without evidence of landed work (a merged MR on a `boucle/<iid>`-prefixed branch, or a commit on the default branch whose subject carries `(#<iid>)`). Idempotent on an already-closed issue. |
 
 ### Posting comments
 
@@ -686,7 +757,7 @@ of truth for the format. To produce a boucle-valid message:
 
 | Template | Purpose |
 |---|---|
-| `templates/triage.md` | Triage comment (marker + TL;DR, Diagram, Analysis, one `## Criteria` section — acceptance, must-haves, non-goals —, Questions, and one collapsed `## Metadata` section: impacts, impacted files, size, validation, disposition) |
+| `templates/triage.md` | Triage comment (marker + unfolded TL;DR, Diagram, Questions and optional Creative proposals and Consequences; then a collapsed "Detailed spec" `<details>` block holding Analysis and one `## Criteria` section — acceptance, must-haves, non-goals; and one collapsed `## Metadata` section: impacts, impacted files, size, validation, disposition) |
 | `templates/verdict-reviewer.md` | Reviewer verdict (marker + VERDICT:) |
 | `templates/verdict-e2e.md` | E2e verdict (marker + VERDICT:) |
 | `templates/state.md` | state.md seed (Goal, Approach, Tried and rejected, Awaiting human) |
@@ -734,6 +805,12 @@ boucle restart <iid>  # if starting from scratch
 7. **All code, templates, and CLI output are in English** — this matches
    the boucle convention (charter docs, agent prompts, CI scripts are all
    in English).
+8. **Close an interactive-mode issue with `boucle done <iid>`** — never
+   with a raw forge call, and never "later". An issue without a
+   `boucle:*` label is outside the loop: catchup skips it and the doctor
+   does not scan it, so no e2e verdict and no sweep will ever close it.
+   `done` refuses to close without evidence that the work landed, so a
+   failing run means the work is not merged — fix that, do not bypass it.
 
 ---
 

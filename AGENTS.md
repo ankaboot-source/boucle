@@ -26,7 +26,7 @@ When they disagree, the frontmatter wins and this table is the bug.
 
 | Agent      | Model                            | Steps | Temp | Effort | Role                                                                                                                |
 | ---------- | -------------------------------- | ----- | ---- | ------ | ------------------------------------------------------------------------------------------------------------------- |
-| triage     | ollama-cloud/glm-5.3-flash       | 300   | 0.5  | high   | Analyzes issue, posts structured comment (TL;DR + Diagram + Analysis + one `## Criteria` section: acceptance, must-haves, non-goals + Questions + one collapsed `## Metadata` section: impacts, impacted files, size S/M/L, validation, disposition) |
+| triage     | ollama-cloud/glm-5.3-flash       | 300   | 0.5  | high   | Analyzes issue, posts structured comment (TL;DR + Diagram + Questions and optional Creative proposals and Consequences unfolded on top; Analysis and one `## Criteria` section — acceptance, must-haves, non-goals — folded in a collapsed "Detailed spec" block; then one collapsed `## Metadata` section: impacts, impacted files, size S/M/L, validation, disposition) |
 | worker     | ollama-cloud/deepseek-v4.1-flash | 100   | —    | max    | Implements on branch `boucle/<iid>-<slug>`, reads `state.md`, uses codebase-memory-mcp, conventional commit          |
 | reviewer   | ollama-cloud/deepseek-v4.1-flash | 35    | 0.2  | max    | Adversarial review against preview URL, SHA-anchored verdict                                                       |
 | e2e        | ollama-cloud/glm-5.3-flash       | 30    | —    | off    | Verifies on production URL, SHA-anchored verdict                                                                    |
@@ -166,9 +166,15 @@ boucle workflow adapted for interactive execution:
 6. **Docs** — the harness updates impacted charter docs (AGENTS.md,
    DESIGN.md, LOOP.md, CONTEXT.md) in the same MR as the code.
 7. **Housekeeping** — zero entropy after the work lands: the harness
-   deletes the issue's branches (local AND forge), closes issues whose
-   work is verified merged (evidence comment citing commit SHAs on the
-   default branch), and removes its own worktree lanes. Stale branches
+   runs `bin/boucle done <iid>` (see [SKILL.md](SKILL.md) §8) and removes
+   its own worktree lanes. `done` posts the evidence note (the merged MR
+   and the commit SHAs on the default branch), deletes the issue's
+   branches (local AND forge), closes the issue and reads the state back,
+   then cascades (parent close, dependent unblock). The harness MUST NOT
+   close the issue with a raw forge call, and MUST NOT leave it open
+   "until an e2e runs": an issue without a `boucle:*` label is outside
+   the loop — catchup skips it and the doctor does not scan it, so
+   nothing will ever close it on the harness's behalf. Stale branches
    and open issues whose work already shipped ARE debt the doctor cannot
    see — the forge issue list stays truthful, or the loop re-triages
    finished work forever.
