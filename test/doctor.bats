@@ -590,13 +590,14 @@ extract_unlabeled_scan() {
 # pin them apart — "unverifiable" must never be reported as "absent".
 
 doctor_metrics_run() {
-  local json="$1" enabled="${2:-true}"
+  local json="$1" enabled="${2:-true}" hook="${3:-:}"
   bash -c "
     set -euo pipefail
     FAILURES=0
     BOUCLE_METRICS_ENABLED='$enabled'
     source <(awk 'BEGIN{p=0} /^(pass|warn|fail|metrics_age|doctor_metrics_check)\(\) \{/{p=1; print; next} p==1 && /^\}/{print; p=0; next} p==1{print}' 'bin/doctor')
     boucle_metrics_liveness() { printf '%s\n' '$json'; }
+    $hook
     doctor_metrics_check
     echo \"FAILURES=\$FAILURES\"
   "
@@ -621,6 +622,60 @@ doctor_metrics_run() {
   assert_success
   assert_output --partial "half-wired"
   assert_output --partial "2 heartbeat(s) but 0 issue rows"
+  assert_output --partial "FAILURES=0"
+}
+
+@test "doctor metrics: a spent wired-mid-window grace with the hook present FAILS as a live defect" {
+  # Content convergence, not heartbeat presence: the engine content has the
+  # terminal publisher, a later blackout window observed the spent grace, and
+  # the issue-row path is still dark. Keeping the half-wired WARN here would
+  # mask it forever.
+  run doctor_metrics_run \
+    '{"branch":"boucle/metrics","enabled":true,"remote_ok":true,"branch_exists":true,"fetched":true,"issue_rows":0,"heartbeats":2,"last_ts":"2026-10-02T09:00:00Z","last_issue_ts":"","last_retro_blackout":"wired-mid-window","last_retro_window":"2026-10-01T00:00:00Z","retro_watch":"expired"}' \
+    true 'boucle_metrics_publish() { :; }'
+  assert_success
+  assert_output --partial "blackout is a live defect"
+  assert_output --partial "last retro blackout was wired-mid-window (window 2026-10-01T00:00:00Z)"
+  assert_output --partial "content convergence, not heartbeat presence"
+  assert_output --partial "grace cannot be granted again"
+  assert_output --partial "FAILURES=1"
+  refute_output --partial "half-wired"
+}
+
+@test "doctor metrics: an armed wired-mid-window grace stays a WARN until the next blackout window" {
+  # The grace is for the NEXT blackout window. Failing on the very next
+  # doctor sweep, before a terminal transition has had a chance to fire the
+  # hook, would re-page the human for the defect #258 exists to absorb.
+  run doctor_metrics_run \
+    '{"branch":"boucle/metrics","enabled":true,"remote_ok":true,"branch_exists":true,"fetched":true,"issue_rows":0,"heartbeats":2,"last_ts":"2026-10-02T09:00:00Z","last_issue_ts":"","last_retro_blackout":"wired-mid-window","last_retro_window":"2026-10-01T00:00:00Z","retro_watch":"armed"}' \
+    true 'boucle_metrics_publish() { :; }'
+  assert_success
+  assert_output --partial "half-wired"
+  assert_output --partial "grace is armed"
+  refute_output --partial "blackout is a live defect"
+  assert_output --partial "FAILURES=0"
+}
+
+@test "doctor metrics: a spent grace stays failed after an already-spent wired-failing window" {
+  # The bound must not oscillate: once the grace is spent, a later
+  # wired-failing record is still the same live defect, not a new grace.
+  run doctor_metrics_run \
+    '{"branch":"boucle/metrics","enabled":true,"remote_ok":true,"branch_exists":true,"fetched":true,"issue_rows":0,"heartbeats":1,"last_ts":"2026-10-02T09:00:00Z","last_issue_ts":"","last_retro_blackout":"wired-failing","last_retro_window":"2026-10-02T00:00:00Z"}' \
+    true 'boucle_metrics_publish() { :; }'
+  assert_success
+  assert_output --partial "blackout is a live defect"
+  assert_output --partial "FAILURES=1"
+}
+
+@test "doctor metrics: a spent grace without the hook in the engine content stays a WARN" {
+  # The consumer engine still predates the wiring commit: the fix is a sync,
+  # not a code change in the terminal publisher. Do not claim content
+  # convergence the engine cannot demonstrate.
+  run doctor_metrics_run \
+    '{"branch":"boucle/metrics","enabled":true,"remote_ok":true,"branch_exists":true,"fetched":true,"issue_rows":0,"heartbeats":2,"last_ts":"2026-10-02T09:00:00Z","last_issue_ts":"","last_retro_blackout":"wired-mid-window","last_retro_window":"2026-10-01T00:00:00Z","retro_watch":"expired"}'
+  assert_success
+  assert_output --partial "half-wired"
+  refute_output --partial "blackout is a live defect"
   assert_output --partial "FAILURES=0"
 }
 

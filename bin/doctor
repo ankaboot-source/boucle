@@ -76,10 +76,11 @@ metrics_age() {
 # doctor_metrics_check
 #
 # Report the metrics collector's wiring: the switch, the branch, the heartbeat
-# and issue-row counts, the last-row age. Extracted as a function so the
-# decision table is testable in isolation: "never wired", "wired but only
-# heartbeats", "disabled" and "unverifiable" are four different fixes, and
-# collapsing them sends the human to the wrong one.
+# and issue-row counts, the last-row age, and whether the retro's bounded
+# wired-mid-window watch has expired. Extracted as a function so the decision
+# table is testable in isolation: "never wired", "wired but only heartbeats",
+# "the grace is spent and the hook is present", "disabled" and "unverifiable"
+# are different fixes, and collapsing them sends the human to the wrong one.
 doctor_metrics_check() {
   local metrics_json
   if type boucle_metrics_liveness > /dev/null 2>&1; then
@@ -94,7 +95,9 @@ doctor_metrics_check() {
 
   local metrics_enabled metrics_branch metrics_remote_ok metrics_branch_exists
   local metrics_fetched metrics_issue_rows metrics_heartbeats
-  local metrics_last_ts metrics_last_issue_ts
+  local metrics_last_ts metrics_last_issue_ts metrics_last_retro_blackout
+  local metrics_last_retro_window metrics_retro_watch
+  local metrics_hook_defined=no metrics_live_defect=no
   metrics_enabled=$(printf '%s' "$metrics_json" | jq -r '.enabled' 2> /dev/null || echo "")
   metrics_branch=$(printf '%s' "$metrics_json" | jq -r '.branch // "boucle/metrics"' 2> /dev/null || echo "boucle/metrics")
   metrics_remote_ok=$(printf '%s' "$metrics_json" | jq -r '.remote_ok' 2> /dev/null || echo false)
@@ -104,15 +107,49 @@ doctor_metrics_check() {
   metrics_heartbeats=$(printf '%s' "$metrics_json" | jq -r '.heartbeats' 2> /dev/null || echo 0)
   metrics_last_ts=$(printf '%s' "$metrics_json" | jq -r '.last_ts // empty' 2> /dev/null || echo "")
   metrics_last_issue_ts=$(printf '%s' "$metrics_json" | jq -r '.last_issue_ts // empty' 2> /dev/null || echo "")
+  metrics_last_retro_blackout=$(printf '%s' "$metrics_json" | jq -r '.last_retro_blackout // empty' 2> /dev/null || echo "")
+  metrics_last_retro_window=$(printf '%s' "$metrics_json" | jq -r '.last_retro_window // empty' 2> /dev/null || echo "")
+  metrics_retro_watch=$(printf '%s' "$metrics_json" | jq -r '.retro_watch // empty' 2> /dev/null || echo "")
   case "$metrics_issue_rows" in '' | *[!0-9]*) metrics_issue_rows=0 ;; esac
   case "$metrics_heartbeats" in '' | *[!0-9]*) metrics_heartbeats=0 ;; esac
+  # Content convergence, not heartbeat presence: the terminal publisher is a
+  # function in the engine content bin/doctor just sourced. Its presence at
+  # this tip is what says the consumer is at-or-after the wiring commit.
+  if declare -F boucle_metrics_publish > /dev/null 2>&1; then
+    metrics_hook_defined=yes
+  fi
+  # A live defect is either an already-failing class, or a wired-mid-window
+  # grace that a LATER blackout window has observed. The latter is the bound:
+  # the grace itself (retro_watch=armed) is still waiting for the next terminal
+  # transition, so failing now would page the human for a defect that has not
+  # had a window to happen.
+  case "$metrics_last_retro_blackout" in
+    wired-failing) metrics_live_defect=yes ;;
+    wired-mid-window)
+      if [ "$metrics_retro_watch" = expired ]; then
+        metrics_live_defect=yes
+      fi
+      ;;
+  esac
 
   if [ "$metrics_enabled" = false ]; then
     pass "metrics branch write disabled (BOUCLE_METRICS_ENABLED=${BOUCLE_METRICS_ENABLED:-}) — health.jsonl is still written locally"
   elif [ "$metrics_fetched" = true ] && [ "$metrics_issue_rows" -gt 0 ]; then
     pass "metrics collector wired: $metrics_issue_rows issue row(s) on $metrics_branch (last issue row $(metrics_age "$metrics_last_issue_ts"); last row $(metrics_age "$metrics_last_ts"))"
+  elif [ "$metrics_fetched" = true ] && [ "$metrics_hook_defined" = yes ] && [ "$metrics_live_defect" = yes ]; then
+    # Zero issue rows, while the engine content carries the terminal hook, is a
+    # live defect: either the collector already failed, or a later blackout
+    # window observed the spent wired-mid-window grace. Keeping the half-wired
+    # warning here would mask a silent regression in the issue-row path
+    # forever. A quiet retro window in between does not reset the watch
+    # (liveness reads the last NON-NULL blackout).
+    fail "metrics collector blackout is a live defect: the last retro blackout was ${metrics_last_retro_blackout}${metrics_last_retro_window:+ (window ${metrics_last_retro_window})}, the engine content at this tip defines the terminal publish hook (content convergence, not heartbeat presence), yet $metrics_branch still carries 0 issue rows. The wired-mid-window grace cannot be granted again; fix the terminal publish hook, or set BOUCLE_METRICS_ENABLED=false to accept the blackout"
   elif [ "$metrics_fetched" = true ] && [ "$metrics_heartbeats" -gt 0 ]; then
-    warn "metrics collector half-wired: $metrics_branch carries $metrics_heartbeats heartbeat(s) but 0 issue rows — the push path works, the terminal publish hook does not (last row $(metrics_age "$metrics_last_ts"))"
+    if [ "$metrics_last_retro_blackout" = "wired-mid-window" ] && [ "$metrics_retro_watch" = armed ]; then
+      warn "metrics collector half-wired: $metrics_branch carries $metrics_heartbeats heartbeat(s) but 0 issue rows — the wired-mid-window grace is armed (the next blackout window has not been observed yet); the terminal publish hook must fire then (last row $(metrics_age "$metrics_last_ts"))"
+    else
+      warn "metrics collector half-wired: $metrics_branch carries $metrics_heartbeats heartbeat(s) but 0 issue rows — the push path works, the terminal publish hook does not (last row $(metrics_age "$metrics_last_ts"))"
+    fi
   elif [ "$metrics_fetched" = true ]; then
     fail "metrics enabled but $metrics_branch carries no row at all (last row: never) — the collector has never been populated"
   elif [ "$metrics_remote_ok" = true ] && [ "$metrics_branch_exists" = false ]; then
