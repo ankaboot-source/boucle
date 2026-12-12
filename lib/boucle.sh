@@ -1831,7 +1831,9 @@ boucle_metrics_hydrate_health() {
 #    "enabled":true|false, "remote_ok":true|false,
 #    "branch_exists":true|false, "fetched":true|false,
 #    "rows":N, "issue_rows":N, "heartbeats":N,
-#    "last_ts":"<iso|empty>", "last_issue_ts":"<iso|empty>"}
+#    "last_ts":"<iso|empty>", "last_issue_ts":"<iso|empty>",
+#    "last_retro_blackout":"<class|empty>", "last_retro_window":"<iso|empty>",
+#    "last_retro_ts":"<iso|empty>", "retro_watch":"armed|expired|empty"}
 #
 # The states are deliberately distinct, because they have different fixes and
 # conflating them makes the report useless:
@@ -1846,6 +1848,20 @@ boucle_metrics_hydrate_health() {
 #   issue_rows=0,          heartbeats prove the push path, but no ISSUE row
 #   heartbeats>0           was ever published: the terminal hook is the
 #                          missing half. Never reported as healthy.
+#   last_retro_blackout=   a previous retro window already spent the
+#   wired-mid-window       one-window grace. Zero issue rows now, with the
+#                          terminal hook present at this engine tip, is a
+#                          LIVE DEFECT — the doctor must fail, not keep
+#                          warning, or the grace is unbounded. The field is
+#                          the last NON-NULL class so a quiet window cannot
+#                          reset the watch.
+#   retro_watch=expired    a wired-mid-window grace was granted and a LATER
+#                          blackout window was recorded (whether it
+#                          re-escalated or, with an older digest, granted
+#                          the grace again). The doctor fails on zero rows
+#                          with the hook present. retro_watch=armed is the
+#                          grace itself: the next blackout window has not
+#                          been observed yet, so the doctor keeps warning.
 #
 # Read-only and fail-open: prints the zero-state JSON when it cannot measure.
 # Returns 0 unless jq is missing (the caller then reports the check as
@@ -1853,8 +1869,9 @@ boucle_metrics_hydrate_health() {
 boucle_metrics_liveness() {
   local branch="${BOUCLE_METRICS_BRANCH:-boucle/metrics}"
   local file="${BOUCLE_METRICS_FILE:-metrics.jsonl}"
+  local retro_file="${BOUCLE_RETRO_FILE:-retros.jsonl}"
   local enabled=false remote_ok=false branch_exists=false fetched=false
-  local tmp=""
+  local tmp="" retro_tmp=""
   # An `if`, not `cmd && assignment`: the bare short-circuit returns 1 when
   # metrics are disabled, and every caller runs under `set -e`.
   if boucle_metrics_enabled; then
@@ -1863,6 +1880,7 @@ boucle_metrics_liveness() {
   command -v jq > /dev/null 2>&1 || return 1
 
   tmp=$(mktemp 2> /dev/null) || tmp=""
+  retro_tmp=$(mktemp 2> /dev/null) || retro_tmp=""
   if [ "$enabled" = true ] && [ -n "$tmp" ] \
     && git rev-parse --git-dir > /dev/null 2>&1 \
     && git remote get-url origin > /dev/null 2>&1; then
@@ -1871,6 +1889,9 @@ boucle_metrics_liveness() {
       branch_exists=true
       remote_ok=true
       git cat-file -p "FETCH_HEAD:$file" > "$tmp" 2> /dev/null || : > "$tmp"
+      if [ -n "$retro_tmp" ]; then
+        git cat-file -p "FETCH_HEAD:$retro_file" > "$retro_tmp" 2> /dev/null || : > "$retro_tmp"
+      fi
     elif git ls-remote --heads origin "$branch" > /dev/null 2>&1; then
       # The remote answered: the branch is genuinely absent. If ls-remote
       # itself fails, the remote is unreachable and absence cannot be claimed.
@@ -1878,7 +1899,7 @@ boucle_metrics_liveness() {
     fi
   fi
 
-  local stats slurp="${tmp:-/dev/null}"
+  local stats slurp="${tmp:-/dev/null}" retro_slurp="${retro_tmp:-/dev/null}"
   stats=$(jq -n -c \
     --arg branch "$branch" \
     --arg file "$file" \
@@ -1903,7 +1924,33 @@ boucle_metrics_liveness() {
         last_ts: ([$rows[] | .timestamp // empty] | max // ""),
         last_issue_ts: ([$issues[] | .timestamp // empty] | max // "")
       }' 2> /dev/null) || stats=""
+  # Read retros.jsonl separately so one malformed line cannot affect the
+  # metrics counts, and take the last NON-NULL blackout: a quiet window writes
+  # blackout=null and must not reset the bounded watch.
+  if [ -n "$stats" ] && [ -s "$retro_slurp" ]; then
+    local retro_state
+    retro_state=$(jq -R -s -c '
+      split("\n") | map(fromjson? // empty) | map(select(type == "object")) as $records
+      | ($records | map(select((.blackout // "") != ""))) as $blackouts
+      | ($blackouts | last // {}) as $b
+      | (reduce $records[] as $rec
+          ({armed: false, expired: false};
+           if .armed and (($rec.blackout // "") != "") then
+             .expired = true
+           elif (($rec.blackout // "") == "wired-mid-window") then
+             .armed = true
+           else . end)) as $watch
+      | {last_retro_blackout: ($b.blackout // ""),
+         last_retro_window: ($b.window // ""),
+         last_retro_ts: ($b.timestamp // ""),
+         retro_watch: (if $watch.expired then "expired" elif $watch.armed then "armed" else "" end)}' \
+      "$retro_slurp" 2> /dev/null || echo "")
+    if [ -n "$retro_state" ]; then
+      stats=$(printf '%s' "$stats" | jq -c --argjson r "$retro_state" '. + $r' 2> /dev/null || printf '%s' "$stats")
+    fi
+  fi
   [ -z "$tmp" ] || rm -f "$tmp"
+  [ -z "$retro_tmp" ] || rm -f "$retro_tmp"
   [ -n "$stats" ] || return 1
   printf '%s\n' "$stats"
   return 0

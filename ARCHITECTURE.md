@@ -393,7 +393,14 @@ stage watches one more window and exits 0 rather than paging a human for a
 defect already fixed in code. That red exit is the one deliberate exception in
 an otherwise fail-open stage: a measurement layer that was never wired is not
 a transient to retry, and a digest warning nobody reads leaves every following
-window equally blind.
+window equally blind. The watch is bounded, not open-ended: the classifier
+reads the last non-null blackout class (a quiet window cannot reset it), and
+`bin/doctor` fails when a later blackout window still finds zero issue rows
+while the terminal hook is present at the engine tip. The armed grace itself
+remains a warning until that window is observed, so the next terminal
+transition still gets its chance. Content convergence ends the grace; a
+heartbeat does not, because it proves the push path, not the terminal
+publisher.
 
 The consumer-visible trace is one local report issue per run (label
 `boucle:retro`, never dispatched, mirror of `boucle:board`); the next retro
