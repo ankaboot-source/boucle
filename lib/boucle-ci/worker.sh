@@ -28,9 +28,13 @@
 # and e2e agents read them from there.
 spec_criteria_block() {
   local body="$1" sub="$2" legacy="$3" out
+  # The spec folds its contract inside a `<details>` block, so the block
+  # that closes the fold (`</details>`) can follow a `###` block directly.
+  # It is chrome, not a criterion: never seed it into state.md.
   out=$(printf '%s\n' "$body" | awk -v hdr="^### ${sub}[[:space:]]*$" '
     $0 ~ hdr { f = 1; next }
     /^#+ / { f = 0 }
+    $0 ~ /^<\/?details/ { next }
     f')
   if [ -z "$(printf '%s' "$out" | tr -d '[:space:]')" ]; then
     out=$(printf '%s\n' "$body" | awk -v hdr="^## ${legacy}[[:space:]]*$" '
@@ -191,11 +195,13 @@ boucle_ci_worker() {
   # boucle:working with no branch. Restore it from
   # origin/$BOUCLE_DEFAULT_BRANCH so the worker's commit only contains
   # the issue's implementation work. Best-effort: a missing file or
-  # checkout failure is not fatal. Charter docs (AGENTS.md, SKILL.md,
-  # ARCHITECTURE.md) are also engine-propagated but the worker MAY
-  # legitimately update them (doc self-maintenance) — do NOT restore
-  # those, only the workflow file (never worker-modified, always
-  # push-rejected).
+  # checkout failure is not fatal. The root SKILL.md is ENGINE-OWNED: bin/update
+  # projects it from the engine and re-propagates it, backing up any local
+  # edit — a doc fix to it belongs upstream in ankaboot-source/boucle, never
+  # in a consumer MR. A consumer's root ARCHITECTURE.md is its OWN project
+  # document (the engine does not propagate it). Neither is restored here:
+  # the restore stays scoped to the workflow file (never worker-modified,
+  # always push-rejected).
   if [ "${BOUCLE_FORGE:-gitlab}" = "github" ]; then
     git checkout "origin/$BOUCLE_DEFAULT_BRANCH" -- ".github/workflows/boucle.yml" 2> /dev/null || true
   fi

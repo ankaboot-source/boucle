@@ -284,6 +284,7 @@ $evidence"
   boucle_health_outcome "$BOUCLE_ISSUE" "e2e" "${VERDICT:-no-verdict}" "" || true
 
   # ── Shared verdict routing (command-mode and agent-mode) ────────────
+  # boucle:case-exhaustive-ok # PASS/FAIL/UNCERTAIN is the full VERDICT vocabulary; the one after-esac use reassigns the body first.
   case "$VERDICT" in
     PASS)
       # Post a deploy-success note on the issue BEFORE the terminal label so

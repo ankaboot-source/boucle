@@ -172,7 +172,7 @@ Rules:
 - **An issue can have both structural and visual impacts** (e.g. `architecture,ui`) — then BOTH a diagram AND a preview are required.
 
 **`## Diagram` section (mandatory when `## Metadata` declares a structural kind).**
-It goes **right after `## TL;DR`, before `## Analysis`** — CI inserts the rendered
+It goes **right after `## TL;DR`, before `## Questions`** — CI inserts the rendered
 `## Preview` in that same slot, so the human opens the spec on what the change will look
 like (preview) and how it will work (diagram), before any prose. When the Impacts line
 declares any of `architecture`, `data-model`, `process`,
@@ -351,6 +351,7 @@ Before posting `<!-- boucle:triage v=1 -->`, verify:
 - [ ] **Testability** — each acceptance criterion has one clear outcome a reviewer can pass/fail.
 - [ ] **Dependencies** — implicit dependencies on other teams or integrations are surfaced.
 - [ ] **Scope** — in-scope is explicit; out-of-scope is stated when non-obvious.
+- [ ] **Layout** — `## TL;DR`, `## Diagram` (when required), `## Questions`, `## Creative proposals` and `## Consequences` (when present) are outside every `<details>` block, in that order; `## Analysis`, `## Criteria`, `## Sub-issues` (when present) and `## Recurring theme` are inside the `Detailed spec` `<details>` block, which is closed (`</details>`) before `## Metadata`. `## Questions` is never folded: an unanswered blocking question is the one thing the author must see without clicking.
 - [ ] **Metadata** — the `## Metadata` section is the last section of the comment, its fields are wrapped in the `<details>` block (blank line after `<summary>`, blank line before `</details>`) so the forge folds them, and it carries all five fields (Impacts, Impacted files, Size, Validation, Disposition) as `- **Field** — value` bullets, with the `<!-- boucle:impacts v=1 kinds=... -->` and `<!-- boucle:files v=1 paths=... -->` markers first inside the block. `kinds` uses only values from the closed set (architecture, data-model, process, state-machine, data-flow, deployment, ui, ux, design, none); a missing Impacts line or marker fails the CI gate. Never re-open `## Impacts`, `## Impacted files`, `## Classification` or `## Disposition` as separate sections — they were merged into `## Metadata`.
 - [ ] **Diagram** — if the Impacts line declares any structural kind (architecture, data-model, process, state-machine, data-flow, deployment), a `## Diagram` section with a Mermaid fence AND a `<!-- boucle:diagram v=1 types=... -->` marker is present, uses the boucle.dev light/transparent theme block from `templates/diagram-theme.md`, has ≤9 nodes, and is consistent with the acceptance criteria. If the Impacts line declares only visual kinds or `none`, the `## Diagram` section and marker are correctly omitted. A mismatch fails the CI gate. Every Mermaid fence parses (CI runs the real parser), and the diagram draws the CHANGE the spec makes — not the files it edits.
 - [ ] **Preview** — if the Impacts line declares any visual kind (ui, ux, design), a `preview.html` + `RENDER_REQUEST` exists in `.boucle-state/<issue>/`. If the Impacts line declares only structural kinds or `none`, the preview is correctly omitted. A mismatch fails the CI gate.
@@ -446,6 +447,14 @@ This uses the correct draft marker, but the body is an empty placeholder. The hu
   <!-- boucle:triage v=1 -->
   ## TL;DR
   <2-4 phrases>
+  ## Questions
+  1. <question>
+  ## Creative proposals *(optional)*
+  - <additive idea the worker may adopt or ignore>
+  ## Consequences *(optional)*
+  - <what satisfying the need forces downstream>
+  <details><summary>📄 Detailed spec — analysis and criteria</summary>
+
   ## Analysis
   <analysis>
   ## Criteria
@@ -455,8 +464,9 @@ This uses the correct draft marker, but the body is an empty placeholder. The hu
   - **Truths** — <invariant>
   ### Non-goals
   - <what this change must NOT do>
-  ## Questions
-  1. <question>
+
+  </details>
+
   ## Metadata
   <details><summary>machine block — CI reads this, you do not have to</summary>
 
@@ -565,6 +575,23 @@ Post your **final triage comment** on the issue with this format:
 
 <!-- boucle:diagram v=1 types=<mermaid-block-types-used> -->
 
+## Questions
+1. <first blocking question — derived from the 7 clarifying dimensions (see §4)>
+2. <second blocking question>
+
+If no blocking questions, write "none" on its own line.
+
+## Creative proposals *(optional — omit if you did not run Phase 3)*
+- <opportunity 1 — a materially different approach to the need, not a styling variant>
+- <opportunity 2>
+- <opportunity 3>
+
+## Consequences *(optional — omit if you did not run Phase 3)*
+- <consequence 1 — what follows from satisfying this need: a decision, dependency, or new possibility it forces downstream>
+- <consequence 2>
+
+<details><summary>📄 Detailed spec — analysis and criteria</summary>
+
 ## Analysis
 <what the issue actually asks for, in your own words — structured via the four problem-framing lenses (see §1): user segment, pain points, business context, success metrics>
 
@@ -590,20 +617,7 @@ Post your **final triage comment** on the issue with this format:
 
 <!-- boucle:recurring v=1 refs=<prior1>,<prior2> -->
 
-## Questions
-1. <first blocking question — derived from the 7 clarifying dimensions (see §4)>
-2. <second blocking question>
-
-If no blocking questions, write "none" on its own line.
-
-## Creative proposals
-- <opportunity 1 — a materially different approach to the need, not a styling variant>
-- <opportunity 2>
-- <opportunity 3>
-
-## Consequences
-- <consequence 1 — what follows from satisfying this need: a decision, dependency, or new possibility it forces downstream>
-- <consequence 2>
+</details>
 
 ## Metadata
 <details><summary>machine block — CI reads this, you do not have to</summary>
@@ -643,6 +657,20 @@ never state a value anywhere but its bullet, and never write a `Size:`/`Validati
 outside `## Metadata`. **The Disposition bullet is the last field** — CI's step-limit
 recovery scrapes your comment from the log up to that line. Never split these fields back
 out into their own sections.
+
+**The spec opens on what a non-technical author acts on, and folds the rest.** Unfolded,
+in this order: `## TL;DR`, `## Diagram` (when required), `## Questions`, then
+`## Creative proposals` and `## Consequences` (when present). The proposals and consequences
+stay unfolded because a question may ask the author about one of them: a choice the reader
+cannot see next to the question is a choice they cannot make. Everything the author does
+not need to answer or approve — `## Analysis`, `## Criteria`, `## Recurring theme`,
+`## Sub-issues` — lives INSIDE the `<details>` block titled **Detailed spec**, each section keeping its
+exact `##` header so CI keeps parsing it. Keep the two `<details>` blocks separate: never
+nest the detailed spec inside `## Metadata`. Never fold the questions:
+a question hidden behind a click is an unanswered question. The blank line after `<summary>` and
+the one before `</details>` are required, exactly as for `## Metadata`. The `## TL;DR`,
+`## Diagram`, `## Questions`, `## Creative proposals` and `## Consequences` sections MUST stay outside every
+`<details>` block.
 
 **The `## Recurring theme`, `## Creative proposals` and `## Consequences` sections are OPTIONAL.** Include `## Recurring theme` only if you found prior closed issues of the same class with confidence; include the creative/consequence sections only if you completed Phase 3. If you exhausted your step budget early, omit all three — the comment is still valid. Never pad the recurring section with a false positive (a superficially similar but unrelated issue) — a spurious recurring flag wastes the worker's attention. 3 sharp bullets beat 5 generic ones.
 
@@ -727,7 +755,7 @@ The CI job auto-validates the spec gate during DND, so a `READY` disposition flo
 
 ## NEEDS-SPLIT output
 
-When Disposition is NEEDS-SPLIT (no blocking questions + Size L), also include this section in your comment (the job parses it to create sub-issues). Place it **before `## Metadata`** — that section stays last, and its Disposition line stays the last line of the comment:
+When Disposition is NEEDS-SPLIT (no blocking questions + Size L), also include this section in your comment (the job parses it to create sub-issues). Place it **inside the `Detailed spec` `<details>` block, as its last section, before the closing `</details>`** — never after it, and never after `## Metadata`: that section stays last, outside both blocks, and its Disposition line stays the last line of the comment:
 
 ```
 ## Sub-issues

@@ -19,6 +19,88 @@
 #
 # Extracted from the .gitlab-ci.yml catchup job (lines 3211-3569).
 
+# ── Detail-state vocabulary ─────────────────────────────────────────────
+# The twelve detail states catchup understands live in ONE place: the three
+# routing lists below. The label reader (which bare word the issue carries)
+# and the route mapper (what to do with it) both derive from them, so the
+# vocabulary cannot drift from the branches again (#282: the reader kept the
+# "boucle:" prefix while a `case` matched bare words independently, leaving
+# TARGET unset and crashing every detail-labelled issue).
+#
+#   TO_DONE   awaiting MR approval; a direct human merge is trusted → done.
+#   TO_HUMAN  merged before the loop finished reviewing; the bot did not
+#             validate completion → human (the issue is still closed and
+#             cascaded by the e2e verdict path).
+#   TERMINAL  terminal or in-progress; a duplicate catchup must not re-chain
+#             (`merging` is in flight and its e2e owns the terminal label).
+#
+# Adding a state here without a routing decision fails the completeness test
+# in test/catchup.bats and, at runtime, the loud fallback below — never a
+# silent fall-through.
+BOUCLE_CATCHUP_TO_DONE="approval"
+BOUCLE_CATCHUP_TO_HUMAN="triage needs-info spec-review todo working review"
+BOUCLE_CATCHUP_TERMINAL="done human split blocked merging"
+BOUCLE_CATCHUP_STATES="$BOUCLE_CATCHUP_TO_DONE $BOUCLE_CATCHUP_TO_HUMAN $BOUCLE_CATCHUP_TERMINAL"
+
+# catchup_detail_state <comma-separated-labels> — echo the bare detail state
+# (no "boucle:" prefix) of the first label that is exactly boucle:<word> for
+# a word in BOUCLE_CATCHUP_STATES. Gross-axis labels (boucle::status::*),
+# transient flags, reserved labels (boucle:board, boucle:retro, ...) and
+# non-boucle labels are ignored by construction. Empty output means the issue
+# carries no routable detail label — it is outside the loop.
+catchup_detail_state() {
+  local label rest="${1-}" word
+  while [ -n "$rest" ]; do
+    label=${rest%%,*}
+    if [ "$label" = "$rest" ]; then
+      rest=""
+    else
+      rest=${rest#*,}
+    fi
+    for word in $BOUCLE_CATCHUP_STATES; do
+      if [ "$label" = "boucle:$word" ]; then
+        printf '%s\n' "$word"
+        return 0
+      fi
+    done
+  done
+  return 0
+}
+
+# catchup_route_state <bare-state> <iid> — echo the catchup target: `done`,
+# `human`, or `skip`, and return 0. An empty state is an issue outside the
+# loop (`skip`); a terminal/in-progress state is a duplicate or in-flight run
+# (`skip`). A non-empty state in none of the lists is vocabulary/routing
+# drift: fail non-zero and name the issue and the label on stderr — never an
+# unbound TARGET, never a silent fall-through.
+catchup_route_state() {
+  local state="${1-}" iid="${2-}" word
+  if [ -z "$state" ]; then
+    printf 'skip\n'
+    return 0
+  fi
+  for word in $BOUCLE_CATCHUP_TO_DONE; do
+    if [ "$state" = "$word" ]; then
+      printf 'done\n'
+      return 0
+    fi
+  done
+  for word in $BOUCLE_CATCHUP_TO_HUMAN; do
+    if [ "$state" = "$word" ]; then
+      printf 'human\n'
+      return 0
+    fi
+  done
+  for word in $BOUCLE_CATCHUP_TERMINAL; do
+    if [ "$state" = "$word" ]; then
+      printf 'skip\n'
+      return 0
+    fi
+  done
+  printf "catchup: issue #%s has unrecognised detail label '%s'\n" "$iid" "$state" >&2
+  return 1
+}
+
 boucle_ci_catchup() {
   # Shared gate functions (check_sibling_gate, maybe_unblock_dependents) —
   # single source of truth in lib/boucle-ci/gates.sh.
@@ -67,37 +149,43 @@ boucle_ci_catchup() {
   ISSUE_LABELS=$(echo "$ISSUE_DATA" | jq -r '.labels | map(if type == "string" then . else .name end) | join(",")')
 
   # Determine the current boucle:* detail label (not the gross-axis
-  # boucle::status::* labels, which also start with "boucle:").
-  CURRENT_BOUCLE=$(echo "$ISSUE_LABELS" | tr ',' '\n' | grep -E '^boucle:(triage|needs-info|spec-review|todo|working|review|approval|merging|done|human|split|blocked)$' | head -1)
+  # boucle::status::* labels, which also start with "boucle:"). The bare-word
+  # vocabulary lives at the top of this file, so the reader and the routes
+  # below cannot disagree on the spelling.
+  CURRENT_BOUCLE=$(catchup_detail_state "$ISSUE_LABELS")
 
-  case "$CURRENT_BOUCLE" in
-    approval)
-      # Happy path: the issue was waiting for approval and the human
-      # merged directly. Trust the judgment → mark done.
-      TARGET="done"
-      ;;
-    triage | needs-info | spec-review | todo | working | review)
-      # Merged before the loop finished its review. Honest signal: the
-      # bot did not validate completion → mark human. Still close +
-      # cascade so the issue doesn't stay stuck.
-      TARGET="human"
-      ;;
-    done | human | split | blocked | merging)
+  # Name the issue and the observed state BEFORE routing: if routing ever
+  # fails, the log has already said which label was unexpected (the crash
+  # site must never be the only place the label appears).
+  echo "Catchup: issue #$BOUCLE_ISSUE carries boucle detail state '${CURRENT_BOUCLE:-<none>}'"
+
+  # Route before touching TARGET. The flow runs under `set +e`, so test the
+  # status ourselves; on an unrecognised label the route fails loud and
+  # TARGET is never read (an unbound TARGET is structurally impossible).
+  local ROUTE ROUTE_RC
+  ROUTE=$(catchup_route_state "$CURRENT_BOUCLE" "$BOUCLE_ISSUE")
+  ROUTE_RC=$?
+  if [ "$ROUTE_RC" -ne 0 ]; then
+    echo "FAIL: catchup could not route issue #$BOUCLE_ISSUE (detail state '${CURRENT_BOUCLE:-<none>}')." >&2
+    exit 1
+  fi
+
+  if [ "$ROUTE" = "skip" ]; then
+    if [ -n "$CURRENT_BOUCLE" ]; then
       # merging is in-progress (a prior catchup set it and chained to
       # post-merge → e2e). A duplicate catchup run must NOT re-chain — the
       # in-flight e2e applies the terminal label. The doctor's merging scan
       # (open issues) and the closed-issue non-terminal-label scan (closed
       # issues) are the backstop if the chain failed.
       echo "Issue #$BOUCLE_ISSUE already at terminal/in-progress state boucle:$CURRENT_BOUCLE — skipping."
-      exit 0
-      ;;
-    "")
+    else
       # No boucle label — issue is outside the loop. Don't touch it.
       echo "Issue #$BOUCLE_ISSUE has no boucle label — outside the loop, skipping."
-      exit 0
-      ;;
-  esac
+    fi
+    exit 0
+  fi
 
+  TARGET="$ROUTE"
   echo "Catchup: issue #$BOUCLE_ISSUE was boucle:$CURRENT_BOUCLE → now boucle:$TARGET"
 
   # If there is an OPEN MR with the same branch, the issue was reopened
