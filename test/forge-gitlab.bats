@@ -134,6 +134,94 @@ setup() {
   assert_output "missing"
 }
 
+@test "gitlab forge_trigger_token_status: missing list is trusted without a probe" {
+  # A fully unredacted listing that lacks our token is proof enough: the
+  # end-to-end probe must not run (one network call less per doctor pass).
+  run bash -c '
+    BOUCLE_PROJECT_ID="126561"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    BOUCLE_TRIGGER_TOKEN="glptt-abcdefghijklmnopqrstuvwx"
+    glab() { echo "[{\"id\":9,\"token\":\"glptt-zzzzzzzzzzzzzzzzzzzzzz\",\"description\":\"other\"}]"; }
+    curl() { echo "PROBE-RAN" >&2; echo "400"; }
+    source bin/forge/gitlab.sh
+    forge_trigger_token_status
+  '
+  assert_success
+  assert_output "missing"
+}
+
+# GitLab lists a trigger token in full only for the user who created it;
+# tokens created by someone else (typically the human who installed the
+# loop, when the CI runs as the bot) come back shortened to four characters.
+# A listing that mixes both shapes is therefore NOT "demonstrably
+# unredacted": our token may simply be one of the truncated entries. The
+# only trustworthy check is then to exercise the token itself.
+
+@test "gitlab forge_trigger_token_status: ok when a partly redacted list lacks our token and the probe is accepted" {
+  run bash -c '
+    BOUCLE_PROJECT_ID="126561"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    BOUCLE_TRIGGER_TOKEN="glptt-abcdefghijklmnopqrstuvwx"
+    glab() { echo "[{\"id\":9,\"token\":\"glptt-zzzzzzzzzzzzzzzzzzzzzz\",\"description\":\"boucle-doctor\"},{\"id\":10,\"token\":\"glpt\",\"description\":\"boucle-loop\"}]"; }
+    curl() { printf "{\"message\":{\"base\":[\"Reference not found\"]}}\n400\n"; }
+    source bin/forge/gitlab.sh
+    forge_trigger_token_status
+  '
+  assert_success
+  assert_output "ok"
+}
+
+@test "gitlab forge_trigger_token_status: missing when a partly redacted list lacks our token and the probe is rejected" {
+  run bash -c '
+    BOUCLE_PROJECT_ID="126561"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    BOUCLE_TRIGGER_TOKEN="glptt-abcdefghijklmnopqrstuvwx"
+    glab() { echo "[{\"id\":9,\"token\":\"glptt-zzzzzzzzzzzzzzzzzzzzzz\",\"description\":\"boucle-doctor\"},{\"id\":10,\"token\":\"glpt\",\"description\":\"boucle-loop\"}]"; }
+    curl() { printf "{\"message\":\"404 Not Found\"}\n404\n"; }
+    source bin/forge/gitlab.sh
+    forge_trigger_token_status
+  '
+  assert_success
+  assert_output "missing"
+}
+
+@test "gitlab forge_trigger_token_status: unknown when a partly redacted list lacks our token and the probe cannot conclude" {
+  run bash -c '
+    BOUCLE_PROJECT_ID="126561"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    BOUCLE_TRIGGER_TOKEN="glptt-abcdefghijklmnopqrstuvwx"
+    glab() { echo "[{\"id\":9,\"token\":\"glptt-zzzzzzzzzzzzzzzzzzzzzz\",\"description\":\"boucle-doctor\"},{\"id\":10,\"token\":\"glpt\",\"description\":\"boucle-loop\"}]"; }
+    curl() { printf "\n000\n"; }
+    source bin/forge/gitlab.sh
+    forge_trigger_token_status
+  '
+  assert_success
+  assert_output "unknown"
+}
+
+@test "gitlab forge_trigger_token_status: probe targets a ref with no commit so no pipeline is created" {
+  # The probe is only non-destructive if the ref it names cannot resolve to
+  # a commit: a valid token then answers 400 "Reference not found" instead of
+  # creating a pipeline.
+  tmp="$(mktemp)"
+  run bash -c '
+    BOUCLE_PROJECT_ID="126561"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    BOUCLE_TRIGGER_TOKEN="glptt-abcdefghijklmnopqrstuvwx"
+    PROBE_ARGS="'"$tmp"'"
+    glab() { echo "[{\"id\":10,\"token\":\"glpt\",\"description\":\"boucle-loop\"}]"; }
+    curl() { printf "%s\n" "$@" > "$PROBE_ARGS"; echo "400"; }
+    source bin/forge/gitlab.sh
+    forge_trigger_token_status
+  '
+  assert_success
+  assert_output "ok"
+  grep -qxF "ref=boucle-token-probe-no-such-ref" "$tmp"
+  grep -qxF "token=glptt-abcdefghijklmnopqrstuvwx" "$tmp"
+  grep -qxF "https://gitlab.example.com/api/v4/projects/126561/trigger/pipeline" "$tmp"
+  rm -f "$tmp"
+}
+
 @test "gitlab forge_trigger_token_status: unknown when the token is unset" {
   run bash -c '
     BOUCLE_PROJECT_ID="126561"
@@ -153,6 +241,7 @@ setup() {
     BOUCLE_FORGE_HOST="gitlab.example.com"
     BOUCLE_TRIGGER_TOKEN="glptt-abcdefghijklmnopqrstuvwx"
     glab() { echo "[{\"id\":2,\"token\":\"QWe9\"},{\"id\":3,\"token\":\"Ab12\"}]"; }
+    curl() { printf "\n000\n"; }
     source bin/forge/gitlab.sh
     forge_trigger_token_status
   '
