@@ -709,10 +709,15 @@ if [ "$FORGE" = "github" ]; then
   echo ""
 fi
 
-# ── 0a-bis. Charter docs at the consumer root ─────────────────────────
-# The engine owns reference docs (SKILL.md, ARCHITECTURE.md) that agents MUST
-# find at the repo root (AGENTS.md §"Reference files"). These are engine-owned:
-# bin/update re-syncs them on every engine bump.
+# ── 0a-bis. Engine-owned docs at the consumer root ────────────────────
+# The engine owns SKILL.md, the protocol doc agents MUST find at the repo root
+# (AGENTS.md §"Reference files"). bin/update re-propagates it on every engine
+# bump, and the copy carries a `boucle:propagated` first line stating that it
+# is engine-owned and that local edits are overwritten (issue #283).
+#
+# ARCHITECTURE.md is deliberately NOT copied: at a consumer root that name is
+# the consumer's own project document, not the engine's. A consumer that
+# really wants the engine file opts in with BOUCLE_CONSUMER_ROOT_DOCS.
 #
 # AGENTS.md is consumer-owned: every consumer project has its own AGENTS.md
 # with project-specific context (tech stack, constraints, lessons). Overwriting
@@ -721,22 +726,54 @@ fi
 # consumer's AGENTS.md, which documented its own service stack, with
 # the engine's generic AGENTS.md). The engine's AGENTS.md is still available
 # inside the .boucle/ submodule for reference; it is NOT copied to the consumer
-# root. Consumer-owned docs (AGENTS.md, README.md, LOOP.md, CONTEXT.md, the
-# design charter) are NEVER overwritten — they belong to the consumer project.
+# root. Consumer-owned docs (AGENTS.md, ARCHITECTURE.md, README.md, LOOP.md,
+# CONTEXT.md, the design charter) are NEVER overwritten — they belong to the
+# consumer project.
 ENGINE_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=bin/lib/root-doc-propagation.sh
+. "$ENGINE_ROOT/bin/lib/root-doc-propagation.sh"
+# The marker names the install model where the doc is read. At a consumer the
+# engine lives under .boucle/ (submodule or copy-based); record that path.
+# DELIBERATELY a propagation-local name, not ENGINE_DIR: bin/setup is a
+# 100 KB entry point that sources the forge backend, engine-symlink.sh and
+# freeride.sh, and an ambient ENGINE_DIR (set by some other tool) must not
+# leak into the ownership marker. The lib's propagation_write takes the value
+# as an argument for exactly this reason.
+PROPAGATION_ENGINE_DIR=".boucle"
 # shellcheck disable=SC2206
-CHARTER_DOCS=(SKILL.md ARCHITECTURE.md)
-echo "=== Charter docs ==="
+CHARTER_DOCS=(${BOUCLE_CONSUMER_ROOT_DOCS:-SKILL.md})
+echo "=== Engine-owned docs ==="
 for doc in "${CHARTER_DOCS[@]}"; do
   if [ ! -f "$ENGINE_ROOT/$doc" ]; then
     log_skip "$doc not in engine — skipping"
+  elif [ "$ENGINE_ROOT/$doc" -ef "$doc" ]; then
+    # Dogfood / running setup in the engine repo itself: the source IS the
+    # destination. Writing a marker here would corrupt the engine's own file.
+    log_skip "$doc is the engine source itself — skipping"
+  elif [ "$DRY_RUN" = "true" ]; then
+    echo "  [dry-run] propagate $doc from engine (engine-owned marker)"
   else
-    if [ "$DRY_RUN" = "true" ]; then
-      echo "  [dry-run] copy $doc from engine"
-    else
-      cp "$ENGINE_ROOT/$doc" "$doc"
+    # Mirror bin/update: a classification failure (no sha256sum/shasum) must
+    # WARN and skip this doc, not fall through into an equally failing write
+    # and then claim success.
+    if ! state=$(root_doc_drift_state "$ENGINE_ROOT/$doc" "$doc"); then
+      echo "  WARN: cannot classify $doc (no sha256sum/shasum) — leaving it untouched" >&2
+      continue
     fi
-    log_pass "$doc copied from engine"
+    case "$state" in
+      local-edits | legacy-diverged)
+        if ! backup=$(propagation_backup "$doc"); then
+          echo "  WARN: could not back up $doc — leaving it untouched" >&2
+          continue
+        fi
+        echo "  WARN: $doc had local edits — the previous content is saved at $backup; re-propagating the engine copy" >&2
+        ;;
+    esac
+    if ! propagation_write "$ENGINE_ROOT/$doc" "$doc" "${BOUCLE_VERSION:-setup}" "$PROPAGATION_ENGINE_DIR"; then
+      echo "  WARN: could not propagate $doc — leaving it untouched" >&2
+      continue
+    fi
+    log_pass "$doc propagated from engine (engine-owned)"
   fi
 done
 echo ""

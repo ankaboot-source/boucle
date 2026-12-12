@@ -49,8 +49,35 @@ LESSON_REF_RE = re.compile(r'lesson\s+#(\d+)')
 
 
 def load_lessons(path):
+    # PyYAML collapses a repeated key silently — the LAST definition wins. A
+    # lesson numbered like an earlier one therefore does not fail to parse:
+    # it replaces it, the first vanishes from every prompt, and this gate
+    # used to report the file as valid. Record every repeated key instead.
+    duplicates = []
+
+    class UniqueKeyLoader(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            first_at = {}
+            for key_node, _ in node.value:
+                key = self.construct_object(key_node, deep=deep)
+                line = key_node.start_mark.line + 1
+                if key in first_at:
+                    duplicates.append((key, first_at[key], line))
+                else:
+                    first_at[key] = line
+            return super().construct_mapping(node, deep)
+
     with open(path) as f:
-        data = yaml.safe_load(f)
+        data = yaml.load(f, Loader=UniqueKeyLoader)
+
+    if duplicates:
+        for key, first, again in duplicates:
+            print(f'ERROR: {path}: duplicate key "{key}" at line {again} '
+                  f'(first defined at line {first}) — the YAML loader keeps '
+                  f'only the last definition, the first is silently dropped',
+                  file=sys.stderr)
+        sys.exit(1)
+
     if not isinstance(data, dict):
         print(f'ERROR: {path} is not a YAML mapping (expected numbered lessons)')
         sys.exit(1)

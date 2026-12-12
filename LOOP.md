@@ -62,6 +62,16 @@ human in the loop at decision points (spec validation, MR approval).
   issue-author / maintainer amendment mechanism as `boucle:spec-review`
   and `boucle:human`). Concurrency is serialized by
   `resource_group: boucle-issue-$BOUCLE_ISSUE`. See issue #2.
+- **Comment on an escalated issue** — a human comment on an issue at
+  `boucle:human` re-queues the worker ONLY when a worker run left a durable
+  trace: an MR on `boucle/<iid>[-slug]` in any state, that remote branch, or
+  a note carrying `<!-- boucle:state v=1 -->`. Without such a trace —
+  triage's own pre-implementation escalation, or an author parking an
+  unapproved spec at `boucle:human` — the comment re-triggers **triage**,
+  so an unapproved spec is never implemented from a comment alone. There is
+  no durable "spec approved" marker, so the absence of evidence routes to
+  triage, never to the worker. Re-assigning the bot remains the
+  unconditional re-queue. See issue #289.
 
 ## Do-Not-Disturb (DND)
 
@@ -657,6 +667,7 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_DOCTOR_BACKSTOP` | `21600` | Seconds after which a full sweep runs regardless of the fingerprint (6 h). |
 | `BOUCLE_STALENESS_IDLE_FACTOR` | `3` | Multiplier applied to `BOUCLE_STALENESS_THRESHOLD` when nothing is in flight. |
 | `BOUCLE_UPDATE_MODE` | `release` | Update mode: `release` (pinned engine release) or `dev` (tracking branch). |
+| `BOUCLE_CONSUMER_ROOT_DOCS` | `SKILL.md` | Space-separated engine-owned docs projected to the consumer repo root by `bin/update`/`bin/setup`. Each copy carries a `boucle:propagated` first line recording the engine sha256; local edits are backed up, warned about, and named in the auto-update commit. Defaults to `SKILL.md` only — at a consumer root `ARCHITECTURE.md` is the consumer's own project document, so opting it in is deliberate. |
 | `BOUCLE_LLM_BASE_URL` | — | LLM API endpoint (any OpenAI-compatible). Legacy mode: set with `BOUCLE_LLM_API_KEY`. |
 | `BOUCLE_LLM_API_KEY` | — | LLM API key (masked secret). Legacy mode: wins over freeride while both legacy variables are set. |
 | `BOUCLE_NVIDIA_API_KEY` | — | Freeride provider key (NVIDIA NIM, masked secret). |

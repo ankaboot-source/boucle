@@ -131,3 +131,27 @@ audit() {
   run grep -q 'doctor" --audit || true' bin/setup
   assert_success
 }
+
+@test "audit: a root engine-owned doc with local edits is reported as drift (#283)" {
+  # Drift-with-local-edits is the signal a consumer needs when it customises
+  # an engine-owned doc: bin/update backs the copy up and re-propagates, so
+  # the customisation is not healed without a trace.
+  local tmp
+  tmp=$(mktemp -d)
+  mkdir -p "$tmp/site/.boucle/bin/lib"
+  # shellcheck disable=SC2154 # BATS_TEST_DIRNAME is set by bats at runtime
+  cp "$BATS_TEST_DIRNAME/../bin/lib/root-doc-propagation.sh" "$tmp/site/.boucle/bin/lib/"
+  printf '# engine SKILL\nprotocol body\n' > "$tmp/site/.boucle/SKILL.md"
+  # Simulate a previous propagation, then a reviewed local edit on top.
+  bash -c 'source "$1/bin/lib/root-doc-propagation.sh"; propagation_write "$1/SKILL.md" "$2/SKILL.md" v1' \
+    _ "$tmp/site/.boucle" "$tmp/site"
+  printf 'reviewed consumer correction\n' >> "$tmp/site/SKILL.md"
+
+  run env -i PATH="$PATH" HOME="$HOME" BOUCLE_LLM_API_KEY=k BOUCLE_HOME="$tmp/site/.boucle" \
+    bash "$BATS_TEST_DIRNAME/../bin/doctor" --audit
+  assert_success
+  assert_output --partial "DEGRADED"
+  assert_output --partial "root SKILL.md"
+  assert_output --partial "upstream in ankaboot-source/boucle"
+  rm -rf "$tmp"
+}

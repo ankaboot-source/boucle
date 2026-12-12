@@ -1556,3 +1556,177 @@ extract_empty_body_guard() {
   [ -n "$sys_line" ] && [ -n "$empty_line" ] && [ -n "$cmd_line" ]
   [ "$sys_line" -lt "$empty_line" ] && [ "$empty_line" -lt "$cmd_line" ]
 }
+
+# ── MR-note source branch: a missing payload field must not kill dispatch ─
+# #285: `MR_NOTE_SOURCE_BRANCH` was assigned only in the GitHub normalisation
+# arm and, conditionally, on the GitLab path. A GitLab note payload carrying
+# .merge_request.iid without .merge_request.source_branch left it UNset, and
+# the skip log's bare `$MR_NOTE_SOURCE_BRANCH` died on "unbound variable"
+# under `set -u` — a clean "not a boucle branch, skipping" became a dead
+# dispatch job that lost every event in the delivery. These run
+# boucle_ci_dispatch end to end with the forge layer stubbed, so the real
+# routing (not a grep of its shape) is exercised.
+
+run_dispatch_note_payload() {
+  local json="$1"
+  local dir="$BATS_TEST_TMPDIR/dispatch-note"
+  mkdir -p "$dir"
+  printf '%s' "$json" > "$dir/payload.json"
+  rm -f "$dir/.boucle-noop" "$dir/.boucle-issue"
+  (
+    cd "$dir" || return 1
+    env -i \
+      PATH="$PATH" \
+      BOUCLE_HOME="$BOUCLE_HOME" \
+      BOUCLE_FORGE=gitlab \
+      BOUCLE_TRIGGER_PAYLOAD="$dir/payload.json" \
+      bash -c '
+        set -euo pipefail
+        source "$BOUCLE_HOME/bin/forge/common.sh"
+        source "$BOUCLE_HOME/lib/boucle.sh"
+        source "$BOUCLE_HOME/lib/boucle-ci/dispatch.sh"
+        boucle_mono_user() { return 0; }
+        forge_issue_labels_get() { printf "\n"; }
+        forge_mr_notes() { printf "[]\n"; }
+        forge_issue_labels_set() { :; }
+        boucle_board_upsert() { :; }
+        chain_to_role() { printf "CHAIN %s %s\n" "$1" "$2"; }
+        boucle_ci_dispatch
+      '
+  )
+}
+
+@test "MR note: a GitLab payload with no .merge_request.source_branch skips without an unbound-variable crash (#285)" {
+  run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"please fix","noteable_type":"MergeRequest"},"merge_request":{"iid":7},"user":{"username":"alice"}}'
+  assert_success
+  refute_output --partial "unbound variable"
+  assert_output --partial "no source_branch in the payload"
+  [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
+}
+
+@test "MR note: an empty .merge_request.source_branch names the missing field, not a foreign branch (#285)" {
+  run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"please fix","noteable_type":"MergeRequest"},"merge_request":{"iid":7,"source_branch":""},"user":{"username":"alice"}}'
+  assert_success
+  assert_output --partial "no source_branch in the payload"
+  refute_output --partial "is not a boucle branch"
+  [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
+}
+
+@test "MR note: a non-boucle source_branch still logs the foreign-branch message (#285)" {
+  # The two messages must stay distinct: a present-but-foreign branch is a
+  # different operator problem from a missing payload field.
+  run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"please fix","noteable_type":"MergeRequest"},"merge_request":{"iid":7,"source_branch":"feature/foo"},"user":{"username":"alice"}}'
+  assert_success
+  assert_output --partial "source_branch 'feature/foo' is not a boucle branch"
+  refute_output --partial "no source_branch in the payload"
+  [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
+}
+
+@test "MR note: a boucle/<iid>-<slug> branch still re-triggers the worker (#285)" {
+  run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"please fix","noteable_type":"MergeRequest"},"merge_request":{"iid":7,"source_branch":"boucle/123-slug"},"user":{"username":"alice"}}'
+  assert_success
+  assert_output --partial "re-triggering worker with feedback"
+  assert_output --partial "CHAIN 123 worker"
+  [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
+}
+
+# ── boucle:human without prior worker work (issue #289) ──────────────────
+# A human note on an issue at boucle:human used to launch the worker
+# unconditionally. That branch assumes boucle:human was reached AFTER a
+# worker run (feedback on an implementation). But an issue can sit at
+# boucle:human with no spec ever approved and no worker run (triage itself
+# escalates there pre-implementation; an author can swap
+# boucle:spec-review for boucle:human). There, the comment must re-trigger
+# TRIAGE — the worker would otherwise implement an unapproved spec.
+#
+# dispatch_human_note_work_exists <iid> decides: 0 = a worker run left a
+# durable trace (MR on boucle/<iid>[-slug] in any state, remote branch
+# boucle/<iid>[-slug], or a note carrying the state marker); 1 = no trace,
+# INCLUDING when the forge lookup fails or answers nothing.
+
+human_work_stubs_none() {
+  forge_mr_lookup_by_branch() { echo ""; }
+  forge_branch_list() { echo ""; }
+  forge_issue_notes() { echo "[]"; }
+}
+
+extract_human_note_block() {
+  awk '
+    /^  elif echo "\$LABELS" \| grep -q "boucle:human"; then$/ { p = 1 }
+    p == 1 { print }
+    p == 1 && /^  elif echo "\$LABELS" \| grep -q "boucle:working"/ { exit }
+  ' lib/boucle-ci/dispatch.sh
+}
+
+@test "human note, no worker work: no MR, no branch, no state note → no work" {
+  human_work_stubs_none
+  run dispatch_human_note_work_exists 359
+  assert_failure
+}
+
+@test "human note, no worker work: an open MR on the issue branch → work exists" {
+  human_work_stubs_none
+  forge_mr_lookup_by_branch() { [ "$2" = "opened" ] && echo 412 || echo ""; }
+  run dispatch_human_note_work_exists 359
+  assert_success
+}
+
+@test "human note, no worker work: a merged MR on the issue branch → work exists" {
+  human_work_stubs_none
+  forge_mr_lookup_by_branch() { [ "$2" = "merged" ] && echo 412 || echo ""; }
+  run dispatch_human_note_work_exists 359
+  assert_success
+}
+
+@test "human note, no worker work: a remote worker branch → work exists" {
+  human_work_stubs_none
+  forge_branch_list() { echo "boucle/359-mise-en-avant"; }
+  run dispatch_human_note_work_exists 359
+  assert_success
+}
+
+@test "human note, no worker work: a sibling branch number is NOT this issue's work" {
+  human_work_stubs_none
+  # boucle/35 is a prefix of boucle/359-…: a text prefix match must not
+  # make another issue's branch count as work on #359.
+  forge_branch_list() { printf '%s\n' "boucle/3590-other" "boucle/35-sibling"; }
+  run dispatch_human_note_work_exists 359
+  assert_failure
+}
+
+@test "human note, no worker work: a state note → work exists" {
+  human_work_stubs_none
+  forge_issue_notes() {
+    echo '[{"id":1,"body":"intro\n<!-- boucle:state v=1 -->\n<details>","author":{"username":"up-bot"},"system":false}]'
+  }
+  run dispatch_human_note_work_exists 359
+  assert_success
+}
+
+@test "human note, no worker work: a failing forge lookup → no work (triage, never the worker)" {
+  human_work_stubs_none
+  forge_mr_lookup_by_branch() { return 1; }
+  forge_branch_list() { return 1; }
+  forge_issue_notes() { return 1; }
+  run dispatch_human_note_work_exists 359
+  assert_failure
+}
+
+@test "human note, no worker work: the boucle:human branch routes to triage without work, worker with work" {
+  block=$(extract_human_note_block)
+  [ -n "$block" ] || { echo "boucle:human note block not found"; false; }
+  echo "$block" | grep -q 'OBJECT_KIND" = "note"'
+  echo "$block" | grep -q 'dispatch_human_actor; then'
+  echo "$block" | grep -q 'dispatch_human_note_work_exists'
+  echo "$block" | grep -q 'SHOULD_WORK=true'
+  echo "$block" | grep -q 'SHOULD_TRIAGE=true'
+}
+
+@test "human note, no worker work: a bot-authored or non-note event on boucle:human still does nothing" {
+  block=$(extract_human_note_block)
+  # The only two flags in the block sit inside the human-note guard.
+  flags=$(printf '%s\n' "$block" | grep -cE 'SHOULD_(WORK|TRIAGE)=true')
+  guarded=$(printf '%s\n' "$block" | grep -cE '^\s+(SHOULD_(WORK|TRIAGE)=true|\s*if dispatch_human_note_work_exists)')
+  [ "$flags" -eq 2 ]
+  printf '%s\n' "$block" | grep -qE 'if \[ "\$OBJECT_KIND" = "note" \] && dispatch_human_actor; then'
+}
