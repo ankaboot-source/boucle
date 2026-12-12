@@ -1187,6 +1187,9 @@ You can validate the ${mr_term} when it is ready. To stop auto-approving the spe
                     next
                 }
                 /^## Sub-issues/ { next }
+                # The spec folds this section inside a `<details>` block;
+                # its closing tag is chrome, never part of a sub-issue body.
+                /^<\/details>/ { next }
                 # Capture "Depends on: #N, #M" as a DEPS: record prefix.
                 # N and M are 1-based sibling indices (NOT GitLab IIDs).
                 /^Depends on:[[:space:]]*#/ {

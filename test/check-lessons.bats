@@ -243,3 +243,43 @@ YAML
   [ "$status" -ne 0 ]
   rm -rf "$tmp"
 }
+
+@test "check-lessons fails when two lessons share a number" {
+  # A repeated key does not break YAML parsing: the loader keeps the LAST
+  # definition, so the earlier lesson vanishes from every prompt while the
+  # gate used to report the file as valid.
+  tmp=$(mktemp)
+  cat > "$tmp" <<'EOF'
+1:
+  title: First
+  ❌: DO NOT something bad here
+  ✅: DO the right thing instead
+2:
+  title: Earlier entry with the same number
+  ❌: DO NOT the earlier thing
+  ✅: DO the earlier right thing
+2:
+  title: Later entry with the same number
+  ❌: DO NOT the later thing
+  ✅: DO the later right thing
+EOF
+  run "$CHECK" "$tmp"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"duplicate key \"2\""* ]]
+  rm -f "$tmp"
+}
+
+@test "check-lessons fails when a key is repeated inside one lesson" {
+  tmp=$(mktemp)
+  cat > "$tmp" <<'EOF'
+1:
+  title: First
+  ❌: DO NOT something bad here
+  ✅: DO the earlier right thing
+  ✅: DO the later right thing
+EOF
+  run "$CHECK" "$tmp"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"duplicate key \"✅\""* ]]
+  rm -f "$tmp"
+}
