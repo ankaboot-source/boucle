@@ -352,10 +352,21 @@ forge_reaction_canonical() {
 #   GitHub: gh workflow run or workflow_dispatch API.)
 #
 # forge_pipeline_list_active <issue_iid>
-#   List active pipelines/workflow runs for an issue.
-#   Returns JSON array on stdout, each with: .id, .status, .variables
-#   (or enough to match BOUCLE_ISSUE=<iid>).
+#   List active pipelines/workflow runs for an issue. "Active" covers
+#   every not-yet-started state too: GitLab created/pending/running,
+#   GitHub queued/pending/in_progress — a run waiting for a runner is
+#   in flight, and re-triggering over it duplicates the role run.
+#   Returns JSON array on stdout, each with: .id, .status (the real one).
+#   Matching: the BOUCLE_ISSUE variable for loop-chained pipelines, and
+#   the issue iid of a webhook event (GitLab TRIGGER_PAYLOAD, issue and
+#   note-on-issue events only — never an MR event) for webhook pipelines.
 #   Used by the doctor to check if a pipeline is already running.
+#
+# forge_issue_label_events <iid>
+#   List the issue's label events, oldest first: each with .action
+#   ("add"/"remove"), .created_at and .label.name.
+#   (GitLab: /projects/:id/issues/:iid/resource_label_events; GitHub:
+#   stub returning [], so callers MUST fail open on an empty list.)
 #
 # forge_pipeline_status_for_ref <ref> [event]
 #   Get the status of the latest pipeline/workflow run for a ref.
