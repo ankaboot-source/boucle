@@ -230,7 +230,14 @@ issues while the branch has never carried an issue row escalates as
 `metrics_blackout=never-populated` instead of only warning in the digest,
 unless an in-window heartbeat proves the push path works and the terminal hook
 is present at the synced engine tip — then the window is `wired-mid-window`,
-the fix is already in code, and only a second row-less window escalates.
+the fix is already in code, and only a second row-less window escalates. That
+grace is bounded: the classifier reads the last non-null class (a quiet window
+does not reset it), and `bin/doctor` fails once a later blackout window still
+finds zero issue rows while the terminal hook is present in the engine
+content. While the grace is armed, the doctor keeps its half-wired warning so
+the next terminal transition gets its chance. The doctor checks content
+convergence, never a heartbeat, so a regression after a correct wiring cannot
+hide behind a live push path.
 
 **A failed publish is itself measured.** Because the path is fail-open, a
 failed write would otherwise leave only a stderr `WARN` in an ephemeral job
