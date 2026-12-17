@@ -579,12 +579,12 @@ EOF
 # warn on it, MUST name a failed fetch differently from an empty one, and MUST
 # stay silent when the window is genuinely quiet or the rows are present.
 
-# digest_work <work-dir> [metrics-lines-file]
+# digest_work <work-dir> [metrics-lines-file] [retros-lines-file]
 # Bare origin + work clone whose `boucle/metrics` branch carries the given
-# metrics.jsonl and one raw run row per issue it names. Without a file the
-# branch is never created — the fetch-failure path.
+# metrics.jsonl, optional retros.jsonl and one raw run row per issue it names.
+# Without a metrics file the branch is never created — the fetch-failure path.
 digest_work() {
-  local work="$1" metrics="${2:-}"
+  local work="$1" metrics="${2:-}" retros="${3:-}"
   git init -q --bare "$TMP/remote.git"
   git init -q "$work"
   git -C "$work" remote add origin "$TMP/remote.git"
@@ -593,6 +593,7 @@ digest_work() {
   [ -n "$metrics" ] || return 0
   git -C "$work" checkout -q --orphan boucle/metrics
   cp "$metrics" "$work/metrics.jsonl"
+  [ -z "$retros" ] || cp "$retros" "$work/retros.jsonl"
   mkdir -p "$work/raw"
   local id
   while IFS= read -r id; do
@@ -605,9 +606,9 @@ digest_work() {
   git -C "$work" push -q origin boucle/metrics
 }
 
-# digest_run <work-dir> <out-file> <closed-issues-json>
+# digest_run <work-dir> <out-file> <closed-issues-json> [setup-snippet]
 digest_run() {
-  local work="$1" out="$2" closed="$3"
+  local work="$1" out="$2" closed="$3" setup="${4:-:}"
   bash -c "
     set -euo pipefail
     unset GITHUB_REPOSITORY BOUCLE_PROJECT_ID BOUCLE_PROJECT_PATH || true
@@ -617,6 +618,7 @@ digest_run() {
     cd '$work'
     forge_issue_list_all() { echo '$closed'; }
     retro_upstream_ready() { return 1; }
+    $setup
     _retro_build_digest '$out' '2026-09-15T00:00:00Z'
   "
 }
@@ -629,16 +631,20 @@ digest_run() {
   run digest_run "$WORK" "$TMP/blackout.md" \
     '[{"id":11,"title":"One","closed_at":"2026-10-03T00:00:00Z"},{"id":12,"title":"Two","closed_at":"2026-10-04T00:00:00Z"},{"id":13,"title":"Old","closed_at":"2026-08-01T00:00:00Z"}]'
   assert_success
+  # The machine-readable escalation is printed on stdout, beside the digest:
+  # a warning that lives only in a file the agent reads is not actionable by CI.
+  assert_output --partial "metrics_blackout=never-populated"
   run cat "$TMP/blackout.md"
   # The count is window-scoped (the August issue is out) and names the two
   # fault modes apart: fetched-but-empty is NOT a failed fetch. With no
   # metrics_publish event anywhere, the cause is named as unwired rather than
   # offered as a disjunction with "rows dropped".
   assert_output --partial "WARNING: metrics blackout — 0 metrics rows for 2 closed issue(s) in window; the retro evidence layer is missing: unwired — no metrics_publish event anywhere for the window: the terminal transition never invoked the collector."
-  assert_output --partial "fetched: yes, 0 rows on the branch"
+  assert_output --partial "fetched: yes, 0 issue rows on the branch"
   refute_output --partial "collector unwired or never ran"
   assert_output --partial "metrics rows: 0 in window, 0 on branch"
   assert_output --partial "last metrics row: never"
+  assert_output --partial "last issue row: never"
   assert_output --partial "list: raw file names (metrics-window list empty)"
   # The per-issue section must not read as "no data"; it points at the finding.
   assert_output --partial "metrics blackout"
@@ -677,7 +683,7 @@ digest_run() {
   run cat "$TMP/quiet.md"
   refute_output --partial "WARNING: metrics blackout"
   refute_output --partial "blackout"
-  assert_output --partial "fetched: yes, 0 rows on the branch"
+  assert_output --partial "fetched: yes, 0 issue rows on the branch"
 }
 
 @test "digest: a failed fetch is named as such, and a closed-issue window still warns" {
@@ -687,10 +693,160 @@ digest_run() {
   run digest_run "$WORK" "$TMP/nofetch.md" \
     '[{"id":9,"title":"Closed","closed_at":"2026-10-03T00:00:00Z"}]'
   assert_success
+  # A failed fetch is not the same claim as a fetched-but-empty branch: the
+  # machine marker says `unreachable`, never `never-populated`.
+  assert_output --partial "metrics_blackout=unreachable"
   run cat "$TMP/nofetch.md"
   assert_output --partial "fetch failed — boucle/metrics unavailable (branch, credential or remote missing)"
   assert_output --partial "WARNING: metrics blackout — 0 metrics rows for 1 closed issue(s) in window"
   refute_output --partial "fetched: yes, 0 rows"
+}
+
+# ── Wired mid-window: a fixed collector must not page a human ─────────────
+# Every terminal in a window can precede the commit that wired the terminal
+# publish hook. The branch then proves the push path works (heartbeat) and the
+# hook IS defined at the synced engine tip, yet events = 0. That is not
+# "unwired": the fix landed after the window's terminals. It deserves one more
+# window, not a human code fix — and MUST escalate if the next window is again
+# row-less.
+
+@test "digest: row-less window with a heartbeat and the hook is wired-mid-window, not unwired" {
+  WORK="$TMP/wired-mid-work"
+  printf '%s\n' '{"schema":1,"timestamp":"2026-10-02T09:00:00Z","event":"heartbeat","source":"doctor"}' \
+    > "$TMP/wired-mid-metrics.jsonl"
+  digest_work "$WORK" "$TMP/wired-mid-metrics.jsonl"
+
+  run digest_run "$WORK" "$TMP/wired-mid.md" \
+    '[{"id":21,"title":"Closed","closed_at":"2026-10-03T00:00:00Z"}]'
+  assert_success
+  assert_output --partial "metrics_blackout=wired-mid-window"
+  refute_output --partial "metrics_blackout=never-populated"
+  run cat "$TMP/wired-mid.md"
+  assert_output --partial "WARNING: metrics blackout"
+  assert_output --partial "wired-mid-window — the terminal publish hook is defined at the synced engine tip"
+  refute_output --partial "unwired —"
+}
+
+@test "digest: wired-mid-window needs a heartbeat INSIDE the window — an old one stays unwired" {
+  WORK="$TMP/old-heartbeat-work"
+  printf '%s\n' '{"schema":1,"timestamp":"2026-08-01T09:00:00Z","event":"heartbeat","source":"doctor"}' \
+    > "$TMP/old-heartbeat-metrics.jsonl"
+  digest_work "$WORK" "$TMP/old-heartbeat-metrics.jsonl"
+
+  run digest_run "$WORK" "$TMP/old-heartbeat.md" \
+    '[{"id":22,"title":"Closed","closed_at":"2026-10-03T00:00:00Z"}]'
+  assert_success
+  assert_output --partial "metrics_blackout=never-populated"
+  refute_output --partial "wired-mid-window"
+  run cat "$TMP/old-heartbeat.md"
+  assert_output --partial "unwired — no metrics_publish event anywhere"
+  assert_output --partial "heartbeats: 1 on branch"
+}
+
+@test "digest: an engine without the terminal hook stays unwired even with a heartbeat" {
+  # The hook check is what separates "wired after the terminals" from "never
+  # wired": a consumer whose synced engine predates the hook has the heartbeat
+  # (the append path works) but no terminal publisher to land late.
+  WORK="$TMP/no-hook-work"
+  printf '%s\n' '{"schema":1,"timestamp":"2026-10-02T09:00:00Z","event":"heartbeat","source":"doctor"}' \
+    > "$TMP/no-hook-metrics.jsonl"
+  digest_work "$WORK" "$TMP/no-hook-metrics.jsonl"
+
+  run digest_run "$WORK" "$TMP/no-hook.md" \
+    '[{"id":24,"title":"Closed","closed_at":"2026-10-03T00:00:00Z"}]' \
+    'unset -f boucle_metrics_publish'
+  assert_success
+  assert_output --partial "metrics_blackout=never-populated"
+  refute_output --partial "wired-mid-window"
+  run cat "$TMP/no-hook.md"
+  assert_output --partial "unwired — no metrics_publish event anywhere"
+}
+
+@test "digest: a measured window after wired-mid-window reports coverage normally" {
+  WORK="$TMP/after-mid-row-work"
+  printf '%s\n' '{"schema":3,"timestamp":"2026-10-02T10:00:00Z","issue":"4242","terminal":"done"}' \
+    > "$TMP/after-mid-metrics.jsonl"
+  printf '%s\n' '{"schema":1,"timestamp":"2026-10-01T00:00:00Z","blackout":"wired-mid-window"}' \
+    > "$TMP/after-mid-retros.jsonl"
+  digest_work "$WORK" "$TMP/after-mid-metrics.jsonl" "$TMP/after-mid-retros.jsonl"
+
+  run digest_run "$WORK" "$TMP/after-mid.md" \
+    '[{"iid":4242,"title":"Closed","closed_at":"2026-10-03T00:00:00Z"}]'
+  assert_success
+  refute_output --partial "metrics_blackout="
+  run cat "$TMP/after-mid.md"
+  refute_output --partial "WARNING: metrics blackout"
+  assert_output --partial "metrics rows: 1 in window, 1 on branch"
+  assert_output --partial "metrics_coverage: 1/1"
+}
+
+@test "digest: a second row-less window after wired-mid-window escalates as wired-failing" {
+  WORK="$TMP/after-mid-zero-work"
+  printf '%s\n' '{"schema":1,"timestamp":"2026-10-02T09:00:00Z","event":"heartbeat","source":"doctor"}' \
+    > "$TMP/after-mid-zero-metrics.jsonl"
+  printf '%s\n' '{"schema":1,"timestamp":"2026-10-01T00:00:00Z","blackout":"wired-mid-window"}' \
+    > "$TMP/after-mid-zero-retros.jsonl"
+  digest_work "$WORK" "$TMP/after-mid-zero-metrics.jsonl" "$TMP/after-mid-zero-retros.jsonl"
+
+  run digest_run "$WORK" "$TMP/after-mid-zero.md" \
+    '[{"id":23,"title":"Closed","closed_at":"2026-10-03T00:00:00Z"}]'
+  assert_success
+  assert_output --partial "metrics_blackout=wired-failing"
+  refute_output --partial "metrics_blackout=wired-mid-window"
+  run cat "$TMP/after-mid-zero.md"
+  assert_output --partial "wired-failing — the previous window was wired-mid-window"
+}
+
+# ── Escalation: a blackout that only prose describes is repeated forever ──
+
+@test "stage: a never-populated metrics blackout fails the stage and annotates the run" {
+  # The digest's WARNING is a finding the agent may cite; it is not something a
+  # CI step can act on. The stage must surface the machine marker, keep the
+  # bookkeeping (so the cadence advances instead of re-firing every sweep) and
+  # exit non-zero so a human is sent to fix the collector.
+  run stage "export GITHUB_ACTIONS=true
+    _retro_build_digest() { printf '# digest\n' > \"\$1\"; _RETRO_METRICS_BLACKOUT=never-populated; echo 'metrics_blackout=never-populated'; }"
+  assert_failure
+  assert_output --partial "metrics_blackout=never-populated"
+  assert_output --partial "::warning::"
+  # The work still happened: the window was analysed and the run recorded.
+  run cat "$TMP/capture"
+  assert_output --partial "JC-ROLE:retro"
+  assert_output --partial "RECORD:"
+}
+
+@test "stage: a wired-mid-window blackout watches — no human-fix FAIL, no annotation" {
+  # The collector is fixed in code; every terminal in the window simply predates
+  # the fix. Failing the stage here teaches the human to ignore the alarm and
+  # wastes the runner. The run record carries the class so the NEXT row-less
+  # window escalates as wired-failing.
+  run stage "export GITHUB_ACTIONS=true
+    _retro_build_digest() { printf '# digest\n' > \"\$1\"; _RETRO_METRICS_BLACKOUT=wired-mid-window; echo 'metrics_blackout=wired-mid-window'; }"
+  assert_success
+  assert_output --partial "metrics_blackout=wired-mid-window"
+  assert_output --partial "next window MUST carry issue rows, or this escalates to wired-failing"
+  refute_output --partial "a human MUST fix the collector"
+  refute_output --partial "::warning::"
+  run cat "$TMP/capture"
+  assert_output --partial "JC-ROLE:retro"
+  assert_output --partial "RECORD:"
+  assert_output --partial '"blackout":"wired-mid-window"'
+}
+
+@test "stage: a wired-failing blackout after the grace window fails the stage" {
+  run stage "export GITHUB_ACTIONS=true
+    _retro_build_digest() { printf '# digest\n' > \"\$1\"; _RETRO_METRICS_BLACKOUT=wired-failing; echo 'metrics_blackout=wired-failing'; }"
+  assert_failure
+  assert_output --partial "metrics_blackout=wired-failing"
+  assert_output --partial "a human MUST fix the collector"
+  assert_output --partial "::warning::"
+}
+
+@test "stage: no blackout marker keeps the stage green" {
+  run stage
+  assert_success
+  refute_output --partial "metrics_blackout="
+  assert_output --partial "result:"
 }
 
 # ── Doctor advisory: the engine's self-targeting token ──────────────────

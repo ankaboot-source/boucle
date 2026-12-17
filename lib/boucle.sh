@@ -524,11 +524,44 @@ boucle_bot_pr_sweep() {
 #
 # The board is a forge ISSUE that boucle edits in place — the forge is the
 # UI, which is the whole thesis (CONTEXT.md §7: no new frontend, no server).
+# ── Trigger token health (silent-dead-token incident follow-up) ─────────
+#
+# boucle_trigger_health — stdout: ok | missing | skipped | unknown; never
+# exits non-zero. A deleted/dead trigger token kills the webhook AND every
+# chained re-trigger, both fail-open and silent — the loop then looks
+# frozen with zero evidence. The doctor sweep + status board surface the
+# status; this wrapper centralizes the fail-open default so callers never
+# render an alarm they cannot trust.
+
+boucle_trigger_health() {
+  local status
+  status=$(forge_trigger_token_status 2> /dev/null || true)
+  echo "${status:-unknown}"
+}
+
 boucle_board_render() {
   local body=""
   body="<!-- boucle:board v=1 -->
 _Maintained by boucle. Edited in place — do not reply here; act on the linked issues._
 "
+  # Trigger health: the one failure mode that makes the WHOLE loop silent
+  # (webhook 404s, dispatch never runs, issues pile up in boucle:triage).
+  # The board is the human's entry point — a dead trigger must be visible
+  # here, not only in CI job logs. ok/missing render a line; skipped
+  # (GitHub) and unknown (fail-open) render nothing, so a flaky API call
+  # can never fake an alarm.
+  local trigger_health
+  trigger_health=$(boucle_trigger_health 2> /dev/null || echo "unknown")
+  case "$trigger_health" in
+    ok)
+      body+="⚙️ Trigger health — OK
+"
+      ;;
+    missing)
+      body+="⚠️ **Trigger health — DEAD**: \`BOUCLE_TRIGGER_TOKEN\` no longer matches any project trigger. Webhook deliveries fail silently and issues never dispatch. Re-create the trigger token (\`bin/setup\` §6) and re-point the webhook URL (§7).
+"
+      ;;
+  esac
   local -a groups=(
     "⏳ Waiting on you|boucle:spec-review boucle:approval"
     "🔄 In flight|boucle:triage boucle:todo boucle:working boucle:review boucle:merging"
@@ -1539,6 +1572,69 @@ boucle_metrics_publish() {
   return 0
 }
 
+# boucle_metrics_heartbeat [source]
+#
+# Append ONE liveness row to <metrics branch>:<metrics file>, independent of any
+# issue's terminal state.
+#
+# Why this exists: the publish path is fail-open by design — a metrics write
+# must never be the thing that stops a loop from reaching done — and fail-open
+# with no liveness signal makes a collector that was never wired, or whose
+# pushes always fail, undetectable by any machine step. The retro digest can
+# refuse to read an empty window as zero activity, but it cannot make the next
+# window less blind. A heartbeat turns "the branch has not moved" into a fact
+# somebody can check.
+#
+# The row carries event=heartbeat, a timestamp, the project and the stage that
+# wrote it. It carries NO issue data: it is not a measurement, it is proof that
+# the credential, the branch and the push path work. Readers that aggregate
+# per-issue rows MUST ignore it (they select on `issue`), and the retro counts
+# it separately so it can never mask a window with no issue rows.
+#
+# Called once per loop-run stage (bin/boucle-ci) when metrics are enabled.
+# Fail-open: returns 0 always. A failed heartbeat is loud on stderr and, on
+# GitHub Actions, as a run annotation — never silent, because the silent
+# failure is the defect this exists to catch.
+boucle_metrics_heartbeat() {
+  local source="${1:-${BOUCLE_ROLE:-unknown}}"
+  # Same "say so" contract as boucle_metrics_publish: a documented switch
+  # nobody wired must not be quieter than a working one.
+  if ! boucle_metrics_enabled; then
+    echo "[boucle:metrics] disabled (BOUCLE_METRICS_ENABLED=${BOUCLE_METRICS_ENABLED:-}) — no heartbeat row written; health.jsonl is still written locally" >&2
+    return 0
+  fi
+  command -v jq > /dev/null 2>&1 || {
+    echo "[boucle:metrics] WARN: jq is not available — no heartbeat row written; the collector's liveness is unproven this run" >&2
+    return 0
+  }
+
+  local row tmp
+  row=$(jq -n -c \
+    --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --arg project "${BOUCLE_PROJECT_ID:-}" \
+    --arg source "$source" \
+    '{schema: 1, timestamp: $ts, project: $project, event: "heartbeat", source: $source}' \
+    2> /dev/null) || row=""
+  if [ -z "$row" ] || [ "$row" = "null" ]; then
+    echo "[boucle:metrics] WARN: could not build a heartbeat row — the loop continues, the liveness signal does not" >&2
+    return 0
+  fi
+
+  tmp=$(mktemp 2> /dev/null) || {
+    echo "[boucle:metrics] WARN: could not create a heartbeat file — the loop continues, the liveness signal does not" >&2
+    return 0
+  }
+  printf '%s\n' "$row" > "$tmp"
+  if boucle_metrics_git_append "$BOUCLE_METRICS_FILE" "$tmp" "metrics: heartbeat ($source)"; then
+    echo "[boucle:metrics] heartbeat ($source) → $BOUCLE_METRICS_BRANCH:$BOUCLE_METRICS_FILE" >&2
+  else
+    echo "[boucle:metrics] WARN: heartbeat push failed — $BOUCLE_METRICS_BRANCH is not writable from this job (branch, credential or remote missing); the loop continues, the liveness signal does not" >&2
+    boucle_ci_warning "boucle metrics heartbeat failed — the metrics branch is not writable from this job (branch=$BOUCLE_METRICS_BRANCH, source=$source). The loop continues; the measurement does not."
+  fi
+  rm -f "$tmp"
+  return 0
+}
+
 # boucle_metrics_git_append <relpath> <src-file> <commit-msg>
 #
 # Append the lines of <src-file> to <relpath> on the metrics branch, skipping
@@ -1621,7 +1717,10 @@ boucle_metrics_git_append() {
       printf '%s\n' \
         "# boucle metrics" "" \
         "Append-only measurement log." "" \
-        "- \`$BOUCLE_METRICS_FILE\` — one JSON object per finished issue." \
+        "- \`$BOUCLE_METRICS_FILE\` — one JSON object per finished issue, plus" \
+        "  \`event=heartbeat\` liveness rows (no issue data) written by every" \
+        "  loop run. Heartbeats prove the push path works; they are NOT" \
+        "  measurements and MUST be ignored by per-issue aggregation." \
         "- \`$BOUCLE_METRICS_RAW_DIR/<issue>.jsonl\` — the raw per-run health" \
         "  lines that row was computed from, pushed as they are written so" \
         "  they outlive the ephemeral job that produced them." "" \
@@ -1720,6 +1819,93 @@ boucle_metrics_hydrate_health() {
     return 0
   fi
   rm -rf "$tmp"
+  return 0
+}
+
+# boucle_metrics_liveness
+#
+# Print ONE JSON object describing the metrics collector's wiring and
+# liveness. This is the machine-readable half of `bin/doctor`'s metrics check:
+#
+#   {"branch":"boucle/metrics","file":"metrics.jsonl",
+#    "enabled":true|false, "remote_ok":true|false,
+#    "branch_exists":true|false, "fetched":true|false,
+#    "rows":N, "issue_rows":N, "heartbeats":N,
+#    "last_ts":"<iso|empty>", "last_issue_ts":"<iso|empty>"}
+#
+# The states are deliberately distinct, because they have different fixes and
+# conflating them makes the report useless:
+#
+#   enabled=false          the branch write is off by configuration — a loud
+#                          pass, never a failure (the explicit opt-out works).
+#   remote_ok=false        the remote could not be queried at all: credentials
+#                          or network. Wiring is UNVERIFIABLE, not absent.
+#   fetched=false,         the remote answered and the branch is not there:
+#   branch_exists=false    the collector was never wired (or never pushed).
+#   fetched=true, rows=0   the branch exists but carries no row at all.
+#   issue_rows=0,          heartbeats prove the push path, but no ISSUE row
+#   heartbeats>0           was ever published: the terminal hook is the
+#                          missing half. Never reported as healthy.
+#
+# Read-only and fail-open: prints the zero-state JSON when it cannot measure.
+# Returns 0 unless jq is missing (the caller then reports the check as
+# unverifiable rather than inventing a state).
+boucle_metrics_liveness() {
+  local branch="${BOUCLE_METRICS_BRANCH:-boucle/metrics}"
+  local file="${BOUCLE_METRICS_FILE:-metrics.jsonl}"
+  local enabled=false remote_ok=false branch_exists=false fetched=false
+  local tmp=""
+  # An `if`, not `cmd && assignment`: the bare short-circuit returns 1 when
+  # metrics are disabled, and every caller runs under `set -e`.
+  if boucle_metrics_enabled; then
+    enabled=true
+  fi
+  command -v jq > /dev/null 2>&1 || return 1
+
+  tmp=$(mktemp 2> /dev/null) || tmp=""
+  if [ "$enabled" = true ] && [ -n "$tmp" ] \
+    && git rev-parse --git-dir > /dev/null 2>&1 \
+    && git remote get-url origin > /dev/null 2>&1; then
+    if git fetch -q --depth 1 origin "$branch" 2> /dev/null; then
+      fetched=true
+      branch_exists=true
+      remote_ok=true
+      git cat-file -p "FETCH_HEAD:$file" > "$tmp" 2> /dev/null || : > "$tmp"
+    elif git ls-remote --heads origin "$branch" > /dev/null 2>&1; then
+      # The remote answered: the branch is genuinely absent. If ls-remote
+      # itself fails, the remote is unreachable and absence cannot be claimed.
+      remote_ok=true
+    fi
+  fi
+
+  local stats slurp="${tmp:-/dev/null}"
+  stats=$(jq -n -c \
+    --arg branch "$branch" \
+    --arg file "$file" \
+    --argjson enabled "$enabled" \
+    --argjson remote_ok "$remote_ok" \
+    --argjson branch_exists "$branch_exists" \
+    --argjson fetched "$fetched" \
+    --slurpfile m "$slurp" '
+    ($m | map(select(type == "object"))) as $rows
+    | ($rows | map(select(.issue != null and .issue != ""))) as $issues
+    | ($rows | map(select(.event == "heartbeat"))) as $hb
+    | {
+        branch: $branch,
+        file: $file,
+        enabled: $enabled,
+        remote_ok: $remote_ok,
+        branch_exists: $branch_exists,
+        fetched: $fetched,
+        rows: ($rows | length),
+        issue_rows: ($issues | length),
+        heartbeats: ($hb | length),
+        last_ts: ([$rows[] | .timestamp // empty] | max // ""),
+        last_issue_ts: ([$issues[] | .timestamp // empty] | max // "")
+      }' 2> /dev/null) || stats=""
+  [ -z "$tmp" ] || rm -f "$tmp"
+  [ -n "$stats" ] || return 1
+  printf '%s\n' "$stats"
   return 0
 }
 
@@ -2732,9 +2918,13 @@ boucle_worker_deploy() {
   local rc=$?
   local url
   url=$(grep -oE "$BOUCLE_DEPLOY_URL_REGEX" "$deploy_log" | head -1)
+  # Observability: surface the deploy command output on EVERY run, not only
+  # on failure. A successful deploy otherwise leaves no trace of the tool
+  # version, upload progress or deployed URL in the job log, which makes
+  # "what exactly shipped?" unauditable after the fact.
+  cat "$deploy_log" >&2
   if [ "$rc" -ne 0 ] && [ -z "$url" ]; then
     echo "FAIL: deploy exited $rc with no preview URL" >&2
-    cat "$deploy_log" >&2
     return 1
   fi
   if [ "$rc" -ne 0 ] && [ -n "$url" ]; then
@@ -2757,7 +2947,11 @@ boucle_worker_deploy() {
 #       echo empty (no-op — the caller resolves the URL).
 #     - boucle_is_external_deploy: echo empty (no-op).
 #     - Cloudflare/other: build + eval "$BOUCLE_DEPLOY_CMD" + regex-extract
-#       URL from deploy log + 200-verify with retry + echo URL.
+#       URL from deploy log + 200-verify with retry + echo URL. The deploy
+#       command itself is retried (BOUCLE_DEPLOY_ATTEMPTS, default 3) when an
+#       attempt fails AND printed no URL — a transient provider upload error
+#       must not strand production. A deploy that printed a URL is never
+#       re-run; it keeps the historical WARN "partial deploy" path.
 boucle_do_deploy() {
   set +o pipefail
 
@@ -2811,6 +3005,16 @@ boucle_do_deploy() {
     return 0
   fi
 
+  # Inline deploy contract: `deploy` is expected to build, but an inherited
+  # non-empty output tree silently breaks that promise — the deploy then
+  # publishes possibly stale content. Warn, never delete: on some consumers
+  # BOUCLE_BUILD_OUTPUT is a source publicDir, not a disposable artifact.
+  if [ "${BOUCLE_DEPLOY_INLINE:-false}" = "true" ] \
+    && [ -n "${BOUCLE_BUILD_OUTPUT:-}" ] && [ -d "$BOUCLE_BUILD_OUTPUT" ] \
+    && [ -n "$(ls -A "$BOUCLE_BUILD_OUTPUT" 2> /dev/null)" ]; then
+    echo "WARN: BOUCLE_DEPLOY_INLINE=true but $BOUCLE_BUILD_OUTPUT is already populated — deploying WITHOUT rebuilding (possibly stale content)" >&2
+  fi
+
   # Build — unless the build output is already populated. On GitLab the
   # build-site job hands this job `public/` as an artifact, and rebuilding
   # here OOMs WASM toolchains on shell executors. On
@@ -2829,18 +3033,194 @@ boucle_do_deploy() {
   # expands it at runtime with the job-local value). Restore it before the
   # eval or any template referencing $$BRANCH (wrangler, netlify, rsync)
   # dies on `BRANCH: unbound variable` under set -u.
-  local BRANCH deploy_log deploy_rc url
+  local BRANCH deploy_log deploy_attempt_log deploy_rc url
+  local deploy_attempt deploy_max deploy_delays_ok deploy_delay
+  local deploy_started deploy_budget deploy_elapsed
+  local deploy_attempt_timeout deploy_child deploy_child_start deploy_timed_out
+  local -a deploy_delays
   BRANCH="${BOUCLE_DEFAULT_BRANCH}"
   deploy_log=$(mktemp)
-  (eval "$BOUCLE_DEPLOY_CMD") > "$deploy_log" 2>&1
-  deploy_rc=$?
-  url=$(grep -oE "$BOUCLE_DEPLOY_URL_REGEX" "$deploy_log" | head -1)
+  deploy_attempt_log=$(mktemp)
+
+  # Bounded retry on a TRANSIENT provider failure. The deploy command uploads
+  # to a remote API; one 5xx or dropped connection mid-batch used to redden
+  # the job and strand production on the previous build, while the provider's
+  # own message said "Please try again" and the identical manual retry
+  # succeeded. Retry ONLY when an attempt failed AND emitted no URL: a deploy
+  # that already published something is never re-run (a second run could
+  # publish a different tree), so the WARN/FAIL classification below keeps its
+  # exact meaning.
+  deploy_max="${BOUCLE_DEPLOY_ATTEMPTS:-3}"
+  # Validate BEFORE comparing: `[ "$x" -lt 1 ]` aborts the whole job under
+  # `set -e` on a non-numeric value, and a 19+ digit value overflows the
+  # comparison — it can read as negative, survive the lower clamp, and leave
+  # the retry loop unbounded. One or two digits is the entire sane range.
+  if ! [[ "$deploy_max" =~ ^[0-9]{1,2}$ ]]; then
+    echo "WARN: BOUCLE_DEPLOY_ATTEMPTS='$deploy_max' is not a number — using 3" >&2
+    deploy_max=3
+  fi
+  if [ "$deploy_max" -lt 1 ]; then
+    echo "WARN: BOUCLE_DEPLOY_ATTEMPTS=0 would never deploy — using 1 (single shot)" >&2
+    deploy_max=1
+  fi
+  if [ "$deploy_max" -gt 4 ]; then
+    echo "WARN: BOUCLE_DEPLOY_ATTEMPTS=$deploy_max clamped to 4 — the worst case must fit the deploy job timeout (see LOOP.md)" >&2
+    deploy_max=4
+  fi
+
+  # Backoff between attempts, in seconds, consumed left to right; the last
+  # value repeats once the list is exhausted. Injectable so the test suite
+  # never really sleeps.
+  deploy_delays=(20 60)
+  if [ -n "${BOUCLE_DEPLOY_RETRY_DELAYS:-}" ]; then
+    read -r -a deploy_delays <<< "$BOUCLE_DEPLOY_RETRY_DELAYS"
+    # A whitespace-only value yields an empty array, and expanding
+    # `"${arr[@]}"` on one is an unbound-variable error under `set -u` before
+    # bash 4.4 — never let the list reach the loop empty.
+    if [ "${#deploy_delays[@]}" -eq 0 ]; then
+      deploy_delays=(20 60)
+    fi
+    deploy_delays_ok=true
+    for deploy_delay in "${deploy_delays[@]}"; do
+      case "$deploy_delay" in
+        '' | *[!0-9]*) deploy_delays_ok=false ;;
+        *) if [ "$deploy_delay" -gt 300 ]; then deploy_delays_ok=false; fi ;;
+      esac
+    done
+    if [ "$deploy_delays_ok" != "true" ]; then
+      echo "WARN: BOUCLE_DEPLOY_RETRY_DELAYS='$BOUCLE_DEPLOY_RETRY_DELAYS' is not a list of seconds (0-300) — using 20 60" >&2
+      deploy_delays=(20 60)
+    fi
+  fi
+
+  # Wall-clock ceiling for the whole retry ladder, in seconds. The attempt
+  # count alone is not a sufficient bound: the `deploy` job has its own timeout
+  # (10 m in the GitLab template) and, with BOUCLE_DEPLOY_INLINE=true, it also
+  # runs the build. A consumer whose nominal deploy is slow can therefore
+  # exhaust the job timeout mid-attempt-2 — which turns a red deploy (log
+  # dumped, FAIL classified, doctor escalates) into a killed job (no dump, no
+  # classification). A retry is started only while elapsed + wait stays under
+  # the budget; past it the job fails exactly like a single-shot deploy would.
+  deploy_budget="${BOUCLE_DEPLOY_RETRY_BUDGET:-480}"
+  if ! [[ "$deploy_budget" =~ ^[0-9]{1,4}$ ]]; then
+    echo "WARN: BOUCLE_DEPLOY_RETRY_BUDGET='$deploy_budget' is not a number of seconds — using 480" >&2
+    deploy_budget=480
+  elif [ "$deploy_budget" -gt 3600 ]; then
+    echo "WARN: BOUCLE_DEPLOY_RETRY_BUDGET=$deploy_budget clamped to 3600 — it MUST stay under the deploy job timeout" >&2
+    deploy_budget=3600
+  fi
+  deploy_started=$(date +%s)
+
+  # Opt-in per-attempt wall clock, in seconds; 0 (the default) disables it.
+  # A deploy that HANGS — the provider accepted the connection and then went
+  # silent — never returns an rc, so the retry gate below can never fire: the
+  # job sits until the runner kills it, with no log dump and no FAIL
+  # classification, and production stays on the previous build. Killing the
+  # attempt turns the hang into an ordinary failure with no URL, which IS
+  # retryable. Disabled by default because a ceiling set too low would kill a
+  # slow but legitimate deploy; a consumer whose provider degrades this way opts
+  # in (observed on a 199 s nominal deploy: hangs of 27 min and 14 min, and the
+  # runner did not enforce the job's own `timeout: 10m`).
+  deploy_attempt_timeout="${BOUCLE_DEPLOY_ATTEMPT_TIMEOUT:-0}"
+  if ! [[ "$deploy_attempt_timeout" =~ ^[0-9]{1,5}$ ]]; then
+    echo "WARN: BOUCLE_DEPLOY_ATTEMPT_TIMEOUT='$deploy_attempt_timeout' is not a number of seconds — using 0 (disabled)" >&2
+    deploy_attempt_timeout=0
+  elif [ "$deploy_attempt_timeout" -gt 3600 ]; then
+    echo "WARN: BOUCLE_DEPLOY_ATTEMPT_TIMEOUT=$deploy_attempt_timeout clamped to 3600 — it MUST stay under the deploy job timeout" >&2
+    deploy_attempt_timeout=3600
+  fi
+
+  deploy_attempt=0
+  deploy_rc=0
+  url=""
+  while [ "$deploy_attempt" -lt "$deploy_max" ]; do
+    deploy_attempt=$((deploy_attempt + 1))
+    if [ "$deploy_attempt" -gt 1 ]; then
+      echo "deploy: attempt $deploy_attempt/$deploy_max" >&2
+      # Separator in the ARCHIVED log only: the URL is grepped from the
+      # per-attempt log below, so this line can never be read as output.
+      echo "--- deploy attempt $deploy_attempt/$deploy_max ---" >> "$deploy_log"
+    fi
+    # The attempt is a *condition*, not a bare command: under `set -e` a
+    # non-zero deploy would abort the job before deploy_rc is captured and the
+    # retry would never happen. `$?` in the else branch is the eval's status —
+    # the `if`'s own status is not assigned until after the branch runs.
+    if [ "$deploy_attempt_timeout" -gt 0 ]; then
+      # Ceiling-on-an-attempt, by polling. The attempt stays a subshell of THIS
+      # shell, so exported functions and the job-local BRANCH survive — `timeout
+      # bash -c` would lose both. A detached watchdog sleeper was tried first
+      # and replaced: killing its bash orphans the `sleep` child it sits in, and
+      # that orphan keeps the caller's capture descriptors open — in a test
+      # harness stdout then never reaches EOF and the whole run hangs. With
+      # foreground polls there is nothing left to clean: bash reaps its exited
+      # jobs itself, so `kill -0` flips to "gone" as soon as the attempt ends,
+      # and `wait` returns the saved status. rc is forced to 124 (the
+      # timeout(1) convention) to keep "killed at the ceiling" apart from an
+      # ordinary non-zero exit.
+      deploy_child_start=$SECONDS
+      deploy_timed_out=false
+      (eval "$BOUCLE_DEPLOY_CMD") > "$deploy_attempt_log" 2>&1 &
+      deploy_child=$!
+      while kill -0 "$deploy_child" 2> /dev/null; do
+        if [ "$((SECONDS - deploy_child_start))" -ge "$deploy_attempt_timeout" ]; then
+          deploy_timed_out=true
+          echo "deploy: attempt $deploy_attempt killed after ${deploy_attempt_timeout}s (BOUCLE_DEPLOY_ATTEMPT_TIMEOUT)" >&2
+          kill -TERM "$deploy_child" 2> /dev/null || true
+          sleep 5 # grace: let a well-behaved attempt flush and exit on TERM
+          kill -KILL "$deploy_child" 2> /dev/null || true
+          break
+        fi
+        sleep 1
+      done
+      if wait "$deploy_child"; then
+        deploy_rc=0
+      else
+        deploy_rc=$?
+      fi
+      if [ "$deploy_timed_out" = true ]; then
+        deploy_rc=124
+      fi
+    elif (eval "$BOUCLE_DEPLOY_CMD") > "$deploy_attempt_log" 2>&1; then
+      deploy_rc=0
+    else
+      deploy_rc=$?
+    fi
+    cat "$deploy_attempt_log" >> "$deploy_log"
+    # Extract from THIS attempt's output alone: grepping the accumulated log
+    # would let a later attempt inherit an earlier one's URL and report a
+    # deploy that never published.
+    url=$(grep -oE "$BOUCLE_DEPLOY_URL_REGEX" "$deploy_attempt_log" | head -1)
+    if [ "$deploy_rc" -eq 0 ] || [ -n "$url" ]; then
+      break
+    fi
+    echo "deploy: attempt $deploy_attempt/$deploy_max failed (rc=$deploy_rc, no URL emitted)" >&2
+    if [ "$deploy_attempt" -lt "$deploy_max" ]; then
+      deploy_delay=${deploy_delays[0]}
+      if [ "${#deploy_delays[@]}" -gt 1 ]; then
+        deploy_delays=("${deploy_delays[@]:1}")
+      fi
+      # Budget guard: never START an attempt that cannot finish inside the
+      # deploy job timeout. Elapsed is measured from the first attempt, so it
+      # covers the deploy runs and the waits alike.
+      deploy_elapsed=$(($(date +%s) - deploy_started))
+      if [ $((deploy_elapsed + deploy_delay)) -ge "$deploy_budget" ]; then
+        echo "WARN: deploy retry budget exhausted (${deploy_elapsed}s elapsed + ${deploy_delay}s wait >= ${deploy_budget}s) — not starting attempt $((deploy_attempt + 1))/$deploy_max" >&2
+        break
+      fi
+      echo "deploy: retrying in ${deploy_delay}s (transient provider failure)" >&2
+      sleep "$deploy_delay"
+    fi
+  done
+  # Observability: surface the deploy command output on EVERY run, not only
+  # on failure (same contract as the worker preview deploy above). Attempts
+  # are concatenated in order, so a retry sequence reads as one log.
+  cat "$deploy_log" >&2
+  rm -f "$deploy_attempt_log"
   if [ "$deploy_rc" -ne 0 ] && [ -n "$url" ]; then
     echo "WARN: deploy exited non-zero ($deploy_rc) but emitted a URL — proceeding (may be a partial deploy)" >&2
   fi
   if [ "$deploy_rc" -ne 0 ] && [ -z "$url" ]; then
     echo "FAIL: deploy exited $deploy_rc with no URL" >&2
-    cat "$deploy_log" >&2
     rm -f "$deploy_log"
     return 1
   fi
@@ -3053,10 +3433,16 @@ parse_files_marker() {
 }
 
 # ── Recurring-theme marker parsing (non-blocking semantic link) ───────
-# parse_recurring_marker <notes_json> — extract the refs from the newest
-# `<!-- boucle:recurring v=1 refs=N,M -->` marker. Mirrors parse_files_marker.
+# parse_recurring_marker <notes_json> [self_iid] — extract the refs from the
+# newest `<!-- boucle:recurring v=1 refs=N,M -->` marker. Mirrors
+# parse_files_marker.
+#
+# self_iid (optional): the issue the marker is read for. Recurring means a
+# PRIOR issue of the same class, so a ref equal to the issue itself is a
+# self-reference and is dropped — otherwise an issue whose triage named
+# itself is flagged recurring (context tag + worker nudge) for nothing.
 parse_recurring_marker() {
-  local notes_json="$1"
+  local notes_json="$1" self_iid="${2:-}"
   [ -n "$notes_json" ] || return 0
   local marker_body
   marker_body=$(printf '%s' "$notes_json" \
@@ -3067,6 +3453,9 @@ parse_recurring_marker() {
   refs=$(printf '%s' "$marker_body" \
     | grep -oE 'refs=[0-9,]+' | head -1 | cut -d= -f2)
   refs=$(printf '%s' "$refs" | grep -oE '[0-9]+' | paste -sd, -)
+  if [ -n "$self_iid" ] && [ -n "$refs" ]; then
+    refs=$(printf '%s\n' "$refs" | tr ',' '\n' | grep -vxF "$self_iid" | paste -sd, -)
+  fi
   printf '%s' "$refs"
 }
 

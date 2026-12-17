@@ -11,20 +11,34 @@
 # ── Auto-cancel stale pipelines ─────────────────────────────────────────
 # When a webhook storm creates many trigger pipelines in quick succession
 # (e.g. 14 issue events in 15 seconds), old pipelines accumulate in
-# waiting_for_resource and saturate the shared runners, blocking the deploy
-# pipeline. Two mechanisms:
-#   1. Project setting: auto_cancel_pending_pipelines=enabled (API or
-#      Settings → CI/CD → General pipelines) — cancels pending pipelines
-#      when a new one starts on the same ref.
-#   2. interruptible: true on every job (set in default: below) — allows
-#      running jobs to be cancelled mid-execution when superseded.
+# pending/waiting_for_resource and saturate the shared runners, blocking the
+# deploy pipeline. Mechanism:
+#   Project setting: auto_cancel_pending_pipelines=enabled (API or
+#   Settings → CI/CD → General pipelines) — cancels PENDING pipelines when a
+#   new one starts on the same ref. Written by bin/setup §7b.
+#
 # NOTE: workflow:auto_cancel is intentionally NOT used — it cancels ALL
 # prior pipelines on the same ref, including the deploy pipeline (push
 # source) when a trigger pipeline arrives. The project setting alone is
-# sufficient: it cancels pending pipelines without touching running ones.
-# Without these, a no-op dispatch that takes 40s to start + 2s to no-op
-# can block the runner pool for minutes, starving real work (deploy,
-# worker, reviewer).
+# sufficient.
+#
+# interruptible is deliberately FALSE everywhere (GitLab's default; set
+# explicitly in default: below so a future "helpful" default change cannot
+# silently re-enable cancellation). GitLab auto-cancels under the default
+# `conservative` mode: a job that has NOT started yet is always considered
+# interruptible regardless of its configuration, so queued/pending no-op
+# dispatches are still auto-cancelled by newer pipelines — the storm
+# saturation above stays solved without interruptible: true.
+# (https://docs.gitlab.com/ci/yaml/#interruptible)
+#
+# interruptible: true was tried and REVERTED (#255): it lets a RUNNING job
+# be cancelled mid-execution by ANY newer pipeline on the same ref — an
+# unrelated site push, another issue's webhook, an eyes-award ack. Killing a
+# dispatch mid-run silently drops the issue from the loop (no .boucle-issue
+# artifact, nothing to recover until the next doctor sweep), and killing a
+# 30-min worker/triage wastes all the runner time it already spent. Real
+# boucle work runs to completion; stale PENDING pipelines are still
+# cancelled.
 
 stages:
   - check
@@ -195,6 +209,12 @@ variables:
   BOUCLE_VISION_ROLES: "triage,worker,reviewer"
   # Deploy mode: "self" (boucle runs BOUCLE_DEPLOY_CMD) or "external" (consumer's own CI deploys)
   BOUCLE_DEPLOY_MODE: "self"
+  # GitLab-only deploy granularity. "true": the deploy job builds and publishes
+  # in one job and build-site is excluded (no public/ artifact upload/download —
+  # on a slow runner that transfer can cost more than the build itself).
+  # Ignored for BOUCLE_DEPLOY_PROVIDER=gitlab-pages: the pages job has a
+  # non-optional need on build-site, which produces its artifact.
+  BOUCLE_DEPLOY_INLINE: "false"
   # Review mode: "preview" (review tests against deployed preview) or "diff" (review PR diff + check suites)
   BOUCLE_REVIEW_MODE: "preview"
   # Command-mode e2e: consumer-supplied verify command (replaces the URL-probing
@@ -276,13 +296,16 @@ default:
   # because it cannot install the browser and diagram toolchain, which is why
   # every job below pins `tags: []`.
   image: docker.io/ankabootops/boucle-agents:latest
-  # interruptible: true allows a running job to be cancelled when a newer
-  # pipeline supersedes it (combined with workflow:auto_cancel above and the
-  # project setting auto_cancel_pending_pipelines=enabled). Without this, a
-  # webhook storm of no-op dispatches saturates the runner pool — each job
-  # runs to completion (~40s) even though it will no-op, blocking real work
-  # (deploy, worker, reviewer) for minutes.
-  interruptible: true
+  # interruptible: false (GitLab's default, set explicitly) — once a job
+  # STARTS, it runs to completion: an unrelated pipeline on the same ref
+  # (site push, another issue's webhook) must never cancel in-flight boucle
+  # work (#255 — a running dispatch killed mid-flight silently dropped the
+  # issue from the loop until the next doctor sweep). Webhook-storm
+  # protection is unaffected: GitLab's conservative auto-cancel treats
+  # not-yet-started jobs as interruptible regardless of this setting, so
+  # QUEUED no-op dispatches are still cancelled by newer pipelines before
+  # they run (see the block comment at the top of this file).
+  interruptible: false
   # No `tags:` at the default level: each job declares its own `tags: []`,
   # which means "a runner with NO tags" — the instance's shared docker
   # runners. A fresh install therefore needs no runner of its own; see README
@@ -472,6 +495,18 @@ default:
       # the yaml default above is a placeholder that consumers are expected
       # to override, but nothing guarantees it until lib/boucle-ci.sh loads.
       export BOUCLE_FORGE_HOST="${CI_SERVER_HOST:-${BOUCLE_FORGE_HOST:-gitlab.example.com}}"
+      # BOUCLE_DEFAULT_BRANCH MUST be exported BEFORE bin/update too:
+      # push_update resolves its explicit push refspec from it. Unset, the
+      # script falls back to `git symbolic-ref refs/remotes/origin/HEAD` —
+      # which a CI checkout does not have (detached HEAD, no origin/HEAD),
+      # leaving a bare `HEAD` refspec that git refuses with "The destination
+      # you provided is not a full refname". Every self-update push then
+      # failed while the version bookkeeping ran on, freezing consumers on
+      # stale engine content (the #260 freeze class, different root cause).
+      # GitLab never sets this variable: resolve it from the native
+      # CI_DEFAULT_BRANCH (fallback master). chain_to_role/forge_trigger_role
+      # below read the same value.
+      export BOUCLE_DEFAULT_BRANCH="${BOUCLE_DEFAULT_BRANCH:-${CI_DEFAULT_BRANCH:-master}}"
       if [ "${BOUCLE_UPDATE_DISABLE:-false}" != "true" ] \
          && [ "$BOUCLE_HOME" != "$CI_PROJECT_DIR" ] \
          && [ "${BOUCLE_PIPELINE_SOURCE:-}" != "push" ] \
@@ -489,10 +524,10 @@ default:
       # ── Forge abstraction (MUST precede lib/boucle.sh — it calls forge_*) ──
       source "$BOUCLE_HOME/bin/forge/common.sh"
       forge_init
-      # chain_to_role/forge_trigger_role rely on BOUCLE_DEFAULT_BRANCH — never
-      # set by GitLab; resolve from the native CI_DEFAULT_BRANCH (fallback
-      # master) so triggers target the real default branch, not "main".
-      export BOUCLE_DEFAULT_BRANCH="${BOUCLE_DEFAULT_BRANCH:-${CI_DEFAULT_BRANCH:-master}}"
+      # BOUCLE_DEFAULT_BRANCH is exported ABOVE, before the self-update:
+      # bin/update's push_update reads it (see that export's comment), and
+      # chain_to_role/forge_trigger_role inherit the same value here. Do not
+      # re-export it below bin/update — the ordering is the fix.
       # BOUCLE_PROJECT_ID is normalized by lib/boucle-ci.sh for bin/boucle-ci
       # jobs; INLINE jobs (merger, doctor, ...) must get it here too, or the
       # forge_* triggers/notes POST to an empty project id (silently dropped
@@ -1103,20 +1138,28 @@ deploy:
       when: never
     # Mirror of build-site's "no publisher" guard: with BOUCLE_DEPLOY_CMD empty
     # and no gitlab-pages provider there is nothing to build or deploy. Leaving
-    # deploy included while build-site is excluded makes its non-optional
-    # `needs: build-site` reference an absent job — GitLab creates the push
-    # pipeline then fails it immediately (0 job, created_at == finished_at).
-    # test/ci-needs-dag.bats asserts the two exclusion sets stay identical.
+    # deploy included while build-site is excluded created a pipeline whose
+    # deploy job had nothing to publish; before its need below was optional it
+    # also referenced an absent job, and GitLab failed the push pipeline at
+    # once (0 job, created_at == finished_at). test/ci-needs-dag.bats asserts
+    # this rule list stays identical to build-site's apart from build-site's
+    # inline-only guard.
     - if: $BOUCLE_DEPLOY_CMD == "" && $BOUCLE_DEPLOY_PROVIDER != "gitlab-pages"
       when: never
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
   needs:
+    # Optional because BOUCLE_DEPLOY_INLINE=true excludes build-site: deploy
+    # then builds in this job, from a fresh checkout. When build-site IS in the
+    # pipeline, deploy still waits for it.
     - job: build-site
+      optional: true
   script:
     # Shared stage (lib/boucle-ci/deploy.sh) — same code path as GitHub
     # Actions. It skips the build when $BOUCLE_BUILD_OUTPUT is already
-    # populated, which is the case here: build-site hands it over as an
-    # artifact (rebuilding OOMs WASM toolchains on shell executors).
+    # populated: with build-site in the pipeline that directory arrives as an
+    # artifact (rebuilding OOMs WASM toolchains on shell executors); under
+    # BOUCLE_DEPLOY_INLINE=true there is no build-site, so a fresh checkout
+    # leaves it empty and this job runs the build itself.
     - boucle-ci deploy
   timeout: 10m
 
@@ -1273,6 +1316,10 @@ retro:
 # instead of re-building — this fixes the WASM Out-of-memory failures seen when
 # the build ran on small shell executors.
 #
+# BOUCLE_DEPLOY_INLINE=true opts out: `deploy` runs the build itself and this
+# job (whose artifact upload/download is the slow part on slow runners) is
+# excluded. gitlab-pages keeps this job: `pages` needs its artifact.
+#
 # No `image:` override, on purpose: this job runs the default BOUCLE_BUILD_CMD
 # (`npm ci && npm run build`). On a bare node:22-slim — which is
 # debian:bookworm-slim, so no make and no compiler — any dependency with a
@@ -1295,6 +1342,12 @@ build-site:
     # Same reasoning one step further: with no deploy command AND no
     # declarative Pages provider, there is no publisher at all.
     - if: $BOUCLE_DEPLOY_CMD == "" && $BOUCLE_DEPLOY_PROVIDER != "gitlab-pages"
+      when: never
+    # Inline deploy: `deploy` builds and publishes in one job, so no artifact
+    # is produced or consumed here. gitlab-pages is deliberately carved out of
+    # this guard: `pages` needs build-site non-optionally, and build-site is
+    # the only producer of the Pages artifact.
+    - if: $BOUCLE_DEPLOY_INLINE == "true" && $BOUCLE_DEPLOY_PROVIDER != "gitlab-pages"
       when: never
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
   script:

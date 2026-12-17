@@ -214,9 +214,33 @@ forge_issue_note_get() {
   glab api --hostname "$BOUCLE_FORGE_HOST" "/projects/$BOUCLE_PROJECT_ID/issues/$iid/notes/$note_id" 2> /dev/null || true
 }
 
+forge_mr_note_get() {
+  local mr_iid="$1" note_id="$2"
+  glab api --hostname "$BOUCLE_FORGE_HOST" "/projects/$BOUCLE_PROJECT_ID/merge_requests/$mr_iid/notes/$note_id" 2> /dev/null || true
+}
+
+# forge_note_write_is_noop <current_json> <new_body>
+#
+# True when the API's current note JSON already carries <new_body> byte for
+# byte. A PUT is not free: the forge records a Note *update* event, so on a
+# project whose hook forwards note events the write itself fires a webhook
+# and spawns another trigger pipeline — a self-sustaining echo when an
+# agent re-posts the same body on every run. The GET is best-effort: an
+# empty/failed fetch or a malformed payload is NOT a no-op (the update must
+# never be silently dropped).
+forge_note_write_is_noop() {
+  local current_json="$1" new_body="$2"
+  [ -n "$current_json" ] \
+    && printf '%s' "$current_json" | jq -e --arg body "$new_body" '.body == $body' > /dev/null 2>&1
+}
+
 forge_issue_note_update() {
   local iid="$1" note_id="$2" new_body="$3" rc=0
   new_body=$(stamp_agent_marker "$new_body")
+  if forge_note_write_is_noop "$(forge_issue_note_get "$iid" "$note_id")" "$new_body"; then
+    echo "note unchanged — skipping write (issue #$iid note $note_id)"
+    return 0
+  fi
   glab api --hostname "$BOUCLE_FORGE_HOST" -X PUT "/projects/$BOUCLE_PROJECT_ID/issues/$iid/notes/$note_id" \
     -f body="$new_body" > /dev/null 2>&1 || rc=$?
   if [ "$rc" -ne 0 ]; then
@@ -228,6 +252,10 @@ forge_issue_note_update() {
 forge_mr_note_update() {
   local mr_iid="$1" note_id="$2" new_body="$3" rc=0
   new_body=$(stamp_agent_marker "$new_body")
+  if forge_note_write_is_noop "$(forge_mr_note_get "$mr_iid" "$note_id")" "$new_body"; then
+    echo "note unchanged — skipping write (MR !$mr_iid note $note_id)"
+    return 0
+  fi
   glab api --hostname "$BOUCLE_FORGE_HOST" -X PUT "/projects/$BOUCLE_PROJECT_ID/merge_requests/$mr_iid/notes/$note_id" \
     -f body="$new_body" > /dev/null 2>&1 || rc=$?
   if [ "$rc" -ne 0 ]; then
@@ -426,14 +454,54 @@ forge_note_reactions() {
 # ── Attachment upload ─────────────────────────────────────────────────────
 
 forge_attachment_upload() {
-  local iid="$1" file_path="$2" filename="$3"
+  local iid="$1" file_path="$2" filename="$3" url_mode="${4:-embed}"
   [ ! -f "$file_path" ] && return 0
   local resp
-  resp=$(glab api --hostname "$BOUCLE_FORGE_HOST" -X POST "/projects/$BOUCLE_PROJECT_ID/uploads" \
-    -F "file=@$file_path" 2> /dev/null) || return 0
-  # Prefer .url (relative /uploads/<hash>/<file>) — the same path GitLab's
-  # .markdown field wraps, so callers can embed it as ![alt](<url>).
-  echo "$resp" | jq -r '.url // .full_path // empty' 2> /dev/null || true
+  # curl multipart, NOT glab: glab api encodes -F values as JSON (glab
+  # 1.121: `${glab} api -X POST .../uploads -F "file=@x"` → HTTP 400),
+  # so the previous call failed on every upload and the fail-open contract
+  # (empty stdout, no stderr) hid it completely. The bot PAT is already in
+  # CI as BOUCLE_TOKEN. On failure: WARN to stderr + empty stdout — the
+  # contract's fail-open return is preserved, but the silent part stops.
+  if [ -z "${BOUCLE_TOKEN:-}" ]; then
+    echo "[boucle] WARN: forge_attachment_upload file=$filename skipped — BOUCLE_TOKEN not set" >&2
+    return 0
+  fi
+  resp=$(curl -sS --max-time 60 \
+    -H "PRIVATE-TOKEN: $BOUCLE_TOKEN" \
+    -F "file=@$file_path" \
+    "https://$BOUCLE_FORGE_HOST/api/v4/projects/$BOUCLE_PROJECT_ID/uploads" 2> /dev/null) || {
+    echo "[boucle] WARN: forge_attachment_upload file=$filename failed (HTTP error — upload NOT attached)" >&2
+    return 0
+  }
+  # Two URL shapes, two uses. Since GitLab 19 (ID-based upload paths,
+  # Upload#version >= 2) new uploads are served ONLY on the canonical route
+  # /-/project/<id>/uploads/<secret>/<file>; the legacy route
+  # <project>/uploads/<secret>/<file> answers a deliberate 404
+  # (Projects::UploadsController#disallow_new_uploads!).
+  #   - embed (default): .url (/uploads/<secret>/<file>) — the ONLY shape to
+  #     put inside note/MR markdown (![alt](<url>)): Banzai rewrites this
+  #     relative path to the canonical route at render time. Do NOT embed the
+  #     full shape in a note: with a project GFM context Banzai resolves
+  #     /-/... against the repo root and produces a broken
+  #     <project>/-/blob/<branch>/-/project/... link.
+  #   - full: .full_path (/-/project/<id>/uploads/<secret>/<file>) — the ONLY
+  #     shape that works as an absolute clickable URL (prefix https://<host>).
+  #     An absolute URL built from .url is never rewritten by Banzai and 404s
+  #     for every user; the 404 is invisible to unauthenticated probes
+  #     (302 → sign-in) and to the API download route (200 — different
+  #     endpoint, no version check). Falls back to .url when .full_path is
+  #     absent (GitLab < 19, where the legacy route still serves everything).
+  local out
+  if [ "$url_mode" = "full" ]; then
+    out=$(echo "$resp" | jq -r '.full_path // .url // empty' 2> /dev/null || true)
+  else
+    out=$(echo "$resp" | jq -r '.url // .full_path // empty' 2> /dev/null || true)
+  fi
+  if [ -z "$out" ]; then
+    echo "[boucle] WARN: forge_attachment_upload file=$filename — no .url/.full_path in the response (upload NOT attached)" >&2
+  fi
+  echo "$out"
 }
 
 forge_branch_url() {
@@ -666,6 +734,69 @@ forge_attachment_download() {
 
 # ── Pipeline / workflow triggering ────────────────────────────────────────
 
+forge_trigger_token_status() {
+  # stdout: ok | missing | skipped | unknown (contract: bin/forge/common.sh)
+  # GET /projects/:id/triggers lists every pipeline trigger token WITH its
+  # value. A deleted "boucle-loop" trigger is the exact incident pattern
+  # that silently froze a consumer for weeks (webhook → HTTP 404, dispatch
+  # never ran, issues stuck in boucle:triage). Exact-match only — redaction
+  # must never produce a false alarm.
+  #
+  # Redaction is PER TOKEN, not per list: GitLab displays a trigger token in
+  # full only for the user who created it and shortens every other one to
+  # four characters. A CI that runs as the bot typically sees its own doctor
+  # trigger in full and the loop trigger (created by the human who installed
+  # boucle) truncated. "At least one full-length token" therefore does NOT
+  # prove the list is unredacted — concluding "missing" on that basis raised
+  # a DEAD alarm on every doctor pass of a healthy consumer. Only a listing
+  # with NO truncated entry can convict. Otherwise exercise the token itself
+  # with a non-destructive probe: a trigger request for a ref that has no
+  # commit is refused with 400 when the token is valid and creates nothing,
+  # and answered 404 when the token is not. Any other outcome → "unknown"
+  # (fail open).
+  if [ -z "${BOUCLE_TRIGGER_TOKEN:-}" ]; then
+    echo "unknown"
+    return 0
+  fi
+  local listed verdict
+  listed=$(glab api --hostname "$BOUCLE_FORGE_HOST" \
+    "/projects/$BOUCLE_PROJECT_ID/triggers" 2> /dev/null) || {
+    echo "unknown"
+    return 0
+  }
+  verdict=$(echo "$listed" | jq -r --arg t "$BOUCLE_TRIGGER_TOKEN" '
+    (if type == "array" then . else [] end) as $list |
+    if ($list | length) == 0 then
+      "unknown"
+    elif ([$list[].token] | index($t)) != null then
+      "ok"
+    elif ([$list[].token | select(length < 20)] | length) > 0 then
+      "probe"
+    else
+      "missing"
+    end' 2> /dev/null) || verdict="unknown"
+  case "$verdict" in
+    ok | missing | probe) ;;
+    *) verdict="unknown" ;;
+  esac
+  [ "$verdict" != "probe" ] && {
+    echo "$verdict"
+    return 0
+  }
+  local resp http_code
+  resp=$(curl -s -o /dev/null -X POST \
+    -F "token=$BOUCLE_TRIGGER_TOKEN" \
+    -F "ref=boucle-token-probe-no-such-ref" \
+    -w '%{http_code}' \
+    "https://$BOUCLE_FORGE_HOST/api/v4/projects/$BOUCLE_PROJECT_ID/trigger/pipeline" 2> /dev/null) || true
+  http_code="${resp##*$'\n'}"
+  case "$http_code" in
+    400) echo "ok" ;;
+    404) echo "missing" ;;
+    *) echo "unknown" ;;
+  esac
+}
+
 forge_trigger_role() {
   local issue_iid="$1" role="$2"
   shift 2
@@ -683,7 +814,21 @@ forge_trigger_role() {
     val="${kv#*=}"
     args+=(-F "variables[$key]=$val")
   done
-  curl "${args[@]}" > /dev/null 2>&1 || true
+  # Fail-open with a LOUD warning. A dead/deleted trigger token returns
+  # HTTP 404 here; every chained role transition and every webhook
+  # delivery (the webhook URL embeds the same token) then fails silently
+  # and the loop appears frozen with zero log evidence. Swallowing the
+  # response kept that failure invisible for weeks on a consumer (issues
+  # sat in boucle:triage for a month). Log the HTTP status so the job log
+  # shows it; the doctor's trigger-health sweep + status board surface it
+  # for humans (lib/boucle.sh:boucle_trigger_health).
+  local resp http_code
+  resp=$(curl "${args[@]}" -w $'\n%{http_code}' 2> /dev/null) || true
+  http_code="${resp##*$'\n'}"
+  if [ "${http_code:-000}" != "201" ]; then
+    echo "[boucle] WARN: forge_trigger_role issue=$issue_iid role=${role:-none} → HTTP ${http_code:-000}" \
+      "(trigger pipeline NOT created — dead/revoked trigger token would also kill the webhook; check the doctor trigger-health line on the status board)" >&2
+  fi
 }
 
 forge_pipeline_list_active() {
