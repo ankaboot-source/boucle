@@ -58,6 +58,8 @@ boucle_ci_doctor() {
   # Shared gate functions (check_sibling_gate, check_file_gate,
   # maybe_unblock_dependents) — single source of truth in lib/boucle-ci/gates.sh.
   source "$BOUCLE_HOME/lib/boucle-ci/gates.sh" 2> /dev/null || true
+  # New-member onboarding (#339) — self-contained and fail-open.
+  source "$BOUCLE_HOME/lib/boucle-ci/onboarding.sh" 2> /dev/null || true
 
   # ── Bot-PR auto-merge (#138) ───────────────────────────────────────────
   # MUST run on EVERY doctor pass: a bot PR moves no issue label, so the
@@ -65,6 +67,12 @@ boucle_ci_doctor() {
   # default): one variable check, zero API calls.
   boucle_bot_pr_sweep || true
 
+  # ── New-member onboarding (#339) ────────────────────────────────────────
+  # MUST run on EVERY doctor pass, BEFORE the adaptive-cadence early return:
+  # a new project member moves no issue label, so the board fingerprint can
+  # never wake the sweep for it. Cost when disabled (the default): one
+  # variable check, zero API calls.
+  boucle_onboarding_run || true
   # ── Trigger health (silent-dead-token incident) ────────────────────────
   # MUST run on EVERY doctor pass (before the adaptive-cadence fingerprint
   # can skip the sweep): a dead trigger token is the one failure mode that
