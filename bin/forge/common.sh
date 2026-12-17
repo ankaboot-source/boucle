@@ -586,6 +586,18 @@ forge_reaction_canonical() {
 #   (GitLab: https://<host>/<project>/-/tree/<branch>;
 #    GitHub: https://<host>/<project>/tree/<branch>.)
 
+# ── Contract: member listing (onboarding, #339) ──────────────────────────
+#
+# forge_member_list
+#   List project members/collaborators, one TSV line per member on stdout:
+#   numeric id, login, display name, access level as an integer (0 when
+#   unknown). An empty or failed listing prints nothing — the caller treats
+#   that as "cannot list", never as "no members". GitLab skips non-active
+#   members and members without a username; GitHub derives the level from
+#   .permissions (admin/maintain 40, push 30, pull 20, otherwise 10).
+#   (GitLab: GET /projects/:id/members/all; GitHub:
+#    GET /repos/:owner/:repo/collaborators.)
+
 # ── Contract: attachment upload (triage visual preview) ──────────────────
 #
 # forge_attachment_upload <iid> <file_path> <filename>
