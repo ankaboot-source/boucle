@@ -310,6 +310,59 @@ boucle_onboarding_run'
   assert_success
   run grep -q '^## La documentation de votre projet$' "$TEST_TMP/body"
   assert_success
+  # The title follows the language too: it is the subject of the forge email.
+  printf 'v1:alice' > "$TEST_TMP/state"
+  run_onboarding "$STUBS"'
+forge_member_list() { printf "1\talice\tAlice\t40\n2\tbob\tBob\t30\n"; }
+forge_issue_create() { printf "%s" "$1" > "$TMP/title"; echo 42; }
+source lib/boucle-ci/onboarding.sh
+boucle_onboarding_run'
+  assert_success
+  run cat "$TEST_TMP/title"
+  assert_output "Bienvenue dans proj, @bob"
+}
+
+@test "onboarding: a welcome issue left unassigned warns that no email was sent" {
+  seed_readme
+  printf 'v1:alice' > "$TEST_TMP/state"
+  run_onboarding "$STUBS"'
+forge_member_list() { printf "1\talice\tAlice\t40\n2\tbob\tBob\t30\n"; }
+forge_issue_create() { echo 42; }
+forge_issue_get() { echo "{\"assignees\":[{\"username\":\"someone_else\"}]}"; }
+source lib/boucle-ci/onboarding.sh
+boucle_onboarding_run'
+  assert_success
+  assert_output --partial "welcome issue #42 for @bob is not assigned to them — the forge notification email was not sent"
+  # The issue exists: it counts as sent, so the sweep does not recreate it.
+  run cat "$TEST_TMP/state"
+  assert_output "v1:alice,bob"
+}
+
+@test "onboarding: an assignment that cannot be verified prints no warning" {
+  seed_readme
+  printf 'v1:alice' > "$TEST_TMP/state"
+  run_onboarding "$STUBS"'
+forge_member_list() { printf "1\talice\tAlice\t40\n2\tbob\tBob\t30\n"; }
+forge_issue_create() { echo 42; }
+forge_issue_get() { echo "not json"; }
+source lib/boucle-ci/onboarding.sh
+boucle_onboarding_run'
+  assert_success
+  refute_output --partial "not assigned"
+  refute_output --partial "WARN"
+}
+
+@test "onboarding: an assignment shown by the forge prints no warning" {
+  seed_readme
+  printf 'v1:alice' > "$TEST_TMP/state"
+  run_onboarding "$STUBS"'
+forge_member_list() { printf "1\talice\tAlice\t40\n2\tbob\tBob\t30\n"; }
+forge_issue_create() { echo 42; }
+forge_issue_get() { echo "{\"assignees\":[{\"username\":\"BOB\"}]}"; }
+source lib/boucle-ci/onboarding.sh
+boucle_onboarding_run'
+  assert_success
+  refute_output --partial "WARN"
 }
 
 @test "onboarding: the excerpt is clamped to BOUCLE_ONBOARD_EXCERPT_LINES" {
