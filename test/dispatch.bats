@@ -1630,6 +1630,137 @@ run_dispatch_note_payload() {
   [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
 }
 
+# ── Human feedback at boucle:review / boucle:approval (consumer issue #432)
+# Consumer issue #432: the issue sat at boucle:approval (reviewer PASS'd, the MR
+# waiting for the human). A human comment on the ISSUE logged
+# "No action needed" — silently ignored. Re-assigning the bot (the
+# documented "wake the loop" gesture) hit the BOT_JUST_ASSIGNED skip that
+# treated boucle:approval as an active state — silently ignored again.
+#
+# Both signals are the human taking the issue back: they must route like a
+# comment on boucle:human — relabel to boucle:todo and re-trigger the
+# worker, which reuses the existing branch/MR. Never a silent no-op.
+
+# Run boucle_ci_dispatch end to end with the forge layer stubbed, on an
+# issue event with a caller-chosen live label list. The stubs print the
+# state transitions (SETLABELS / CHAIN) so the test asserts on the real
+# routing, not on a grep of its shape.
+run_dispatch_issue_event() {
+  local json="$1" labels="$2"
+  local dir="$BATS_TEST_TMPDIR/dispatch-issue"
+  mkdir -p "$dir"
+  printf '%s' "$json" > "$dir/payload.json"
+  rm -f "$dir/.boucle-noop" "$dir/.boucle-issue"
+  (
+    cd "$dir" || return 1
+    env -i \
+      PATH="$PATH" \
+      BOUCLE_HOME="$BOUCLE_HOME" \
+      BOUCLE_FORGE=gitlab \
+      BOUCLE_TRIGGER_PAYLOAD="$dir/payload.json" \
+      BOUCLE_BOT_USERNAME=up-bot \
+      BOUCLE_BOT_ID=42 \
+      BOUCLE_FORGE_HOST=gitlab.example \
+      BOUCLE_PROJECT_ID=1 \
+      DISPATCH_TEST_LABELS="$labels" \
+      bash -c '
+        set -euo pipefail
+        source "$BOUCLE_HOME/bin/forge/common.sh"
+        source "$BOUCLE_HOME/lib/boucle.sh"
+        source "$BOUCLE_HOME/lib/boucle-ci/command.sh"
+        source "$BOUCLE_HOME/lib/boucle-ci/dispatch.sh"
+        forge_issue_labels_get() { printf "%s\n" "$DISPATCH_TEST_LABELS"; }
+        forge_issue_get() { printf "{\"state\":\"opened\",\"title\":\"t\",\"description\":\"\"}\n"; }
+        forge_issue_notes() { printf "[]\n"; }
+        forge_issue_note() { :; }
+        forge_issue_assign() { :; }
+        forge_issue_labels_set() { printf "SETLABELS %s %s\n" "$1" "$2"; }
+        forge_mr_notes() { printf "[]\n"; }
+        forge_trigger_role() { printf "CHAIN %s %s\n" "$1" "$2"; }
+        boucle_notify() { :; }
+        boucle_board_upsert() { :; }
+        boucle_ci_dispatch
+      '
+  )
+}
+
+# GitLab shapes: an issue note and an issue update carrying the assignment.
+ISSUE_NOTE_JSON='{"object_kind":"note","object_attributes":{"note":"please also cover the mobile layout","noteable_type":"Issue"},"issue":{"iid":432},"user":{"username":"alice"}}'
+BOT_ASSIGNED_JSON='{"object_kind":"issue","object_attributes":{"action":"update","iid":432},"changes":{"assignees":{"previous":[],"current":[{"id":42,"username":"up-bot"}]}},"user":{"username":"alice"}}'
+
+@test "approval: a human note on the issue re-triggers the worker (consumer issue #432)" {
+  run run_dispatch_issue_event "$ISSUE_NOTE_JSON" "boucle:approval,boucle::status::human,size:s"
+  assert_success
+  refute_output --partial "No action needed"
+  # Relabel to boucle:todo + bot status, preserving the non-boucle labels...
+  assert_output --partial "SETLABELS 432 size:s,boucle:todo,boucle::status::bot"
+  # ...then chain the worker (it reuses the existing branch/MR).
+  assert_output --partial "CHAIN 432 worker"
+  [ -f "$BATS_TEST_TMPDIR/dispatch-issue/.boucle-noop" ]
+}
+
+@test "review: a human note on the issue re-triggers the worker" {
+  run run_dispatch_issue_event "$ISSUE_NOTE_JSON" "boucle:review,boucle::status::bot,size:s"
+  assert_success
+  refute_output --partial "No action needed"
+  assert_output --partial "SETLABELS 432 size:s,boucle:todo,boucle::status::bot"
+  assert_output --partial "CHAIN 432 worker"
+}
+
+@test "approval: bot re-assignment by a human re-triggers the worker, not triage (consumer issue #432)" {
+  run run_dispatch_issue_event "$BOT_ASSIGNED_JSON" "boucle:approval,boucle::status::human,size:s"
+  assert_success
+  refute_output --partial "skipping"
+  # Triage would re-post a spec over an implementation that already exists.
+  refute_output --partial "boucle:triage"
+  assert_output --partial "CHAIN 432 worker"
+  refute_output --partial "CHAIN 432 triage"
+  [ ! -f "$BATS_TEST_TMPDIR/dispatch-issue/.boucle-issue" ]
+  [ -f "$BATS_TEST_TMPDIR/dispatch-issue/.boucle-noop" ]
+}
+
+@test "approval: a bot-authored note is still discarded by the anti-loop guards" {
+  # Bot mode: the identity guard filters it before routing.
+  run run_dispatch_issue_event '{"object_kind":"note","object_attributes":{"note":"boucle state","noteable_type":"Issue"},"issue":{"iid":432},"user":{"username":"up-bot"}}' "boucle:approval,boucle::status::human"
+  assert_success
+  refute_output --partial "CHAIN"
+  [ -f "$BATS_TEST_TMPDIR/dispatch-issue/.boucle-noop" ]
+}
+
+@test "approval: an emoji award does not trigger work (only a text note does)" {
+  run run_dispatch_issue_event '{"object_kind":"emoji","object_attributes":{"name":"thumbsup","action":"award","awardable_type":"Note"},"issue":{"iid":432},"user":{"username":"alice"}}' "boucle:approval,boucle::status::human"
+  assert_success
+  refute_output --partial "CHAIN"
+  assert_output --partial "No action needed"
+}
+
+@test "working: bot re-assignment is still skipped (in-flight state untouched)" {
+  run run_dispatch_issue_event "$BOT_ASSIGNED_JSON" "boucle:working,boucle::status::bot"
+  assert_success
+  assert_output --partial "active/terminal boucle state"
+  refute_output --partial "CHAIN"
+}
+
+@test "merging: a human note on the issue is still a no-op" {
+  run run_dispatch_issue_event "$ISSUE_NOTE_JSON" "boucle:merging,boucle::status::bot"
+  assert_success
+  assert_output --partial "No action needed"
+  refute_output --partial "CHAIN"
+}
+
+@test "review/approval: the note branch sits after boucle:working and before the open fallthrough" {
+  # Precedence: boucle:human first, then working (in-flight amend), then the
+  # review/approval feedback branch, then the unlabeled open route. A branch
+  # placed earlier would shadow a more specific state; later would let an
+  # open event on a labelled issue slip through the label routing.
+  run awk '
+    /elif echo "\$LABELS" \| grep -q "boucle:working"; then/ { working = NR }
+    /elif echo "\$LABELS" \| grep -qE "boucle:\(review\|approval\)"; then/ { ra = NR }
+    /elif \[ "\$ACTION" = "open" \] \|\| \[ "\$ACTION" = "opened" \]; then/ { open = NR }
+    END { exit !(working > 0 && ra > working && open > ra) }
+  ' lib/boucle-ci/dispatch.sh
+  assert_success
+}
 # ── boucle:human without prior worker work (issue #289) ──────────────────
 # A human note on an issue at boucle:human used to launch the worker
 # unconditionally. That branch assumes boucle:human was reached AFTER a
