@@ -1021,10 +1021,11 @@ its own completeness** before it renders:
   in-window heartbeat proves the push path works and the terminal hook is
   defined at the synced engine tip: the wiring landed **after** every terminal
   transition in this window), `wired-failing (reason: …)` (the last event
-  failed, or the previous window was `wired-mid-window` and this one is again
-  row-less) or `wired-ok, rows lost` (the last event succeeded but no row is in
-  the window). `disabled` is kept apart from `wired-failing`: an explicit
-  opt-out is deliberate. The last
+  failed, or a previous window already spent the `wired-mid-window` grace and
+  this one is again row-less while the hook is present in the engine content)
+  or `wired-ok, rows lost` (the last event succeeded but no row is in the
+  window). `disabled` is kept apart from `wired-failing`: an explicit opt-out
+  is deliberate. The last
   outcome is mirrored to the `BOUCLE_METRICS_LAST_PUBLISH` CI variable, so a
   consumer whose metrics **push** fails on every run — leaving no branch to
   fetch — is still classified `wired-failing`; `unclassified` remains only
@@ -1034,8 +1035,9 @@ its own completeness** before it renders:
   `metrics_blackout=<cause>` line on stdout: `never-populated` (the branch was
   read and holds no issue row), `unreachable` (the branch could not be read at
   all), `wired-mid-window` (the hook is defined at the synced engine tip but
-  landed after every terminal in this window) or `wired-failing` (the previous
-  window was `wired-mid-window` and this one is again row-less). The retro
+  landed after every terminal in this window) or `wired-failing` (a previous
+  window was `wired-mid-window` — the grace was already spent — and this one
+  is again row-less). The retro
   stage turns `never-populated`, `unreachable` and `wired-failing` into a
   `::warning::` annotation, a GitHub run-summary entry and a **non-zero exit
   after recording the run** — so the cadence advances and a human fixes the
@@ -1043,9 +1045,17 @@ its own completeness** before it renders:
   is a **watch**, never an escalation: the collector is already fixed in code
   and the window simply predates the fix, so the stage prints "next window MUST
   carry issue rows, or this escalates to wired-failing" and exits 0. The class
-  is recorded in `retros.jsonl`, so a second row-less window escalates as
-  `wired-failing`. A deliberate `BOUCLE_METRICS_ENABLED=false` never escalates:
-  the blackout is the operator's documented choice, not a defect;
+  is recorded in `retros.jsonl`, and the classifier reads the last **non-null**
+  class: a quiet window (`blackout: null`) or an intervening `wired-failing`
+  record never resets the watch. Every later row-less window with the terminal
+  hook present at the engine tip — **content convergence, not heartbeat
+  presence** — escalates as `wired-failing`. `bin/doctor` applies the same
+  bound: a later blackout window that still finds zero issue rows with the
+  hook present is a **live defect**, not the "half-wired" warning. The armed
+  grace itself keeps warning until that next blackout window is observed, so
+  a terminal transition gets its chance to fire the hook. A deliberate
+  `BOUCLE_METRICS_ENABLED=false` never escalates: the blackout is the
+  operator's documented choice, not a defect;
 - a genuinely quiet window (no closed issues, no metrics rows) stays silent —
   inactivity is NOT a blackout.
 
@@ -1493,7 +1503,13 @@ signal, and absence can no longer be mistaken for the only cause. The
 `wired-mid-window` class is the one grace state: the hook exists at the synced
 engine tip, but every terminal in the window predates it. The stage watches
 one more window instead of paging a human for a defect already fixed in code;
-the run record carries the class, so a second row-less window escalates.
+the run record carries the class, and the bound is durable: a quiet window or
+an intervening escalation does not reset it, and `bin/doctor` fails once a
+later blackout window still finds zero issue rows while the hook is present at
+the engine tip (content convergence, not heartbeat presence). While the grace
+is armed, the doctor keeps its half-wired warning — the next terminal
+transition must get its chance to fire the hook. Without that bound an
+unbounded grace would mask a silent issue-row regression forever.
 
 **An empty skills list is not a finding on its own.** Each run also records
 `skills_evidence`, which says what the empty list is evidence *of*:

@@ -262,12 +262,12 @@ _retro_renumber_map() {
 #                     after every terminal transition in this window: the
 #                     collector is fixed in code, the window is simply older
 #                     than the fix. Needs one more window, not a human.
-#   wired-failing     events exist and the last one failed, OR the previous
-#                     window was wired-mid-window and this one is again
-#                     row-less — the collector ran (or was wired before the
-#                     window opened) and its last publish failed / never
-#                     fired. The reason (disabled | no_health_data |
-#                     git_append_failed) names what broke.
+#   wired-failing     events exist and the last one failed, OR a previous
+#                     window already spent the wired-mid-window grace and
+#                     this one is again row-less — the collector ran (or was
+#                     wired before the window opened) and its last publish
+#                     failed / never fired. The reason (disabled |
+#                     no_health_data | git_append_failed) names what broke.
 #   wired-ok, rows lost
 #                     events exist and reported success, yet no row is in the
 #                     window — the row was written and lost after the fact.
@@ -276,13 +276,19 @@ _retro_renumber_map() {
 #
 # The mid-window signature is deliberately narrow: branch-issue-rows MUST be 0
 # (a branch that already carries a row proves the hook ran before, so zero rows
-# now is not "the wiring came too late"), a heartbeat MUST be IN the window
-# (an old heartbeat does not prove the push path still works), and the hook
-# MUST be defined at the engine tip (the digest runs after lib/boucle.sh is
-# sourced, so the function table IS the synced engine). The previous window's
-# class is the only state the one-window grace period needs: it is recorded in
-# retros.jsonl, so the next run escalates without requiring git history that a
-# shallow CI checkout may not have.
+# now is not "the wiring came too late"), a heartbeat MUST be IN the window to
+# GRANT the grace (an old heartbeat does not prove the push path still works),
+# and the hook MUST be defined at the engine tip (the digest runs after
+# lib/boucle.sh is sourced, so the function table IS the synced engine).
+#
+# The watch is BOUNDED and its state is durable: once any earlier blackout was
+# classified wired-mid-window, every later row-less window with the hook still
+# defined is wired-failing, even if the immediately preceding window was quiet
+# (its record has blackout=null) or already escalated. Content convergence —
+# the hook present at the engine tip — is what ends the grace, never a
+# heartbeat: a heartbeat proves the push path, not that the terminal publisher
+# fired. Without the bound, a regression in the issue-row path after a correct
+# wiring would be masked forever by alternating grace windows.
 #
 # When the branch itself could not be fetched and no event is available, the
 # digest says so rather than guessing. An event CAN still be available in that
@@ -301,12 +307,19 @@ _retro_blackout_cause() {
   if [ "$events" -eq 0 ]; then
     if ! boucle_metrics_enabled; then
       echo "disabled — BOUCLE_METRICS_ENABLED opted out of the branch write: the blackout is deliberate, not a defect"
-    elif [ "$branch_rows" -eq 0 ] && [ "$window_heartbeats" -gt 0 ] && [ "$hook_defined" = yes ]; then
-      if [ "$prev_blackout" = "wired-mid-window" ]; then
-        echo "wired-failing — the previous window was wired-mid-window and this one again carries no metrics row: the hook now predates every terminal, yet no metrics_publish event exists (the terminal hook is defined but not firing)"
-      else
-        echo "wired-mid-window — the terminal publish hook is defined at the synced engine tip, but it landed after every terminal transition in this window: the push path works (heartbeat present), the wiring was simply too late"
-      fi
+    elif [ "$branch_rows" -eq 0 ] && [ "$hook_defined" = yes ]; then
+      case "$prev_blackout" in
+        wired-mid-window | wired-failing)
+          echo "wired-failing — a previous window was classified wired-mid-window and this one again carries no metrics row: the engine content at this tip defines the terminal publish hook (content convergence, not heartbeat presence), yet no metrics_publish event exists (the terminal hook is defined but not firing); the bounded watch is over"
+          ;;
+        *)
+          if [ "$window_heartbeats" -gt 0 ]; then
+            echo "wired-mid-window — the terminal publish hook is defined at the synced engine tip, but it landed after every terminal transition in this window: the push path works (heartbeat present), the wiring was simply too late"
+          else
+            echo "unwired — no metrics_publish event anywhere for the window: the terminal transition never invoked the collector"
+          fi
+          ;;
+      esac
     else
       echo "unwired — no metrics_publish event anywhere for the window: the terminal transition never invoked the collector"
     fi
@@ -367,16 +380,19 @@ _retro_build_digest() {
     git ls-tree -r --name-only FETCH_HEAD -- "$BOUCLE_METRICS_RAW_DIR" > "$tmp/raw-list" 2> /dev/null || : > "$tmp/raw-list"
     metrics_fetch=yes
   fi
-  # The class of the PREVIOUS retro window, from the run record the stage
-  # appended to retros.jsonl. This is the one-window grace period's state:
-  # wired-mid-window means "the hook landed after the terminals", so the next
-  # window's zero rows are a real failure. Missing history is unknown, never a
-  # failure (the digest simply has no grace to grant).
+  # The LAST NON-NULL blackout class in retros.jsonl, not merely the last
+  # line: a quiet window records blackout=null and would otherwise reset the
+  # grace and let a broken issue-row path alternate grace/escalation forever.
+  # wired-mid-window means "the hook landed after the terminals"; from then on
+  # zero rows with the hook present are a real failure. Missing history is
+  # unknown, never a failure (the digest simply has no grace to grant).
   local prev_blackout=""
   if [ "$metrics_fetch" = yes ]; then
     prev_blackout=$(git cat-file -p "FETCH_HEAD:${BOUCLE_RETRO_FILE:-retros.jsonl}" 2> /dev/null \
-      | grep -v '^[[:space:]]*$' | tail -n 1 \
-      | jq -r '.blackout // empty' 2> /dev/null || true)
+      | jq -R -s -r '
+          split("\n") | map(fromjson? // empty) | map(select(type == "object"))
+          | map(.blackout // empty) | map(select(. != "")) | last // empty' \
+        2> /dev/null || true)
   fi
   if [ -s "$tmp/metrics.jsonl" ]; then
     # `fromjson? // empty` per line: one truncated line (a crash mid-append)
@@ -1156,7 +1172,7 @@ boucle_ci_retro() {
   case "${_RETRO_METRICS_BLACKOUT:-}" in
     "") ;;
     wired-mid-window)
-      echo "[retro] watch: metrics_blackout=wired-mid-window — the terminal publish hook is defined at the synced engine tip but landed after every terminal transition in this window. The collector is fixed in code. The next window MUST carry issue rows, or this escalates to wired-failing."
+      echo "[retro] watch: metrics_blackout=wired-mid-window — the terminal publish hook is defined at the synced engine tip but landed after every terminal transition in this window. The collector is fixed in code. The next window MUST carry issue rows, or this escalates to wired-failing; a quiet window does NOT reset the watch."
       ;;
     *)
       boucle_ci_warning "boucle retro: metrics_blackout=${_RETRO_METRICS_BLACKOUT} — the window has closed issues but the metrics branch carries no issue row. The retro evidence layer is missing: fix the collector (bin/doctor reports the wiring state) or set BOUCLE_METRICS_ENABLED=false to accept the blackout."

@@ -1369,6 +1369,35 @@ digest_liveness_run() {
   assert_output '[true,true,1,0,1,true]'
 }
 
+@test "liveness: exposes the last NON-NULL retro blackout for the bounded watch" {
+  # The doctor cannot bound the wired-mid-window grace without the retro's
+  # class. A quiet window records blackout=null; reporting the last LINE would
+  # reset the watch, so liveness must report the last NON-NULL class.
+  lib
+  metrics_remote
+  printf '%s\n' '{"schema":1,"timestamp":"2026-10-01T00:00:00Z","window":"2026-09-30T00:00:00Z","blackout":"wired-mid-window"}' \
+    > "$TMP/retros.jsonl"
+  boucle_metrics_git_append retros.jsonl "$TMP/retros.jsonl" "retro: record" > /dev/null 2>&1
+  printf '%s\n' '{"schema":1,"timestamp":"2026-10-02T00:00:00Z","window":"2026-10-01T00:00:00Z","blackout":null}' \
+    > "$TMP/retros.jsonl"
+  boucle_metrics_git_append retros.jsonl "$TMP/retros.jsonl" "retro: record" > /dev/null 2>&1
+
+  run bash -c "cd '$TMP/work' && . '$REPO/lib/boucle.sh' 2>/dev/null;
+    BOUCLE_WORKSPACE='$TMP/work' BOUCLE_PROJECT_ID=owner/repo boucle_metrics_liveness | jq -c '[.last_retro_blackout, .last_retro_window, .retro_watch]'"
+  assert_success
+  assert_output '["wired-mid-window","2026-09-30T00:00:00Z","armed"]'
+
+  # A later blackout window observed the grace: the watch is spent. The next
+  # row-less doctor check is a live defect, not another grace.
+  printf '%s\n' '{"schema":1,"timestamp":"2026-10-03T00:00:00Z","window":"2026-10-02T00:00:00Z","blackout":"wired-failing"}' \
+    > "$TMP/retros.jsonl"
+  boucle_metrics_git_append retros.jsonl "$TMP/retros.jsonl" "retro: record" > /dev/null 2>&1
+  run bash -c "cd '$TMP/work' && . '$REPO/lib/boucle.sh' 2>/dev/null;
+    BOUCLE_WORKSPACE='$TMP/work' BOUCLE_PROJECT_ID=owner/repo boucle_metrics_liveness | jq -c '[.last_retro_blackout, .retro_watch]'"
+  assert_success
+  assert_output '["wired-failing","expired"]'
+}
+
 @test "liveness: a missing branch and an unreachable remote are different states" {
   # "Never populated" is a claim only the remote can support. If ls-remote
   # fails, the wiring is unverifiable — never silently reported as absent.
