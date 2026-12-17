@@ -160,6 +160,26 @@ forge_issue_count_by_label() {
   echo "$data" | jq 'length' 2> /dev/null || echo 0
 }
 
+# ── Member listing (onboarding, #339) ─────────────────────────────────────
+
+# forge_member_list — project members, including inherited group members.
+# Prints one TSV line per member: numeric id, login, display name, access
+# level (integer). Skips members that are not active and members with an
+# empty username. Best-effort like every other list helper: an API failure
+# prints nothing (the caller treats empty as "cannot list").
+forge_member_list() {
+  local out
+  out=$(glab api --hostname "$BOUCLE_FORGE_HOST" --paginate \
+    "/projects/$BOUCLE_PROJECT_ID/members/all?per_page=100" 2> /dev/null \
+    | forge_merge_pages) || true
+  [ -n "$out" ] || return 0
+  printf '%s\n' "$out" | jq -r '
+    .[] | select((.state // "active") == "active")
+    | select((.username // "") != "")
+    | [(.id // 0), .username, (.name // ""), (.access_level // 0)] | @tsv
+  ' 2> /dev/null || true
+}
+
 # ── Issue update ──────────────────────────────────────────────────────────
 
 forge_issue_update() {

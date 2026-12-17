@@ -967,7 +967,7 @@ FIX
   # measurement).
   refute_line --regexp '^  (zz|e4) .*0\.00'
   assert_line --regexp '^  e4 +1 +0 +n/a'
-  assert_line --regexp '^  zz +1 +0 +n/a' 
+  assert_line --regexp '^  zz +1 +0 +n/a'
 }
 
 # ── A row that says what it could NOT measure (coverage) ───────────────
