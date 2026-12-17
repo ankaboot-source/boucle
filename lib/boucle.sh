@@ -1788,37 +1788,98 @@ boucle_metrics_sync_health() {
 
 # boucle_metrics_hydrate_health <iid>
 #
-# Print the path to a health.jsonl for <iid>, preferring the local file and
-# falling back to the copy on the metrics branch. Prints nothing when neither
-# exists — the callers already treat "no health" as "no row", which is the
-# correct answer for an issue that never ran an agent.
+# Print the path to a health.jsonl for <iid>: the job-local file when it
+# already carries run facts, otherwise the UNION of that file and the raw log
+# on the metrics branch, exact-duplicate lines kept once. Prints nothing when
+# neither exists — the callers already treat "no health" as "no row", which is
+# the correct answer for an issue that never ran an agent.
+#
+# NOT local-first for a file WITHOUT run facts. A terminal job restores state
+# only on a cache hit (actions/cache) and otherwise starts with an empty
+# `.boucle-state/`; it then writes its own outcome line (e.g. e2e's
+# `{"role":"e2e","outcome":"PASS"}`) and applies the terminal label. Reading
+# that outcome-only file and stopping produced `terminal=done, runs=0` for
+# issues the branch's raw log proved had run — the degenerate success row. An
+# outcome-only local file never shadows the durable run log; the two are
+# merged.
+#
+# A local file that DOES carry an `iteration` line is already a run log, and
+# the job that holds it is the one writing it (the worker), so it is returned
+# without a network round-trip. That keeps `boucle_metrics_row` offline and
+# hermetic for the normal path, and avoids asking the remote on every row.
+#
+# Merge order is branch first, local-only lines appended, so in the case the
+# merge exists for (the branch holds the facts, the local file holds the fresh
+# outcome) the result stays chronological. `boucle_metrics_row` derives
+# iterations with `max` and never first/last timestamps, so a local-only line
+# carrying an older timestamp cannot change the run count; exact duplicates
+# are counted once.
 #
 # Reads through the working repo's own remote, for the same credential reason
 # boucle_metrics_git_append does: a scratch clone cannot authenticate against
-# a private repository.
+# a private repository. Fail-open: when the branch cannot be read, the local
+# file is returned exactly as before.
 boucle_metrics_hydrate_health() {
   local iid="${1:-}"
   [ -n "$iid" ] || return 0
   local health="${BOUCLE_WORKSPACE:-.}/.boucle-state/${iid}/health.jsonl"
+  local has_local=0 has_runs=0
   if [ -s "$health" ]; then
+    has_local=1
+    grep -q '"iteration"' "$health" 2> /dev/null && has_runs=1
+  fi
+  if [ "$has_runs" = 1 ]; then
     printf '%s\n' "$health"
     return 0
   fi
-  boucle_metrics_enabled || return 0
-  git rev-parse --git-dir > /dev/null 2>&1 || return 0
-  git remote get-url origin > /dev/null 2>&1 || return 0
 
-  local tmp out
-  tmp=$(mktemp -d 2> /dev/null) || return 0
-  out="$tmp/health.jsonl"
-  if git fetch -q --depth 1 origin "$BOUCLE_METRICS_BRANCH" 2> /dev/null \
-    && git cat-file -p "FETCH_HEAD:$BOUCLE_METRICS_RAW_DIR/${iid}.jsonl" \
-      > "$out" 2> /dev/null \
-    && [ -s "$out" ]; then
-    printf '%s\n' "$out"
+  # Branch unreadable for any reason (disabled, not a repo, no remote, fetch
+  # failed): the local file is all there is. A caller with neither gets
+  # nothing, as before.
+  local branch_log=""
+  if boucle_metrics_enabled \
+    && git rev-parse --git-dir > /dev/null 2>&1 \
+    && git remote get-url origin > /dev/null 2>&1; then
+    local tmp
+    tmp=$(mktemp -d 2> /dev/null) || tmp=""
+    if [ -n "$tmp" ]; then
+      branch_log="$tmp/branch.jsonl"
+      if ! { git fetch -q --depth 1 origin "$BOUCLE_METRICS_BRANCH" 2> /dev/null \
+        && git cat-file -p "FETCH_HEAD:$BOUCLE_METRICS_RAW_DIR/${iid}.jsonl" \
+          > "$branch_log" 2> /dev/null \
+        && [ -s "$branch_log" ]; }; then
+        branch_log=""
+      fi
+      if [ -z "$branch_log" ]; then
+        rm -rf "$tmp"
+      fi
+    fi
+  fi
+
+  if [ -z "$branch_log" ]; then
+    [ "$has_local" = 1 ] && printf '%s\n' "$health"
     return 0
   fi
-  rm -rf "$tmp"
+  if [ "$has_local" = 0 ]; then
+    printf '%s\n' "$branch_log"
+    return 0
+  fi
+
+  # Both sources: union, branch order preserved, local-only lines appended,
+  # identical lines kept once. `!seen[$0]++` is an exact-line set, not a
+  # regex, so JSON content cannot be misread as a pattern.
+  local merged
+  merged="$(dirname "$branch_log")/merged.jsonl"
+  if command -v awk > /dev/null 2>&1 \
+    && awk '!seen[$0]++' "$branch_log" "$health" > "$merged" 2> /dev/null \
+    && [ -s "$merged" ]; then
+    printf '%s\n' "$merged"
+    return 0
+  fi
+  # awk missing or failed: never lose the run facts to a merge error — the
+  # branch raw log alone is still a better answer than the outcome-only local
+  # file this path exists to stop shadowing.
+  printf '%s\n' "$branch_log"
   return 0
 }
 
