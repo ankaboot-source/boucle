@@ -89,6 +89,10 @@ A harness made for humans, by an indie product builder for product builders.
 - **Interactive takeover** — `boucle takeover` resumes the worker's jcode
   session interactively when the loop escalates.
 - **Status board** — a pinned issue answers "what is waiting on me?".
+- **New-member onboarding** — opt-in (`BOUCLE_ONBOARD_ENABLED=true`): a
+  person added to the project receives a short tutorial issue, assigned to
+  them, with a link to and an excerpt of the project's documentation. See
+  [LOOP.md](LOOP.md) §"New-member onboarding".
 - **Scheduled maintenance issues** — cron-driven issue creation from
   `.boucle/schedules/*.md`.
 - **Provider probe + fallback** — quota is probed before a run; a fallback
@@ -190,6 +194,14 @@ prefer to wire in an existing account instead.
    [AGENTS.md](AGENTS.md) §"Interactive agents (harness)".
    Set `BOUCLE_ENTRY_MODE=auto` if you want the opposite: every issue
    opened in the project taken into the loop on sight.
+
+3. Want newcomers to receive a short guide to the loop? Set
+   `BOUCLE_ONBOARD_ENABLED=true` (and `BOUCLE_ONBOARD_LANG=fr` for the French
+   tutorial). Each person you add at Developer level or above then gets one
+   welcome issue, assigned to them, which quotes the start of your
+   `README.md`. Replace the built-in text with your own by adding an
+   `ONBOARDING.md` at the repository root — see [LOOP.md](LOOP.md)
+   §"New-member onboarding".
 
 From there, the pipeline takes over. You only answer the human prompts:
 spec validation and MR approval. The `doctor` job (a scheduled

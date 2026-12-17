@@ -594,6 +594,12 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_NOTIFY_URL` | *(empty)* | Send-only webhook for human gates and escalations. Empty = disabled. Set as a **masked** variable. |
 | `BOUCLE_NOTIFY_FORMAT` | `slack` | Payload envelope: `slack` (also Discord via a `/slack` endpoint), `ntfy`, `telegram`, `raw`. |
 | `BOUCLE_NOTIFY_EVENTS` | `spec-review,approval,human,blocked` | Which transitions fire a notification. |
+| `BOUCLE_ONBOARD_ENABLED` | `false` | New-member onboarding master switch: `true` sends a welcome issue to each human member added at Developer level or above. Off = one log line per doctor pass, no API call. See §New-member onboarding. |
+| `BOUCLE_ONBOARD_LANG` | `en` | `en` or `fr`: language of the tutorial, of the documentation section and of the issue title. Any other value falls back to `en` with a `WARN`. |
+| `BOUCLE_ONBOARD_DOC` | `README.md` | Project documentation file, read on the default branch; the welcome issue links to it and quotes its beginning. A missing file produces a not-found sentence, never a failure. |
+| `BOUCLE_ONBOARD_EXCERPT_LINES` | `40` | Number of lines quoted from `BOUCLE_ONBOARD_DOC`. Clamped to `1..200`, and to 4000 bytes (cut at a line boundary). A non-numeric value falls back to the default. |
+| `BOUCLE_ONBOARD_USERS` | *(empty)* | Comma-separated logins to onboard once although they are already members (`BOUCLE_ONBOARD_USERS=fatme,samia`). Ignored once each login is recorded. |
+| `BOUCLE_ONBOARDED` | *(auto-managed)* | Logins already onboarded (`v1:login,login`), written by the doctor and read back after each write. An empty value means "never run": the next pass records the current members as the baseline and sends nothing. Do not set by hand. |
 | `BOUCLE_MAX_NOTE_CHARS` | `1500` | Per-note cap when a note thread is injected into a prompt. Every note survives — only its tail is elided. `0` disables trimming (escape hatch). |
 | `BOUCLE_MAX_PROMPT_CHARS` | `0` | Thread-level ceiling on the **assembled** prompt. `0` = disabled. See §Prompt budget. |
 | `BOUCLE_PROMPT_WARN_CHARS` | `0` | Log a warning above this assembled size without altering the prompt. `0` = never warn. |
@@ -725,6 +731,71 @@ nothing about it is special-cased downstream. See
   `BOUCLE_MAX_PARALLEL_ISSUES` like any other.
 - **A malformed template is skipped with a warning**, never fatal, and never
   blocks the other templates.
+
+## New-member onboarding
+
+A person added to the project receives nothing that says the project runs
+boucle, how to hand work to the loop, or which document to read first.
+Opt in with `BOUCLE_ONBOARD_ENABLED=true`: each human member added at
+Developer level or above receives ONE welcome issue, assigned to them, so
+the forge sends its own "assigned to you" email.
+
+**Detection is a poll.** Neither forge delivers a member event to a
+project webhook, so the doctor lists the project members on every pass —
+BEFORE the board-fingerprint short-circuit, because a new member moves no
+issue label. Cost when enabled: one member-list call and one variable read
+per pass.
+
+```mermaid
+flowchart TD
+    A["Doctor pass"] --> B{"BOUCLE_ONBOARD_ENABLED?"}
+    B -- off --> Z["One log line, no API call"]
+    B -- on --> C["List members at Developer level or above, minus the bot"]
+    C --> D{"BOUCLE_ONBOARDED state"}
+    D -- empty --> E["Record current members as baseline, send nothing"]
+    D -- recorded --> F["Newcomers: members absent from the state"]
+    E --> G
+    F --> G{"Backfill logins in BOUCLE_ONBOARD_USERS"}
+    G -- yes --> H["Add each once"]
+    G -- no --> I
+    H --> I["Create one welcome issue per newcomer"]
+    I --> J["Assign it to the newcomer"]
+    J --> K["Forge sends its assignment email"]
+    K --> L["Write the state, read it back"]
+    L -- differs --> M["WARN: may be sent again"]
+```
+
+- **Who is onboarded.** Human, active members whose access level is
+  Developer (30) or above, other than the bot account. Members inherited
+  from a parent group count. Guests and Reporters never are.
+- **What they receive.** An issue titled `Welcome to <project>, @<login>`
+  (French with `BOUCLE_ONBOARD_LANG=fr`). Its body is the tutorial of
+  `lib/onboarding/tutorial.<lang>.md`, then a section linking to
+  `BOUCLE_ONBOARD_DOC` on the default branch and quoting its first lines.
+  The tutorial covers handing an issue over, approving a spec with 👍,
+  what an assignment back means, never editing a `boucle:` label and never
+  merging one's own MR.
+- **Consumer text wins.** An `ONBOARDING.md` at the repository root replaces
+  the engine tutorial; it is used as written, so it MUST keep the
+  `{{LOGIN}}`, `{{PROJECT_NAME}}`, `{{BOARD_URL}}` and `{{LOOP_DOC_URL}}`
+  placeholders. `bin/update` never touches this file.
+- **No label, on purpose.** The welcome issue carries no `boucle:` label and
+  only a trailing `<!-- boucle:onboard v=1 user=<login> -->` marker. An
+  unlabelled issue is outside the loop, so a newcomer's reply on it can never
+  trigger triage or a worker.
+- **Once per member.** Onboarded logins are recorded in the forge variable
+  `BOUCLE_ONBOARDED`. The first pass on a project records the current
+  members as a baseline and sends nothing: an existing team is never
+  welcomed retroactively. To onboard members who are already present, list
+  their logins in `BOUCLE_ONBOARD_USERS`; each is onboarded once.
+- **Fail-open.** A failed member listing, issue creation or state write
+  logs a `WARN` and never fails the doctor pass. The state is read back
+  after each write: when the bot token cannot write forge variables, a
+  `WARN` says the welcome issue may be created again on the next pass.
+
+On GitHub the workflow maps these variables into the job environment
+(`BOUCLE_ONBOARD_*` in `.github/workflows/boucle.yml`); on GitLab project
+CI/CD variables reach every job directly.
 
 ## Bot-PR auto-merge
 
