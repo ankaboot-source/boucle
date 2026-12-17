@@ -153,3 +153,66 @@ trap '"'"'rm -f "$tmpfile"'"'"' EXIT')
   assert_output --partial "FAIL: shell safety gate"
   rm -rf "$tmp"
 }
+
+@test "check-shell rejects a case with no *) assigning a variable used after esac" {
+  # #282: the case matched bare states while the value kept the prefix, no
+  # arm matched, and the job died on "TARGET: unbound variable".
+  tmp=$(mktemp -d)
+  file=$(write_fixture "$tmp" case-missing.sh '#!/usr/bin/env bash
+set -euo pipefail
+state="approval"
+case "$state" in
+  approval) TARGET="done" ;;
+  working) TARGET="human" ;;
+esac
+echo "$TARGET"')
+  run bin/check-shell "$file"
+  assert_failure
+  assert_output --partial "[case-exhaustive]"
+  assert_output --partial 'assigns "TARGET"'
+  rm -rf "$tmp"
+}
+
+@test "check-shell accepts a case with a *) fallback" {
+  tmp=$(mktemp -d)
+  file=$(write_fixture "$tmp" case-default.sh '#!/usr/bin/env bash
+set -euo pipefail
+state="approval"
+case "$state" in
+  approval) TARGET="done" ;;
+  *) TARGET="human" ;;
+esac
+echo "$TARGET"')
+  run bin/check-shell "$file"
+  assert_success
+  rm -rf "$tmp"
+}
+
+@test "check-shell accepts a variable assigned before the case" {
+  # The numeric-guard idiom assigns the variable unconditionally first, so
+  # no branch can leave it unset.
+  tmp=$(mktemp -d)
+  file=$(write_fixture "$tmp" case-preassigned.sh '#!/usr/bin/env bash
+set -euo pipefail
+n=5
+case "$n" in *[!0-9]*) n=0 ;; esac
+echo "$n"')
+  run bin/check-shell "$file"
+  assert_success
+  rm -rf "$tmp"
+}
+
+@test "check-shell honours the documented case-exhaustive suppression marker" {
+  tmp=$(mktemp -d)
+  file=$(write_fixture "$tmp" case-suppressed.sh '#!/usr/bin/env bash
+set -euo pipefail
+state="approval"
+# boucle:case-exhaustive-ok # exhaustive over a closed vocabulary; the after-esac use reassigns first.
+case "$state" in
+  approval) TARGET="done" ;;
+esac
+echo "$TARGET"')
+  run bin/check-shell "$file"
+  assert_success
+  rm -rf "$tmp"
+}

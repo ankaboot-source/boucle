@@ -26,7 +26,7 @@ When they disagree, the frontmatter wins and this table is the bug.
 
 | Agent      | Model                            | Steps | Temp | Effort | Role                                                                                                                |
 | ---------- | -------------------------------- | ----- | ---- | ------ | ------------------------------------------------------------------------------------------------------------------- |
-| triage     | ollama-cloud/glm-5.3-flash       | 300   | 0.5  | high   | Analyzes issue, posts structured comment (TL;DR + Diagram + Analysis + one `## Criteria` section: acceptance, must-haves, non-goals + Questions + one collapsed `## Metadata` section: impacts, impacted files, size S/M/L, validation, disposition) |
+| triage     | ollama-cloud/glm-5.3-flash       | 300   | 0.5  | high   | Analyzes issue, posts structured comment (TL;DR + Diagram + Questions and optional Creative proposals and Consequences unfolded on top; Analysis and one `## Criteria` section — acceptance, must-haves, non-goals — folded in a collapsed "Detailed spec" block; then one collapsed `## Metadata` section: impacts, impacted files, size S/M/L, validation, disposition) |
 | worker     | ollama-cloud/deepseek-v4.1-flash | 100   | —    | max    | Implements on branch `boucle/<iid>-<slug>`, reads `state.md`, uses codebase-memory-mcp, conventional commit          |
 | reviewer   | ollama-cloud/deepseek-v4.1-flash | 35    | 0.2  | max    | Adversarial review against preview URL, SHA-anchored verdict                                                       |
 | e2e        | ollama-cloud/glm-5.3-flash       | 30    | —    | off    | Verifies on production URL, SHA-anchored verdict                                                                    |
@@ -165,8 +165,25 @@ boucle workflow adapted for interactive execution:
     Acceptance criteria checklist.
 6. **Docs** — the harness updates impacted charter docs (AGENTS.md,
    DESIGN.md, LOOP.md, CONTEXT.md) in the same MR as the code.
+7. **Housekeeping** — zero entropy after the work lands: the harness
+   runs `bin/boucle done <iid>` (see [SKILL.md](SKILL.md) §8) and removes
+   its own worktree lanes. `done` posts the evidence note (the merged MR
+   and the commit SHAs on the default branch), deletes the issue's
+   branches (local AND forge), closes the issue and reads the state back,
+   then cascades (parent close, dependent unblock). The harness MUST NOT
+   close the issue with a raw forge call, and MUST NOT leave it open
+   "until an e2e runs": an issue without a `boucle:*` label is outside
+   the loop — catchup skips it and the doctor does not scan it, so
+   nothing will ever close it on the harness's behalf. Stale branches
+   and open issues whose work already shipped ARE debt the doctor cannot
+   see — the forge issue list stays truthful, or the loop re-triages
+   finished work forever.
 
 ### FORBIDDEN for interactive agents
+
+- **NEVER** leave a merged issue's branches behind or keep an issue open
+  when its work is verified landed — housekeeping is part of the issue
+  work, not an optional afterthought. Each merge runs its cleanup.
 
 - **NEVER** implement non-trivial work without creating an issue first.
 - **NEVER** keep the spec only in the chat session — the forge issue is
@@ -577,6 +594,21 @@ the change.
 
 `.boucle-state/` is **runtime state** (gitignored) — agents write there freely
 (`state.md`, `iterations.md`, etc.). It is never committed and never synced.
+
+**How the guard resolves its range.** `bin/check-boucle-sync` resolves **one**
+explicit base and then uses two-dot forms (`git diff BASE AFTER`,
+`git log BASE..AFTER`), so the file list and the commit list cannot disagree —
+and only commits the push introduced are judged. On a push the order is:
+merge base of `CI_COMMIT_BEFORE_SHA` and `CI_COMMIT_SHA` → one bounded,
+best-effort `git fetch --deepen=200 origin` plus a retry (a shallow clone has
+no merge base for the orphaned before-SHA of a force-push) →
+`origin/$CI_DEFAULT_BRANCH`, else `$CI_DEFAULT_BRANCH` → **fail closed**. An
+unresolvable range **NEVER** becomes a silent pass, and neither does a
+degenerate one: a fallback base that already **is** the pushed head (a push to
+the trunk whose before-SHA is unreachable) would otherwise produce an empty
+range that judges nothing. The guard exits 1 with an actionable message (raise
+`GIT_DEPTH`, or fetch the before-SHA). A no-op push whose before-SHA **is**
+reachable still passes — the rejection is scoped to the fallback.
 
 To change **consumer config** (deploy mode, build command, review mode, ...):
 use **CI variables** (Settings → CI/CD → Variables) or the **root

@@ -4,6 +4,7 @@
 setup() {
   load 'test_helper/bats-support/load'
   load 'test_helper/bats-assert/load'
+  bats_require_minimum_version 1.5.0
   # Source bin/update (functions only — main guarded by BASH_SOURCE check).
   source bin/update
 }
@@ -158,6 +159,29 @@ setup() {
   assert_output --partial ".jcode"
 }
 
+@test "SYNC_PATHS includes SKILL.md: the skill symlink climbs to the engine root (#267)" {
+  # .jcode/skills/boucle/SKILL.md -> ../../../SKILL.md resolves against the
+  # directory the link lives in. Once .jcode/ is synced under ENGINE_DIR, that
+  # is ENGINE_DIR/SKILL.md. It must be part of what the sync publishes, or
+  # every consumer carries a broken link.
+  run bash -c 'source bin/update && echo "$SYNC_PATHS"'
+  assert_success
+  [[ " $output " == *" SKILL.md "* ]]
+}
+
+@test "the skill symlink target is published by the sync (target name in SYNC_PATHS)" {
+  # Ties the link to the list: rename or move the target and this fails.
+  run bash -c '
+    target=$(readlink .jcode/skills/boucle/SKILL.md) &&
+    source bin/update >/dev/null 2>&1
+    name=$(basename "$target")
+    case " $SYNC_PATHS " in *" $name "*) exit 0;; esac
+    echo "target $name is not in SYNC_PATHS: $SYNC_PATHS"
+    exit 1
+  '
+  assert_success
+}
+
 @test "SYNC_PATHS includes lib (boucle-ci pipeline libraries)" {
   # lib/boucle-ci.sh + lib/boucle-ci/ must propagate to consumers on update,
   # otherwise bin/boucle-ci cannot source its stage functions and every
@@ -253,6 +277,27 @@ setup() {
   assert_output "."
 }
 
+@test "ENGINE_DIR resolves .boucle when invoked through the root bin symlink (#217)" {
+  # The consumer's documented root symlinks (bin/ → .boucle/bin) made an
+  # invocation as `bin/update` report …/consumer/bin, and the legacy case then
+  # matched ENGINE_DIR="." — download_and_extract then replaced THE CONSUMER
+  # ROOT (root .gitlab-ci.yml, lib/, LOOP.md) with engine content while
+  # .boucle/ stayed untouched (issue #217, observed 2026-11-16).
+  local tmpdir="$BATS_TEST_TMPDIR"
+  # bin/update sources bin/lib/root-doc-propagation.sh at load time; the
+  # fixture must carry the lib alongside the script, as a consumer does.
+  mkdir -p "$tmpdir/.boucle/bin/lib"
+  cp "$BATS_TEST_DIRNAME/../bin/update" "$tmpdir/.boucle/bin/update"
+  cp "$BATS_TEST_DIRNAME/../bin/lib/root-doc-propagation.sh" "$tmpdir/.boucle/bin/lib/"
+  ln -s ".boucle/bin" "$tmpdir/bin"
+  cd "$tmpdir" || return
+  run bash -c 'source bin/update && echo "$ENGINE_DIR"'
+  assert_success
+  assert_output ".boucle"
+  # The consumer root did not receive engine copies: no lib/ appeared.
+  [ ! -e "lib" ]
+}
+
 @test "get_current_version falls back to submodule pointer when BOUCLE_VERSION unset" {
   # When BOUCLE_VERSION env var is unset, get_current_version derives the
   # version from the .boucle submodule gitlink. This replaces the old
@@ -275,32 +320,330 @@ setup() {
 
 # ── Consumer root file propagation ─────────────────────────────────────
 
+# seed_engine_fixture <consumer-root>
+# A minimal ENGINE_DIR checkout (.<dir>/.boucle) carrying the bin/lib helpers
+# propagate_consumer_root_files sources. Keeps every propagation test on the
+# same install shape.
+seed_engine_fixture() {
+  local root="$1"
+  mkdir -p "$root/.boucle/bin/lib"
+  # shellcheck disable=SC2154 # BATS_TEST_DIRNAME is set by bats at runtime
+  cp "$BATS_TEST_DIRNAME/../bin/lib/engine-symlink.sh" "$root/.boucle/bin/lib/"
+  # shellcheck disable=SC2154
+  cp "$BATS_TEST_DIRNAME/../bin/lib/root-doc-propagation.sh" "$root/.boucle/bin/lib/"
+}
+
 @test "propagate_consumer_root_files is a no-op when ENGINE_DIR is . (dogfood)" {
-  ENGINE_DIR="." run propagate_consumer_root_files
+  ENGINE_DIR="." run propagate_consumer_root_files v1
   assert_success
   assert_output ""
 }
 
-@test "propagate_consumer_root_files copies charter docs to the consumer root" {
+@test "propagate_consumer_root_files propagates engine-owned docs with an ownership marker (#283)" {
   # shellcheck disable=SC2154
   local tmpdir="$BATS_TEST_TMPDIR"
+  seed_engine_fixture "$tmpdir"
   mkdir -p "$tmpdir/.boucle/.github/workflows"
   echo "# engine AGENTS" > "$tmpdir/.boucle/AGENTS.md"
   echo "# engine SKILL" > "$tmpdir/.boucle/SKILL.md"
   echo "# engine ARCH" > "$tmpdir/.boucle/ARCHITECTURE.md"
   echo "# workflow" > "$tmpdir/.boucle/.github/workflows/boucle.yml"
   cd "$tmpdir" || return
-  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github BOUCLE_STATE_DIR="$tmpdir/.boucle-state" \
+    run propagate_consumer_root_files v1
   assert_success
-  # AGENTS.md is consumer-owned — NOT propagated. SKILL.md + ARCHITECTURE.md
-  # are engine-owned and propagated.
+  # AGENTS.md is consumer-owned — NOT propagated. ARCHITECTURE.md at a
+  # consumer root is the consumer's own project document (#283) — NOT
+  # propagated even though the engine ships one. SKILL.md is engine-owned.
   refute_output --partial "AGENTS.md"
+  refute_output --partial "ARCHITECTURE.md"
   assert_output --partial "SKILL.md"
-  assert_output --partial "ARCHITECTURE.md"
   [ ! -f "$tmpdir/AGENTS.md" ]
-  [ -f "$tmpdir/SKILL.md" ]
-  [ -f "$tmpdir/ARCHITECTURE.md" ]
+  [ ! -f "$tmpdir/ARCHITECTURE.md" ]
   [ -f "$tmpdir/.github/workflows/boucle.yml" ]
+  # The copy's first line is the drift record AND the ownership statement.
+  run head -n 1 "$tmpdir/SKILL.md"
+  assert_output --partial "ENGINE-OWNED"
+  assert_output --partial "upstream"
+  # The body is exactly the engine file (the marker is line 1 only).
+  run bash -c 'tail -n +2 "$1/SKILL.md" | cmp -s - "$1/.boucle/SKILL.md"' _ "$tmpdir"
+  assert_success
+}
+
+@test "the propagated SKILL.md line 1 records engine, sha256 and ownership (AC4)" {
+  # shellcheck disable=SC2154
+  local tmpdir="$BATS_TEST_TMPDIR"
+  seed_engine_fixture "$tmpdir"
+  printf '# engine SKILL\n' > "$tmpdir/.boucle/SKILL.md"
+  cd "$tmpdir" || return
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github BOUCLE_STATE_DIR="$tmpdir/.boucle-state" \
+    run propagate_consumer_root_files v1
+  assert_success
+  run bash -c '
+    first=$(head -n 1 "$1/SKILL.md")
+    printf "%s\n" "$first" | grep -qE "^<!-- boucle:propagated v=1 engine=[^ ]+ sha256=[0-9a-f]{64} .* -->$" || exit 1
+    printf "%s\n" "$first" | grep -q "ENGINE-OWNED" || exit 1
+    printf "%s\n" "$first" | grep -q "ankaboot-source/boucle" || exit 1
+  ' _ "$tmpdir"
+  assert_success
+}
+
+@test "propagate_consumer_root_files backs up and warns about local edits instead of overwriting silently (#283)" {
+  # shellcheck disable=SC2154
+  local tmpdir="$BATS_TEST_TMPDIR"
+  seed_engine_fixture "$tmpdir"
+  printf '# engine SKILL\nprotocol line\n' > "$tmpdir/.boucle/SKILL.md"
+  cd "$tmpdir" || return
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github BOUCLE_STATE_DIR="$tmpdir/.boucle-state" \
+    run propagate_consumer_root_files v1
+  assert_success
+  [ -f "$tmpdir/SKILL.md" ] || fail "precondition: first propagation must create the root copy"
+  # A reviewed consumer correction on top of the propagated copy.
+  printf 'reviewed consumer correction\n' >> "$tmpdir/SKILL.md"
+  cp "$tmpdir/SKILL.md" "$tmpdir/expected-previous"
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github BOUCLE_STATE_DIR="$tmpdir/.boucle-state" \
+    run --separate-stderr propagate_consumer_root_files v1
+  assert_success
+  local warn="$stderr"
+  # The loss is loud: WARN naming the file, with the delta.
+  assert_stderr --partial "[boucle] WARN"
+  assert_stderr --partial "root SKILL.md"
+  assert_stderr --partial "lines"
+  assert_stderr --partial "bytes"
+  # Both the file and the backup are returned for `git add`.
+  assert_output --partial "SKILL.md"
+  local backup
+  backup=$(ls "$tmpdir"/SKILL.md.boucle-local-* 2> /dev/null | head -1)
+  [ -n "$backup" ] && [ -f "$backup" ] || fail "expected a .boucle-local backup of the local edits"
+  assert_output --partial "$(basename "$backup")"
+  # The previous consumer content is preserved byte-for-byte.
+  run cmp -s "$backup" "$tmpdir/expected-previous"
+  assert_success
+  # The root copy is the engine content + the marker, and the backup is staged.
+  run bash -c 'tail -n +2 "$1/SKILL.md" | cmp -s - "$1/.boucle/SKILL.md"' _ "$tmpdir"
+  assert_success
+  # The drift report names the file, the state and the backup.
+  run cat "$tmpdir/.boucle-state/propagation-report.txt"
+  assert_output --partial "SKILL.md"
+  assert_output --partial "local-edits"
+  assert_output --partial "$(basename "$backup")"
+  # The WARN and the drift report MUST carry the SAME figure — the number of
+  # lines actually replaced (one appended line here), not the consumer file's
+  # total size. Before the fix this field was the file size, so the log and
+  # the commit message could disagree (#283).
+  local report_changed
+  report_changed=$(awk '{print $3}' "$tmpdir/.boucle-state/propagation-report.txt")
+  [ "$report_changed" = "1" ] \
+    || fail "the report's changed-lines field should be 1, got '$report_changed'"
+  printf '%s\n' "$warn" | grep -q "($report_changed lines changed" \
+    || fail "the WARN and the report disagree on the changed-line count: $warn"
+}
+
+@test "propagate_consumer_root_files backs up a legacy diverged doc (no marker) instead of overwriting silently (#283)" {
+  # shellcheck disable=SC2154
+  local tmpdir="$BATS_TEST_TMPDIR"
+  seed_engine_fixture "$tmpdir"
+  printf '# engine SKILL\n' > "$tmpdir/.boucle/SKILL.md"
+  printf '# consumer fork, no marker yet\nlocal work\n' > "$tmpdir/SKILL.md"
+  cp "$tmpdir/SKILL.md" "$tmpdir/expected-previous"
+  cd "$tmpdir" || return
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github BOUCLE_STATE_DIR="$tmpdir/.boucle-state" \
+    run --separate-stderr propagate_consumer_root_files v1
+  assert_success
+  assert_stderr --partial "[boucle] WARN"
+  assert_stderr --partial "root SKILL.md"
+  local backup
+  backup=$(ls "$tmpdir"/SKILL.md.boucle-local-* 2> /dev/null | head -1)
+  [ -n "$backup" ] && [ -f "$backup" ] || fail "expected a .boucle-local backup of the legacy copy"
+  run cmp -s "$backup" "$tmpdir/expected-previous"
+  assert_success
+  run bash -c 'tail -n +2 "$1/SKILL.md" | cmp -s - "$1/.boucle/SKILL.md"' _ "$tmpdir"
+  assert_success
+  run cat "$tmpdir/.boucle-state/propagation-report.txt"
+  assert_output --partial "legacy-diverged"
+}
+
+@test "propagate_consumer_root_files is a no-op on a converged consumer: second run writes nothing (AC2)" {
+  # shellcheck disable=SC2154
+  local tmpdir="$BATS_TEST_TMPDIR"
+  seed_engine_fixture "$tmpdir"
+  printf '# engine SKILL\nprotocol line\n' > "$tmpdir/.boucle/SKILL.md"
+  cd "$tmpdir" || return
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github BOUCLE_STATE_DIR="$tmpdir/.boucle-state" \
+    run propagate_consumer_root_files v1
+  assert_success
+  cp "$tmpdir/SKILL.md" "$tmpdir/after-first"
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github BOUCLE_STATE_DIR="$tmpdir/.boucle-state" \
+    run propagate_consumer_root_files v1
+  assert_success
+  # No path on stdout => neither heal_consumer_root nor publish_engine_sync
+  # creates a commit.
+  assert_output ""
+  run cmp -s "$tmpdir/after-first" "$tmpdir/SKILL.md"
+  assert_success
+  # No new backup either.
+  run bash -c 'set -- "$1"/SKILL.md.boucle-local-*; [ ! -e "$1" ]' _ "$tmpdir"
+  assert_success
+}
+
+@test "propagate_consumer_root_files never replaces a consumer's project ARCHITECTURE.md (AC3)" {
+  # shellcheck disable=SC2154
+  local tmpdir="$BATS_TEST_TMPDIR"
+  seed_engine_fixture "$tmpdir"
+  printf '# engine SKILL\n' > "$tmpdir/.boucle/SKILL.md"
+  printf '# engine ARCH\n' > "$tmpdir/.boucle/ARCHITECTURE.md"
+  # The consumer's own, much larger project document (130 KB class). The
+  # header uses the allowlisted documentation placeholder, never a real
+  # consumer host: the engine ships to other repositories, so a genuine
+  # hostname here would leak that consumer's infrastructure on every bump.
+  {
+    echo "# example.com — site architecture"
+    for i in $(seq 1 2000); do echo "project line $i: Astro collections, deploy topology"; done
+  } > "$tmpdir/ARCHITECTURE.md"
+  cp "$tmpdir/ARCHITECTURE.md" "$tmpdir/expected-project-doc"
+  cd "$tmpdir" || return
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github BOUCLE_STATE_DIR="$tmpdir/.boucle-state" \
+    run propagate_consumer_root_files v1
+  assert_success
+  refute_output --partial "ARCHITECTURE.md"
+  run cmp -s "$tmpdir/ARCHITECTURE.md" "$tmpdir/expected-project-doc"
+  assert_success
+  run bash -c 'set -- "$1"/ARCHITECTURE.md.boucle-local-*; [ ! -e "$1" ]' _ "$tmpdir"
+  assert_success
+}
+
+@test "BOUCLE_CONSUMER_ROOT_DOCS opts a doc into propagation" {
+  # shellcheck disable=SC2154
+  local tmpdir="$BATS_TEST_TMPDIR"
+  seed_engine_fixture "$tmpdir"
+  printf '# engine SKILL\n' > "$tmpdir/.boucle/SKILL.md"
+  printf '# engine ARCH\n' > "$tmpdir/.boucle/ARCHITECTURE.md"
+  printf '# consumer project doc\n' > "$tmpdir/ARCHITECTURE.md"
+  cd "$tmpdir" || return
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github BOUCLE_STATE_DIR="$tmpdir/.boucle-state" \
+    BOUCLE_CONSUMER_ROOT_DOCS="SKILL.md ARCHITECTURE.md" \
+    run --separate-stderr propagate_consumer_root_files v1
+  assert_success
+  assert_output --partial "ARCHITECTURE.md"
+  assert_stderr --partial "root ARCHITECTURE.md"
+  run bash -c 'tail -n +2 "$1/ARCHITECTURE.md" | cmp -s - "$1/.boucle/ARCHITECTURE.md"' _ "$tmpdir"
+  assert_success
+}
+
+# ── root_doc_drift_state / marker / report helpers (#283) ─────────────
+
+@test "root_doc_drift_state classifies all six states" {
+  # shellcheck disable=SC2154
+  local tmpdir="$BATS_TEST_TMPDIR"
+  mkdir -p "$tmpdir"
+  printf 'engine body\n' > "$tmpdir/engine-src"
+
+  run root_doc_drift_state "$tmpdir/engine-src" "$tmpdir/missing"
+  assert_output "absent"
+
+  propagation_write "$tmpdir/engine-src" "$tmpdir/converged" v1
+  run root_doc_drift_state "$tmpdir/engine-src" "$tmpdir/converged"
+  assert_output "converged"
+
+  printf 'engine body\nengine changed\n' > "$tmpdir/engine-src-v2"
+  run root_doc_drift_state "$tmpdir/engine-src-v2" "$tmpdir/converged"
+  assert_output "engine-update"
+
+  printf 'local edit\n' >> "$tmpdir/converged"
+  run root_doc_drift_state "$tmpdir/engine-src" "$tmpdir/converged"
+  assert_output "local-edits"
+
+  cp "$tmpdir/engine-src" "$tmpdir/legacy-clean"
+  run root_doc_drift_state "$tmpdir/engine-src" "$tmpdir/legacy-clean"
+  assert_output "legacy-clean"
+
+  printf 'diverged, no marker\n' > "$tmpdir/legacy-diverged"
+  run root_doc_drift_state "$tmpdir/engine-src" "$tmpdir/legacy-diverged"
+  assert_output "legacy-diverged"
+}
+
+@test "propagation_sha256 fails loudly on a missing file (#283)" {
+  # sha256sum exits 0 through `| awk` even when the file is missing, so a
+  # caller without pipefail (bin/doctor, these tests) would read an EMPTY hash
+  # and drive a needless backup + rewrite. The guard must fail, with a reason.
+  run --separate-stderr propagation_sha256 "$BATS_TEST_TMPDIR/does-not-exist"
+  assert_failure
+  assert_stderr --partial "no such file"
+}
+
+@test "root_doc_drift_state fails instead of guessing when the engine source is missing (#283)" {
+  # An impossible classification must be an error, never a plausible-looking
+  # state that would trigger a backup/overwrite of a healthy copy.
+  local tmpdir="$BATS_TEST_TMPDIR"
+  mkdir -p "$tmpdir"
+  printf 'consumer body\n' > "$tmpdir/dest"
+  run --separate-stderr root_doc_drift_state "$tmpdir/does-not-exist" "$tmpdir/dest"
+  assert_failure
+  refute_output --partial "engine-update"
+  refute_output --partial "legacy-diverged"
+  assert_stderr --partial "no such file"
+}
+
+@test "propagation_changed_lines counts differing lines, not the file size (#283)" {
+  # The commit message and WARN must name the lines actually replaced. A
+  # 56-insert/49-delete divergence is the issue's 105 figure; the consumer
+  # file's total size is a different, misleading number.
+  local tmpdir="$BATS_TEST_TMPDIR"
+  mkdir -p "$tmpdir"
+  printf 'a\nb\nc\n' > "$tmpdir/engine"
+  cp "$tmpdir/engine" "$tmpdir/identical"
+  run propagation_changed_lines "$tmpdir/engine" "$tmpdir/identical"
+  assert_output "0"
+  { cat "$tmpdir/engine"; printf 'd\n'; } > "$tmpdir/appended"
+  run propagation_changed_lines "$tmpdir/engine" "$tmpdir/appended"
+  assert_output "1"
+  printf 'old-%s\n' {1..49} > "$tmpdir/engine-49"
+  printf 'new-%s\n' {1..56} > "$tmpdir/new-56"
+  run propagation_changed_lines "$tmpdir/engine-49" "$tmpdir/new-56"
+  assert_output "105"
+}
+
+@test "main clears a stale propagation report before propagating (#283)" {
+  # A report left by a killed run must not decorate an unrelated later commit
+  # with a false overwrite claim. Assert the clear precedes the first
+  # propagate_consumer_root_files call inside main.
+  local main_body rm_line prop_line
+  main_body=$(awk '/^main\(\) \{/{f=1} f{print} /^\}/{if(f) exit}' bin/update)
+  rm_line=$(printf '%s\n' "$main_body" \
+    | grep -n 'rm -f "$(propagation_report_file)"' | head -1 | cut -d: -f1)
+  prop_line=$(printf '%s\n' "$main_body" \
+    | grep -n 'propagate_consumer_root_files' | head -1 | cut -d: -f1)
+  [ -n "$rm_line" ] || fail "main does not clear the propagation report"
+  [ -n "$prop_line" ] || fail "main no longer calls propagate_consumer_root_files"
+  [ "$rm_line" -lt "$prop_line" ] \
+    || fail "the stale-report clear (line $rm_line) must precede propagation (line $prop_line)"
+}
+
+@test "propagation_marker_read round-trips the sha propagation_write recorded" {
+  # shellcheck disable=SC2154
+  local tmpdir="$BATS_TEST_TMPDIR"
+  mkdir -p "$tmpdir"
+  printf 'engine body\n' > "$tmpdir/src"
+  propagation_write "$tmpdir/src" "$tmpdir/dest" v1
+  local expected
+  expected=$(propagation_sha256 "$tmpdir/src")
+  run propagation_marker_read "$tmpdir/dest"
+  assert_output "$expected"
+}
+
+@test "propagation_commit_suffix formats the issue's auto-update shape and is empty for an empty report" {
+  # shellcheck disable=SC2154
+  local tmpdir="$BATS_TEST_TMPDIR"
+  mkdir -p "$tmpdir"
+  : > "$tmpdir/report"
+  run propagation_commit_suffix "$tmpdir/report"
+  assert_output ""
+  # 105 is a hand-written FORMAT fixture, not a computed value: this test only
+  # pins the suffix string shape. propagation_changed_lines has its own
+  # behavioural tests (0/1/105) above.
+  printf 'SKILL.md local-edits 105 /tmp/SKILL.md.boucle-local-deadbeef\n' > "$tmpdir/report"
+  run propagation_commit_suffix "$tmpdir/report"
+  assert_output " (root SKILL.md re-propagated, 105 local lines replaced, backup /tmp/SKILL.md.boucle-local-deadbeef)"
 }
 
 @test "propagate_consumer_root_files does NOT overwrite consumer-owned AGENTS.md" {
@@ -314,7 +657,7 @@ setup() {
   echo "# consumer AGENTS — project context" > "$tmpdir/AGENTS.md"
   echo "# engine AGENTS — generic charter" > "$tmpdir/.boucle/AGENTS.md"
   cd "$tmpdir" || return
-  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files v1
   assert_success
   run cat "$tmpdir/AGENTS.md"
   assert_output "# consumer AGENTS — project context"
@@ -327,7 +670,7 @@ setup() {
   echo "# consumer README" > "$tmpdir/README.md"
   echo "# engine README" > "$tmpdir/.boucle/README.md"
   cd "$tmpdir" || return
-  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files v1
   assert_success
   run cat "$tmpdir/README.md"
   assert_output "# consumer README"
@@ -354,7 +697,7 @@ setup() {
   # The engine's current prompt.
   echo "# NEW engine triage prompt" > "$tmpdir/.boucle/.jcode/agents/triage.md"
   cd "$tmpdir" || return
-  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files v1
   assert_success
   assert_output --partial ".jcode/agents"
   [ -L "$tmpdir/.jcode/agents" ] || fail "expected .jcode/agents to be a symlink"
@@ -375,7 +718,7 @@ setup() {
   # inside .jcode/ needs the "../".
   ln -s "../.boucle/.jcode/agents" ".jcode/agents"
   [ -e "$tmpdir/.jcode/agents" ] || fail "precondition: the symlink must resolve"
-  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files v1
   assert_success
   refute_output --partial ".jcode/agents"
   [ -L "$tmpdir/.jcode/agents" ] || fail "expected .jcode/agents to remain a symlink"
@@ -394,7 +737,7 @@ setup() {
   echo "# OLD stale skill" > "$tmpdir/.jcode/skills/demo/SKILL.md"
   echo "# NEW engine skill" > "$tmpdir/.boucle/.jcode/skills/demo/SKILL.md"
   cd "$tmpdir" || return
-  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files v1
   assert_success
   assert_output --partial ".jcode/skills"
   [ -L "$tmpdir/.jcode/skills" ] || fail "expected .jcode/skills to be a symlink"
@@ -413,7 +756,7 @@ setup() {
   echo "# consumer lessons" > "$tmpdir/LESSONS.yml"
   echo "# engine lessons" > "$tmpdir/.boucle/LESSONS.yml"
   cd "$tmpdir" || return
-  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files v1
   assert_success
   refute_output --partial "LESSONS.yml"
   [ ! -L "$tmpdir/LESSONS.yml" ] || fail "expected LESSONS.yml to remain a real file"
@@ -434,7 +777,7 @@ setup() {
   cd "$tmpdir" || return
   ln -s ".boucle/.jcode/agents-does-not-exist" ".jcode/agents"
   [ ! -e "$tmpdir/.jcode/agents" ] || fail "precondition: the symlink must dangle"
-  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files
+  ENGINE_DIR=".boucle" BOUCLE_FORGE=github run propagate_consumer_root_files v1
   assert_success
   assert_output --partial ".jcode/agents"
   [ -L "$tmpdir/.jcode/agents" ] || fail "expected .jcode/agents to be a symlink"
@@ -542,17 +885,20 @@ setup() {
 }
 
 @test "push_update succeeds quietly when the push lands" {
+  export BOUCLE_DEFAULT_BRANCH="main"
   git() { echo "Everything up-to-date"; return 0; }
   export -f git
   run push_update
   assert_success
   refute_output --partial "push failed"
+  unset BOUCLE_DEFAULT_BRANCH
   unset -f git
 }
 
 @test "push_update reports the reason the push was rejected" {
   # Regression: the push was `git push 2> /dev/null`, so a consumer frozen on
   # an old engine was indistinguishable from an up-to-date one.
+  export BOUCLE_DEFAULT_BRANCH="main"
   git() {
     echo "remote: Permission to acme/site.git denied to up-bot." >&2
     echo "fatal: unable to access 'https://github.com/acme/site.git/': 403" >&2
@@ -564,12 +910,14 @@ setup() {
   assert_output --partial "push failed"
   assert_output --partial "denied to up-bot"
   assert_output --partial "403"
+  unset BOUCLE_DEFAULT_BRANCH
   unset -f git
 }
 
 @test "push_update redacts the credential git echoes back in its error" {
   # configure_git_push puts the PAT in the remote URL and git quotes that URL
   # back on failure. Surfacing the error is only safe because it is redacted.
+  export BOUCLE_DEFAULT_BRANCH="main"
   git() {
     echo "fatal: unable to access 'https://up-bot:ghp_supersecret@github.com/acme/site.git/': 403" >&2
     return 128
@@ -579,6 +927,7 @@ setup() {
   assert_failure
   refute_output --partial "ghp_supersecret"
   assert_output --partial "https://***@github.com/acme/site.git"
+  unset BOUCLE_DEFAULT_BRANCH
   unset -f git
 }
 
@@ -634,9 +983,17 @@ setup() {
 
 @test "push_update does not abort when BOUCLE_DEFAULT_BRANCH is unset (set -u)" {
   # bin/update runs under `set -u`; the protected-branch branch must not be
-  # the thing that crashes the diagnostic it exists to print.
+  # the thing that crashes the diagnostic it exists to print. origin/HEAD
+  # resolves here so the push (and its rejection) is actually reached.
   unset BOUCLE_DEFAULT_BRANCH
-  git() { echo "remote: error: GH006: Protected branch update failed." >&2; return 1; }
+  unset CI_DEFAULT_BRANCH
+  git() {
+    case "$1" in
+      symbolic-ref) echo "origin/main"; return 0 ;;
+    esac
+    echo "remote: error: GH006: Protected branch update failed." >&2
+    return 1
+  }
   export -f git
   run push_update
   assert_failure
@@ -701,6 +1058,7 @@ setup() {
 @test "push_update allows a GitHub PAT whose scopes include workflow" {
   BOUCLE_FORGE=github
   BOUCLE_TOKEN="pat-secret"
+  export BOUCLE_DEFAULT_BRANCH="main"
   tmp=$(mktemp -d)
   git() {
     case "$*" in
@@ -717,6 +1075,7 @@ setup() {
   run push_update
   assert_success
   assert [ -f "$tmp/pushed" ]
+  unset BOUCLE_DEFAULT_BRANCH
   unset -f git curl
   rm -rf "$tmp"
 }
@@ -727,6 +1086,7 @@ setup() {
   # working self-update red.
   BOUCLE_FORGE=github
   BOUCLE_TOKEN="pat-secret"
+  export BOUCLE_DEFAULT_BRANCH="main"
   tmp=$(mktemp -d)
   git() {
     case "$*" in
@@ -743,6 +1103,7 @@ setup() {
   run push_update
   assert_success
   assert [ -f "$tmp/pushed" ]
+  unset BOUCLE_DEFAULT_BRANCH
   unset -f git curl
   rm -rf "$tmp"
 }
@@ -802,4 +1163,403 @@ setup() {
   [ -f .jcode/prompt-overlay.md ]
   cd - >/dev/null || exit 1
   rm -rf "$tmp"
+}
+
+# ── push_update (explicit refspec, issue #217) ────────────────────────
+
+@test "push_update pushes HEAD:refs/heads/<BOUCLE_DEFAULT_BRANCH> (#217)" {
+  # Schedule pipelines run detached HEAD, where a bare `git push` refuses
+  # ("You are not currently on a branch") and the "will retry next pipeline"
+  # fallback was false: every next pipeline detaches again. The update commit
+  # stayed local forever while BOUCLE_VERSION already claimed the new version
+  # (issue #217).
+  local log="$BATS_TEST_TMPDIR/push.log"
+  git() {
+    if [ "$1" = "push" ]; then
+      shift
+      printf '%s\n' "$*" >> "$log"
+      printf '%s\n' "Everything up-to-date"
+      return 0
+    fi
+    return 1
+  }
+  export -f git
+  export BOUCLE_DEFAULT_BRANCH="master"
+  run push_update
+  assert_success
+  assert_equal "origin HEAD:refs/heads/master" "$(tail -n 1 "$log")"
+  unset BOUCLE_DEFAULT_BRANCH
+  unset -f git
+}
+
+@test "push_update falls back to origin/HEAD for the branch name (#217)" {
+  local log="$BATS_TEST_TMPDIR/push2.log"
+  git() {
+    if [ "$1" = "push" ]; then
+      shift
+      printf '%s\n' "$*" >> "$log"
+      return 0
+    fi
+    if [ "$1" = "symbolic-ref" ]; then
+      printf '%s\n' "origin/trunk"
+      return 0
+    fi
+    return 1
+  }
+  export -f git
+  unset BOUCLE_DEFAULT_BRANCH
+  unset CI_DEFAULT_BRANCH
+  run push_update
+  assert_success
+  assert_equal "origin HEAD:refs/heads/trunk" "$(tail -n 1 "$log")"
+  unset -f git
+}
+
+@test "push_update resolves CI_DEFAULT_BRANCH when BOUCLE_DEFAULT_BRANCH is unset and origin/HEAD is absent" {
+  # The self-update runs before .gitlab-ci.yml derives BOUCLE_DEFAULT_BRANCH
+  # from CI_DEFAULT_BRANCH, in a detached CI checkout with no origin/HEAD.
+  # Before the fix, both were empty, the push spec was a bare `HEAD`, and git
+  # refused every self-update push ("not a full refname") — consumers froze
+  # on stale engine content while the version marker advanced. CI_DEFAULT_BRANCH
+  # is always set by the forge and MUST be consulted before giving up.
+  local log="$BATS_TEST_TMPDIR/push-ci-default.log"
+  git() {
+    case "$1" in
+      symbolic-ref) return 1 ;; # detached CI checkout: refs/remotes/origin/HEAD absent
+      push)
+        shift
+        printf '%s\n' "$*" >> "$log"
+        return 0
+        ;;
+    esac
+    return 1
+  }
+  export -f git
+  unset BOUCLE_DEFAULT_BRANCH
+  export CI_DEFAULT_BRANCH="main"
+  run push_update
+  assert_success
+  assert_equal "origin HEAD:refs/heads/main" "$(tail -n 1 "$log")"
+  unset CI_DEFAULT_BRANCH
+  unset -f git
+}
+
+@test "push_update prefers BOUCLE_DEFAULT_BRANCH over CI_DEFAULT_BRANCH when both are set" {
+  # The harness scrub removes CI_DEFAULT_BRANCH, so the two variables never
+  # coexisted in the suite and the ${BOUCLE_DEFAULT_BRANCH:-${CI_DEFAULT_BRANCH:-}}
+  # precedence was never exercised with both present. A GitLab runner exports
+  # CI_DEFAULT_BRANCH in every job; when the pipeline also derived
+  # BOUCLE_DEFAULT_BRANCH explicitly, that value MUST win — otherwise the
+  # refspec silently retargets to the runner's branch and the push lands on
+  # the wrong trunk. The journal records every git invocation in order so the
+  # resolution path is observable, not just its result.
+  local journal="$BATS_TEST_TMPDIR/push-precedence.log"
+  git() {
+    printf '%s\n' "$*" >> "$journal"
+    case "$1" in
+      push) return 0 ;;
+    esac
+    return 1 # origin/HEAD must never be needed when an explicit branch is set
+  }
+  export -f git
+  export BOUCLE_DEFAULT_BRANCH="engine-branch"
+  export CI_DEFAULT_BRANCH="ci-runner-branch"
+  run push_update
+  assert_success
+  # BOUCLE_DEFAULT_BRANCH wins: the refspec names the engine branch, not the
+  # ambient CI value.
+  assert_equal "push origin HEAD:refs/heads/engine-branch" "$(grep '^push ' "$journal")"
+  # The fallback path was not taken — precedence resolved without consulting
+  # origin/HEAD.
+  ! grep -q '^symbolic-ref ' "$journal" \
+    || fail "origin/HEAD was consulted despite BOUCLE_DEFAULT_BRANCH and CI_DEFAULT_BRANCH both being set"
+  unset BOUCLE_DEFAULT_BRANCH CI_DEFAULT_BRANCH
+  unset -f git
+}
+
+@test "push_update refuses a bare HEAD push and names BOUCLE_DEFAULT_BRANCH when no branch resolves" {
+  # A bare `HEAD` refspec is refused by git on EVERY run ("The destination you
+  # provided is not a full refname"), so attempting it only hides the broken
+  # configuration. Fail loudly before the push, naming the variable to set.
+  local log="$BATS_TEST_TMPDIR/push-unresolved.log"
+  git() {
+    case "$1" in
+      push)
+        printf '%s\n' "$*" >> "$log"
+        return 0
+        ;;
+    esac
+    return 1 # symbolic-ref fails too: no origin/HEAD in a CI checkout
+  }
+  export -f git
+  unset BOUCLE_DEFAULT_BRANCH
+  unset CI_DEFAULT_BRANCH
+  run push_update
+  assert_failure
+  assert_output --partial "cannot resolve the default branch"
+  assert_output --partial "BOUCLE_DEFAULT_BRANCH"
+  assert_output --partial "not a full refname"
+  [ ! -e "$log" ] || fail "push was attempted with an unresolved branch: $(cat "$log")"
+  unset -f git
+}
+
+@test "ci: .gitlab-ci.yml exports BOUCLE_DEFAULT_BRANCH BEFORE invoking bin/update" {
+  # bin/update's push_update resolves its push target from BOUCLE_DEFAULT_BRANCH.
+  # Exported later (or not at all), it fell back to origin/HEAD — absent in a CI
+  # checkout — and pushed a bare HEAD refspec git refuses. The ordering IS the
+  # fix: the export must precede the self-update invocation.
+  local export_line update_line
+  export_line=$(grep -nE '^[[:space:]]*export BOUCLE_DEFAULT_BRANCH=' .gitlab-ci.yml | head -n 1 | cut -d: -f1)
+  update_line=$(grep -nF 'bash "$BOUCLE_HOME/bin/update"' .gitlab-ci.yml | head -n 1 | cut -d: -f1)
+  [ -n "$export_line" ] || fail "BOUCLE_DEFAULT_BRANCH export not found in .gitlab-ci.yml"
+  [ -n "$update_line" ] || fail "bin/update invocation not found in .gitlab-ci.yml"
+  [ "$export_line" -lt "$update_line" ] \
+    || fail "BOUCLE_DEFAULT_BRANCH export (line $export_line) must precede bin/update (line $update_line)"
+}
+
+@test "harness: Makefile test target and scripts/test.sh scrub CI_DEFAULT_BRANCH" {
+  # push_update builds its refspec from ${CI_DEFAULT_BRANCH:-} when
+  # BOUCLE_DEFAULT_BRANCH is absent, so an ambient value on a GitLab runner
+  # silently retargets every fallback test that expects the default branch.
+  # Both harness entry points scrub it; this static guard keeps the scrub from
+  # silently rotting — same shape as the .gitlab-ci.yml ordering guard above.
+  local mk_line sh_line
+  # Makefile: the variable is listed in the same `for ... do unset` loop.
+  mk_line=$(grep -nE '^[[:space:]]*CI_DEFAULT_BRANCH;[[:space:]]*do[[:space:]]*unset' Makefile \
+    | head -n 1 | cut -d: -f1)
+  [ -n "$mk_line" ] || fail "Makefile test target no longer unsets CI_DEFAULT_BRANCH"
+  # scripts/test.sh: the variable is a list entry whose loop body unsets it.
+  sh_line=$(grep -nE '^[[:space:]]*CI_DEFAULT_BRANCH;' scripts/test.sh | head -n 1 | cut -d: -f1)
+  [ -n "$sh_line" ] || fail "scripts/test.sh no longer lists CI_DEFAULT_BRANCH in its scrub"
+  sed -n "$((sh_line + 1))p" scripts/test.sh | grep -q 'unset' \
+    || fail "scripts/test.sh lists CI_DEFAULT_BRANCH but the loop body does not unset it (line $sh_line)"
+}
+
+# ── publish_engine_sync (marker after publish, issue #260) ────────────
+# BOUCLE_VERSION is the version the NEXT pipeline reads through
+# get_current_version. Writing it before the commit/push means a failed
+# push leaves the marker claiming a version whose content was never
+# published: needs_update then answers "up to date" forever and the
+# consumer freezes on stale engine content behind a green signal.
+
+@test "publish_engine_sync writes BOUCLE_VERSION only after a successful push (#260)" {
+  local log="$BATS_TEST_TMPDIR/publish-ok.log" push_line marker_line
+  git() {
+    printf 'git %s\n' "$*" >> "$log"
+    case "$1" in
+      diff) return 1 ;; # staged changes exist
+      commit) return 0 ;;
+    esac
+    return 0
+  }
+  push_update() {
+    printf 'push_update\n' >> "$log"
+    return 0
+  }
+  configure_git_push() { printf 'configure_git_push\n' >> "$log"; }
+  forge_ci_var_set() { printf 'forge_ci_var_set %s %s\n' "$1" "$2" >> "$log"; }
+  export -f git push_update configure_git_push forge_ci_var_set
+  run publish_engine_sync "newsha" "oldsha" "chore(boucle): auto-update to newsha"
+  assert_success
+  # The marker is written exactly once, with the NEW version.
+  assert_equal "1" "$(grep -c '^forge_ci_var_set BOUCLE_VERSION newsha$' "$log")"
+  # And the log proves the push happened BEFORE the marker write.
+  push_line=$(grep -n '^push_update$' "$log" | cut -d: -f1)
+  marker_line=$(grep -n '^forge_ci_var_set BOUCLE_VERSION newsha$' "$log" | cut -d: -f1)
+  [ -n "$push_line" ] || fail "push_update was never called"
+  [ -n "$marker_line" ] || fail "BOUCLE_VERSION was never written"
+  [ "$push_line" -lt "$marker_line" ] \
+    || fail "marker written before push (push line $push_line, marker line $marker_line)"
+  unset -f git push_update configure_git_push forge_ci_var_set
+}
+
+@test "publish_engine_sync names re-propagated root docs in the commit message (#283)" {
+  # Expected 3: a 105-line overwrite must be visible in `git log` without a
+  # diff, so the commit message carries the propagation report suffix.
+  # The 105 here is a hand-written FORMAT fixture for the report line, not a
+  # computed value; propagation_changed_lines is tested separately.
+  local log="$BATS_TEST_TMPDIR/publish-suffix.log"
+  mkdir -p "$BATS_TEST_TMPDIR/.boucle-state"
+  printf 'SKILL.md local-edits 105 SKILL.md.boucle-local-deadbeef\n' \
+    > "$BATS_TEST_TMPDIR/.boucle-state/propagation-report.txt"
+  git() {
+    printf 'git %s\n' "$*" >> "$log"
+    case "$1" in
+      diff) return 1 ;; # staged changes exist
+      commit) return 0 ;;
+    esac
+    return 0
+  }
+  push_update() { return 0; }
+  configure_git_push() { :; }
+  forge_ci_var_set() { :; }
+  export -f git push_update configure_git_push forge_ci_var_set
+  BOUCLE_STATE_DIR="$BATS_TEST_TMPDIR/.boucle-state" \
+    run publish_engine_sync "newsha" "oldsha" "chore(boucle): auto-update to newsha"
+  assert_success
+  grep -q 'auto-update to newsha (root SKILL.md re-propagated, 105 local lines replaced, backup SKILL.md.boucle-local-deadbeef)' "$log" \
+    || fail "commit message did not name the re-propagated doc: $(cat "$log")"
+  # The per-run report is consumed, not left behind.
+  [ ! -e "$BATS_TEST_TMPDIR/.boucle-state/propagation-report.txt" ] \
+    || fail "the propagation report survived the commit"
+  unset -f git push_update configure_git_push forge_ci_var_set
+}
+
+@test "publish_engine_sync never writes BOUCLE_VERSION when the push fails (#260)" {
+  local log="$BATS_TEST_TMPDIR/publish-push-fail.log"
+  git() {
+    printf 'git %s\n' "$*" >> "$log"
+    case "$1" in
+      diff) return 1 ;; # staged changes exist
+      commit) return 0 ;;
+    esac
+    return 0
+  }
+  push_update() {
+    printf 'push_update\n' >> "$log"
+    return 1
+  }
+  configure_git_push() { printf 'configure_git_push\n' >> "$log"; }
+  forge_ci_var_set() { printf 'forge_ci_var_set %s %s\n' "$1" "$2" >> "$log"; }
+  export -f git push_update configure_git_push forge_ci_var_set
+  run publish_engine_sync "newsha" "oldsha" "chore(boucle): auto-update to newsha"
+  assert_failure
+  assert_output --partial "NOT published"
+  assert_output --partial "BOUCLE_VERSION stays at oldsha"
+  assert_equal "0" "$(grep -c '^forge_ci_var_set' "$log" || true)"
+  unset -f git push_update configure_git_push forge_ci_var_set
+}
+
+@test "publish_engine_sync never writes BOUCLE_VERSION nor pushes when the commit fails (#260)" {
+  local log="$BATS_TEST_TMPDIR/publish-commit-fail.log"
+  git() {
+    printf 'git %s\n' "$*" >> "$log"
+    case "$1" in
+      diff) return 1 ;; # staged changes exist
+      commit) return 1 ;; # commit fails
+    esac
+    return 0
+  }
+  push_update() {
+    printf 'push_update\n' >> "$log"
+    return 0
+  }
+  configure_git_push() { printf 'configure_git_push\n' >> "$log"; }
+  forge_ci_var_set() { printf 'forge_ci_var_set %s %s\n' "$1" "$2" >> "$log"; }
+  export -f git push_update configure_git_push forge_ci_var_set
+  run publish_engine_sync "newsha" "oldsha" "chore(boucle): auto-update to newsha"
+  assert_failure
+  assert_output --partial "engine-sync commit FAILED"
+  assert_equal "0" "$(grep -c '^forge_ci_var_set' "$log" || true)"
+  assert_equal "0" "$(grep -c '^push_update$' "$log" || true)"
+  unset -f git push_update configure_git_push forge_ci_var_set
+}
+
+@test "publish_engine_sync skips the commit when nothing is staged but still pushes (#260)" {
+  local log="$BATS_TEST_TMPDIR/publish-nothing-staged.log"
+  git() {
+    printf 'git %s\n' "$*" >> "$log"
+    case "$1" in
+      diff) return 0 ;; # nothing staged
+      commit) return 0 ;;
+    esac
+    return 0
+  }
+  push_update() {
+    printf 'push_update\n' >> "$log"
+    return 0
+  }
+  configure_git_push() { printf 'configure_git_push\n' >> "$log"; }
+  forge_ci_var_set() { printf 'forge_ci_var_set %s %s\n' "$1" "$2" >> "$log"; }
+  export -f git push_update configure_git_push forge_ci_var_set
+  run publish_engine_sync "newsha" "oldsha" "chore(boucle): auto-update to newsha"
+  assert_success
+  assert_output --partial "engine content already matches newsha — nothing to commit"
+  assert_equal "0" "$(grep -c '^git commit' "$log" || true)"
+  assert_equal "1" "$(grep -c '^push_update$' "$log")"
+  assert_equal "1" "$(grep -c '^forge_ci_var_set BOUCLE_VERSION newsha$' "$log")"
+  unset -f git push_update configure_git_push forge_ci_var_set
+}
+
+# ── stage_engine_sync (failed git add is not "up to date", issue #260) ─
+
+@test "stage_engine_sync surfaces the git reason when git add exits non-zero (#260)" {
+  local log="$BATS_TEST_TMPDIR/stage-fail.log"
+  git() {
+    printf 'git %s\n' "$*" >> "$log"
+    printf '%s\n' "fatal: /root/.boucle/lib/foo.sh: No such file or directory" >&2
+    return 1
+  }
+  export -f git
+  run stage_engine_sync bin lib
+  assert_failure
+  assert_output --partial "staging the engine sync FAILED"
+  assert_output --partial "BOUCLE_VERSION untouched"
+  # The reason git gave must reach the log, not be swallowed.
+  assert_output --partial "No such file or directory"
+  assert_output --partial "git said:"
+  assert_equal "git add bin lib" "$(cat "$log")"
+  unset -f git
+}
+
+@test "stage_engine_sync truncates a huge git error to keep the log sane (#260)" {
+  local long_msg leading="LEADING-PART:" out_len
+  long_msg="${leading}$(printf 'x%.0s' $(seq 1 5000))"
+  git() {
+    printf '%s\n' "$long_msg" >&2
+    return 1
+  }
+  export -f git
+  run stage_engine_sync bin
+  assert_failure
+  # The leading part survives; the multi-KB tail is cut to a sane length.
+  assert_output --partial "$leading"
+  out_len=${#output}
+  [ "$out_len" -lt 2000 ] || fail "captured output not truncated: ${out_len} bytes"
+  [ "$out_len" -lt "${#long_msg}" ] || fail "captured output not shorter than the raw stderr (${out_len} vs ${#long_msg})"
+  unset -f git
+}
+
+@test "stage_engine_sync succeeds quietly when git add exits 0 (#260)" {
+  local log="$BATS_TEST_TMPDIR/stage-ok.log"
+  git() {
+    printf 'git %s\n' "$*" >> "$log"
+    return 0
+  }
+  export -f git
+  run stage_engine_sync bin lib
+  assert_success
+  assert_output ""
+  assert_equal "git add bin lib" "$(cat "$log")"
+  unset -f git
+}
+
+@test "a failed git add keeps BOUCLE_VERSION unreached end to end (#260)" {
+  # bin/update runs set -uo pipefail with NO -e: without the explicit
+  # staging check the failed git add would fall through to
+  # publish_engine_sync, which reads an empty index as "content already
+  # matches upstream", pushes the old HEAD and records the marker — the
+  # exact freeze #260 eliminates. The guard mirrors main()'s control flow.
+  local log="$BATS_TEST_TMPDIR/stage-guard.log"
+  guard() {
+    if ! stage_engine_sync bin; then
+      return 0
+    fi
+    publish_engine_sync "newsha" "oldsha" "chore(boucle): auto-update to newsha"
+  }
+  git() {
+    case "$1" in
+      add) return 1 ;; # staging fails
+    esac
+    return 0
+  }
+  push_update() { printf 'push_update\n' >> "$log"; return 0; }
+  configure_git_push() { printf 'configure_git_push\n' >> "$log"; }
+  forge_ci_var_set() { printf 'forge_ci_var_set %s %s\n' "$1" "$2" >> "$log"; }
+  export -f guard git push_update configure_git_push forge_ci_var_set
+  run guard
+  assert_success # fail-open: the pipeline continues
+  assert_output --partial "staging the engine sync FAILED"
+  [ ! -e "$log" ] || fail "publish path was reached after a failed git add: $(cat "$log")"
+  unset -f guard git push_update configure_git_push forge_ci_var_set
 }

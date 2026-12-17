@@ -172,7 +172,7 @@ flowchart LR
 
 | Stage | Trigger (`BOUCLE_ROLE` gating) | `resource_group` | What it does | Script |
 |---|---|---|---|---|
-| `check` | push / MR to default branch, `boucle/*` branches | — | **engine repo:** `bin/check-shell` (bash -n, shellcheck at info severity, trap-handler ordering), shfmt, bats, doc-sync lint. **consumer repo:** `check-boucle-sync` only — the engine's gate is not the consumer's, and running `make check` against their Makefile turned their pipeline red on every push | `lib/boucle-ci/check.sh` |
+| `check` | push / MR to default branch, `boucle/*` branches | — | **engine repo:** `bin/check-shell` (bash -n, shellcheck at info severity, trap-handler ordering, case exhaustiveness), shfmt, bats, doc-sync lint. **consumer repo:** `check-boucle-sync` only — the engine's gate is not the consumer's, and running `make check` against their Makefile turned their pipeline red on every push | `lib/boucle-ci/check.sh` |
 | `dispatch` | webhook (no `BOUCLE_ROLE`) | `boucle-dispatch` | webhook router: parse payload, route to role | `lib/boucle-ci/dispatch.sh` |
 | `triage` | webhook (no `BOUCLE_ROLE`) | — (no `BOUCLE_ISSUE` at eval) | analyse issue, draft spec | `lib/boucle-ci/triage.sh` |
 | `worker` | trigger `BOUCLE_ROLE=worker` | `boucle-issue-$BOUCLE_ISSUE` | implement on `boucle/<iid>-<slug>`, deploy preview | `lib/boucle-ci/worker.sh` |
@@ -180,8 +180,8 @@ flowchart LR
 | `merger` | trigger `BOUCLE_ROLE=merger` | `boucle-merge` (serial) | rebase + merge after approval | `lib/boucle-ci/merger.sh` |
 | `post-merge` | trigger `BOUCLE_ROLE=post-merge` (from merger, catchup, or doctor) | — | deploy-wait + e2e trigger | `lib/boucle-ci/post-merge.sh` |
 | `catchup` | trigger `BOUCLE_ROLE=catchup` | — | direct-merge recovery: audit note + chain to post-merge | `lib/boucle-ci/catchup.sh` |
-| `build-site` | push to default branch, unless `BOUCLE_DEPLOY_MODE=external` or no publisher is configured | — | one build, consumed as an artifact by `deploy` and `pages` | inline |
-| `deploy` | push to default branch, unless `BOUCLE_DEPLOY_MODE=external` or no publisher is configured (one exclusion set with `build-site`) | — | build + deploy (Cloudflare Pages / GitLab Pages) | `lib/boucle-ci/deploy.sh` |
+| `build-site` | push to default branch, unless `BOUCLE_DEPLOY_MODE=external`, no publisher is configured, or `BOUCLE_DEPLOY_INLINE=true` (excluded in inline mode, except for `gitlab-pages`) | — | one build, consumed as an artifact by `deploy` and `pages` | inline |
+| `deploy` | push to default branch, unless `BOUCLE_DEPLOY_MODE=external` or no publisher is configured (one rule list with `build-site` outside its inline guard; `needs: build-site` is optional) | — | build + deploy (Cloudflare Pages / GitLab Pages); in inline mode it builds inside the job | `lib/boucle-ci/deploy.sh` |
 | `e2e` | trigger `BOUCLE_ROLE=e2e` | `boucle-issue-$BOUCLE_ISSUE` | verify production URL, SHA-anchored verdict | `lib/boucle-ci/e2e.sh` |
 | `doctor` | schedule (every 10 min) | — | self-healing board sweep | `lib/boucle-ci/doctor.sh` |
 | `pages` | push to default branch, `BOUCLE_DEPLOY_PROVIDER=gitlab-pages` and not `BOUCLE_DEPLOY_MODE=external` (co-excludes with `build-site`) | — | GitLab Pages publish | inline |
@@ -235,6 +235,11 @@ jcode --provider-profile "$BOUCLE_PROVIDER_PROFILE" --model "$MODEL" --tools '*'
   `health.jsonl` + `cost.json` for a per-issue loop-health summary.
 - **Loop-health measurement.** An RSS sampler polls `/proc` VmRSS for jcode
   processes to diagnose runner memory bottlenecks.
+- **Durable sink + liveness.** One issue row per terminal transition is
+  appended to the orphan `boucle/metrics` branch, and one `event=heartbeat`
+  row is appended on every loop run. The heartbeat carries no issue data: it
+  proves the write path (credential, branch, push) independently of any issue
+  finishing, so a quiet window and an unwired collector are distinguishable.
 - **Agent transcript.** Agent stdout+stderr go to `$AGENT_LOG`
   (agent-output.log) for the CI log-scraping fallback, then are echoed to the
   job log. Secrets are scrubbed before invocation.
@@ -378,6 +383,18 @@ bounded `retro-impl` role, which opens a `retro/<slug>` PR like a human
 contributor; the PR NEVER enters the state machine on its own — standard human
 review applies.
 
+The window digest cross-checks its own completeness. A window that closes
+issues with zero issue rows raises `WARNING: metrics blackout`; when the
+branch has never carried an issue row, the stage also prints
+`metrics_blackout=<cause>` and exits non-zero after its bookkeeping. The one
+exception is `wired-mid-window`: the terminal hook is present at the synced
+engine tip but landed after every terminal transition in the window, so the
+stage watches one more window and exits 0 rather than paging a human for a
+defect already fixed in code. That red exit is the one deliberate exception in
+an otherwise fail-open stage: a measurement layer that was never wired is not
+a transient to retry, and a digest warning nobody reads leaves every following
+window equally blind.
+
 The consumer-visible trace is one local report issue per run (label
 `boucle:retro`, never dispatched, mirror of `boucle:board`); the next retro
 closes the previous report. Fail-open throughout: a failing retro never breaks
@@ -392,9 +409,23 @@ and the output taxonomy, and [AGENTS.md](AGENTS.md) §"Retro
 `bin/update` keeps a consumer's engine in sync with upstream boucle. It:
 
 - **SYNC_PATHS** — the set of engine files copied from upstream
-  (`bin lib .pi .gitlab-ci.yml|.github/workflows/boucle.yml .jcode/agents
-  .jcode/skills .jcode/UPSTREAM-FIX-WORKFLOW.md`), forge-conditional on the
-  active forge.
+  (`bin lib .jcode .gitlab-ci.yml|.github/workflows/boucle.yml LOOP.md
+  SKILL.md`), the CI file chosen by the active forge. `SKILL.md` is part of
+  the set because the shipped `.jcode/skills/boucle/SKILL.md` link climbs to
+  `ENGINE_DIR/SKILL.md` — without the file the link dangles in a consumer.
+- **Root-doc projection (#283)** — engine-owned docs named in
+  `CONSUMER_ROOT_DOCS` (`BOUCLE_CONSUMER_ROOT_DOCS`, default `SKILL.md`) are
+  projected to the consumer repo root by `propagate_consumer_root_files`.
+  Each carries a `<!-- boucle:propagated v=1 engine=… sha256=… -->` first
+  line recording the sha256 of the engine body; `root_doc_drift_state`
+  classifies the copy as converged (no-op), engine-update (re-propagate) or
+  local-edits/legacy-diverged (back the copy up to
+  `<file>.boucle-local-<hash>`, WARN with the delta, then re-propagate).
+  The backup is committed alongside the file and named in the auto-update
+  commit message. `ARCHITECTURE.md` is NOT in the default set: at a consumer
+  root that name is the consumer's own project document. `bin/doctor --audit`
+  reports local edits as drift instead of letting the next update heal them
+  without a trace.
 - **`BOUCLE_VERSION` forge Variable** — records the current upstream version
   (tag in release mode, HEAD SHA in dev mode). `bin/update` reads it to know
   the current version and writes it back after a successful sync. For

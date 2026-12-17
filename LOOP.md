@@ -62,6 +62,16 @@ human in the loop at decision points (spec validation, MR approval).
   issue-author / maintainer amendment mechanism as `boucle:spec-review`
   and `boucle:human`). Concurrency is serialized by
   `resource_group: boucle-issue-$BOUCLE_ISSUE`. See issue #2.
+- **Comment on an escalated issue** — a human comment on an issue at
+  `boucle:human` re-queues the worker ONLY when a worker run left a durable
+  trace: an MR on `boucle/<iid>[-slug]` in any state, that remote branch, or
+  a note carrying `<!-- boucle:state v=1 -->`. Without such a trace —
+  triage's own pre-implementation escalation, or an author parking an
+  unapproved spec at `boucle:human` — the comment re-triggers **triage**,
+  so an unapproved spec is never implemented from a comment alone. There is
+  no durable "spec approved" marker, so the absence of evidence routes to
+  triage, never to the worker. Re-assigning the bot remains the
+  unconditional re-queue. See issue #289.
 
 ## Do-Not-Disturb (DND)
 
@@ -106,6 +116,97 @@ Boucle supports two deploy modes and two review modes, orthogonal and composable
 |------|----------|
 | `self` (default) | Boucle runs `BOUCLE_DEPLOY_CMD` to deploy a preview (worker) and production (post-merge). URL is derived from deploy output via `BOUCLE_DEPLOY_URL_REGEX`, then falls back to `https://${BOUCLE_DEPLOY_PROJECT}.pages.dev`. |
 | `external` | Boucle does NOT deploy. Post-merge waits for the consumer's own CI/CD on the merged commit (via `forge_commit_check_suites`), then hands `BOUCLE_LIVE_URL` to e2e. `BOUCLE_LIVE_URL` is required for **URL-mode** e2e; a consumer that publishes no site (an Ansible playbook, a backend service) sets `BOUCLE_E2E_COMMAND` instead and omits it — see [Non-static-site consumers](#non-static-site-consumers). |
+
+### Deploy retry (transient provider failures)
+
+`BOUCLE_DEPLOY_CMD` uploads the build to a remote API. One 5xx or one dropped
+connection mid-batch used to redden the `deploy` job and strand production on
+the previous build, while the provider's own message said *"Please try again"*
+and the identical manual retry succeeded minutes later. `boucle_do_deploy`
+therefore re-runs the command, bounded by BOTH an attempt count and a wall
+clock:
+
+| Variable | Default | Contract |
+|----------|---------|----------|
+| `BOUCLE_DEPLOY_ATTEMPTS` | `3` | Total attempts, not retries. Clamped to `1..4`; a non-numeric value falls back to the default with a `WARN`. `1` reproduces the historical single-shot behaviour. |
+| `BOUCLE_DEPLOY_RETRY_DELAYS` | `20 60` | Seconds waited before each retry, consumed left to right; the last value repeats once the list is exhausted. Every entry MUST be an integer in `0..300`, else the whole list falls back to the default with a `WARN`. Set `0 0` in tests so the suite never really sleeps. |
+| `BOUCLE_DEPLOY_RETRY_BUDGET` | `480` | Wall-clock ceiling in seconds for the retry ladder, measured from the first attempt. A retry starts only while `elapsed + wait < budget`; past it the job fails exactly like a single-shot deploy. Clamped to `3600`. |
+| `BOUCLE_DEPLOY_ATTEMPT_TIMEOUT` | `0` (off) | Seconds a single deploy attempt may run before its watchdog kills it (rc `124`, retryable like any other no-URL failure). Clamped to `3600`. Off by default: a badly set ceiling would kill a slow-but-legitimate deploy. See [Deploy retry](#deploy-retry-transient-provider-failures). |
+
+```mermaid
+flowchart TD
+    A["attempt N: eval BOUCLE_DEPLOY_CMD"] --> B{"rc == 0 OR a URL was printed?"}
+    B -- yes --> C["classify: OK, or WARN partial deploy"]
+    B -- no --> D{"N < BOUCLE_DEPLOY_ATTEMPTS?"}
+    D -- no --> E["FAIL: dump log, return 1"]
+    D -- yes --> F{"elapsed + wait < BOUCLE_DEPLOY_RETRY_BUDGET?"}
+    F -- no --> E
+    F -- yes --> G["sleep wait"] --> A
+```
+
+**The retry gate is narrow on purpose: the command is re-run ONLY when the
+attempt failed (`rc != 0`) AND emitted no URL.** A deploy that printed a URL
+already published something — re-running it could publish a different tree — so
+it is never retried and keeps the historical `WARN: partial deploy` path.
+`rc == 0` with no URL keeps its existing meaning too. Each attempt's output is
+URL-matched **separately**: grepping the accumulated log would let a later
+attempt inherit an earlier one's URL and report a deploy that never published.
+All attempts are concatenated into the single end-of-run log dump, so a retry
+sequence reads as one trace.
+
+**Budget the worst case.** `attempts × deploy duration + sum(delays)` MUST fit
+the `deploy` job timeout (`10m` in the GitLab template), which ALSO covers the
+build when `BOUCLE_DEPLOY_INLINE=true`. That is what
+`BOUCLE_DEPLOY_RETRY_BUDGET` exists for: a retry started too late converts a red
+deploy — log dumped, failure classified, doctor escalates — into a job killed by
+the timeout, with no dump and no classification. A consumer whose nominal deploy
+is slow MUST raise the job timeout in its root `.gitlab-ci.yml` shim (the
+job-level `timeout:` cannot read a CI variable) and raise the budget with it.
+
+**A hanging attempt is a different failure than a failing one.** An attempt that
+never returns produces no `rc`, so the retry gate cannot fire: the job sits
+until the runner kills it, with no log dump and no FAIL classification — and
+some runners do not enforce the job-level `timeout:` at all (observed twice in
+one evening: a deploy job still alive 27 min and 14 min past its 10 m ceiling,
+during a *Partially Degraded Service* window; nominal duration, 199 s). When a
+provider behaves this way, set `BOUCLE_DEPLOY_ATTEMPT_TIMEOUT` above the nominal
+deploy duration: the ceiling converts the hang into rc `124` with no URL, which
+the retry gate replays exactly like any other failed attempt. The attempt stays
+a subshell of `boucle_do_deploy` — exported functions and the job-local `BRANCH`
+survive, unlike under `timeout bash -c` — and it is watched by a foreground poll
+loop (1 s cadence): polls are reaped the instant they exit, so nothing outlives
+the attempt, and a healthy deploy ends within one poll, adding no latency. (A
+detached watchdog sleeper was tried first and removed — killing its bash
+orphans the `sleep` it sits in, and that orphan keeps the caller's capture
+descriptors open.) Off by default: only a consumer that has observed hangs sets
+it, and it MUST stay above the nominal deploy duration.
+
+### Inline deploy (GitLab only)
+
+By default on GitLab, `build-site` builds the site once and hands
+`$BOUCLE_BUILD_OUTPUT` to `deploy` as a CI artifact. On a slow runner that
+artifact upload+download can cost more than the build itself (observed: 40 min
+on a consumer runner, Nov 2026). Set
+`BOUCLE_DEPLOY_INLINE=true` to remove the transfer: `deploy` builds and
+publishes in one job, and `build-site` is excluded from the pipeline.
+
+- **GitLab only** — the GitHub workflow already builds inside `deploy`; the
+  variable has no effect there.
+- **Self mode with a deploy command** — inline applies when `deploy` runs
+  (`BOUCLE_DEPLOY_MODE=self`, non-empty `BOUCLE_DEPLOY_CMD`). `external` mode
+  still skips `deploy` entirely.
+- **`gitlab-pages` is excluded from the optimisation** — the `pages` job needs
+  `build-site`'s artifact non-optionally, so with
+  `BOUCLE_DEPLOY_PROVIDER=gitlab-pages` the inline guard does not apply and
+  `build-site` keeps running. In that pipeline `deploy` still runs as the
+  usual no-op (empty `BOUCLE_DEPLOY_CMD`).
+- **Timeout** — `deploy` has a 10 min default. A build slow enough to make the
+  artifact transfer painful may also exceed it: override `deploy: timeout:` in
+  the root shim when the build legitimately takes longer.
+- **Stale output** — on a fresh CI checkout `$BOUCLE_BUILD_OUTPUT` is absent,
+  so `deploy` builds. If a non-empty tree is already present, boucle deploys it
+  as-is and logs a warning rather than deleting it (`public/` may be a source
+  `publicDir` on some consumers).
 
 ### GitLab Pages declarative mode (`BOUCLE_DEPLOY_PROVIDER=gitlab-pages`)
 
@@ -215,15 +316,16 @@ For any non-static-site repo, set:
 
 A repo that publishes nothing MUST set `BOUCLE_DEPLOY_MODE=external`. Relying on
 the default `self` plus an empty `BOUCLE_DEPLOY_CMD` only *happens* to work,
-because `deploy`, `build-site` and `pages` share one exclusion set (kept in
-lockstep by `test/ci-needs-dag.bats`). When that symmetry did not hold, this
-exact configuration — `self` (default), empty `BOUCLE_DEPLOY_CMD`, no
-`BOUCLE_DEPLOY_PROVIDER` — produced an **invalid DAG**: the push rule included
-`deploy` while the "no publisher" rule excluded `build-site`, and `deploy`'s
-non-optional `needs: build-site` referenced a job absent from the pipeline.
-GitLab created the pipeline and failed it immediately — 0 job,
-`created_at == finished_at`, `started_at: null` — on every push to the default
-branch.
+because `deploy`, `build-site` and `pages` share one set of exclusion rules —
+identical apart from `build-site`'s inline-deploy guard, with `deploy`'s
+`needs: build-site` declared `optional: true`. `test/ci-needs-dag.bats` pins both
+properties. When that symmetry did not hold, this exact configuration — `self`
+(default), empty `BOUCLE_DEPLOY_CMD`, no `BOUCLE_DEPLOY_PROVIDER` — produced an
+**invalid DAG**: the push rule included `deploy` while the "no publisher" rule
+excluded `build-site`, and `deploy`'s then-non-optional `needs: build-site`
+referenced a job absent from the pipeline. GitLab created the pipeline and
+failed it immediately — 0 job, `created_at == finished_at`, `started_at: null`
+— on every push to the default branch.
 
 ```mermaid
 flowchart TD
@@ -231,7 +333,9 @@ flowchart TD
     E -- yes --> N[build-site, deploy, pages all excluded<br/>valid, quiet pipeline]
     E -- no --> Q{BOUCLE_DEPLOY_CMD empty AND<br/>BOUCLE_DEPLOY_PROVIDER is not gitlab-pages?}
     Q -- yes --> N
-    Q -- no --> R[build-site + deploy/pages included<br/>valid DAG]
+    Q -- no --> I{BOUCLE_DEPLOY_INLINE=true AND<br/>BOUCLE_DEPLOY_PROVIDER is not gitlab-pages?}
+    I -- yes --> D[deploy builds + publishes in one job<br/>build-site and pages excluded<br/>valid DAG]
+    I -- no --> R[build-site builds once<br/>its publisher, deploy or pages, included<br/>valid DAG]
 ```
 
 The general rule: a `needs:` edge MUST NOT survive its upstream job. Any job
@@ -374,13 +478,13 @@ infra repo (Ansible/Terraform/Docker/CLI) MUST apply four neutralizations, or
 the engine's CI footprint pollutes pipelines it does not own:
 
 - [ ] **Neutralize `default:` per job.** The engine's `default:` (the
-      `boucle-agents` image, the ~200-line `before_script`, and
-      `interruptible: true`) is deep-merged into the pipeline and applies to
-      EVERY job — including pre-existing consumer jobs. GitLab's `default:`
-      cannot be un-inherited globally, so EVERY pre-existing job MUST carry
-      `inherit: {default: false}`. Without it, a boucle webhook can cancel a
-      running `terraform apply` / `ansible-playbook`. Every NEW job added to
-      the shim MUST do the same; the generated shim documents the contract.
+      `boucle-agents` image and the ~200-line `before_script`) is deep-merged
+      into the pipeline and applies to EVERY job — including pre-existing
+      consumer jobs. GitLab's `default:` cannot be un-inherited globally, so
+      EVERY pre-existing job MUST carry `inherit: {default: false}`. Without
+      it, a consumer job runs the agent image and bootstraps an unused
+      toolchain. Every NEW job added to the shim MUST do the same; the
+      generated shim documents the contract.
 - [ ] **Gate every schedule on a variable.** The doctor schedule fires every
       10 minutes (144×/day). A consumer job gated on a bare
       `$CI_PIPELINE_SOURCE == "schedule"` would run on every one of those
@@ -468,12 +572,12 @@ comment prints the exact `gh variable set` commands (fail-open, documented
 deviation).
 
 **What is NOT applied automatically.** The variables cannot neutralize the
-engine's inherited `default:` (`boucle-agents` image + `interruptible: true`).
-That contract lives in the root shim (`inherit: default: false` on every
-pre-existing job, see §Non-site consumer (infra)) and only
-`bin/setup --profile infra` regenerates it. The determination comment warns
-about this; a confirmed infra profile SHOULD run `bin/setup --profile infra`
-once to fully harden the shim.
+engine's inherited `default:` (`boucle-agents` image + its ~200-line
+`before_script`). That contract lives in the root shim (`inherit:
+default: false` on every pre-existing job, see §Non-site consumer (infra))
+and only `bin/setup --profile infra` regenerates it. The determination
+comment warns about this; a confirmed infra profile SHOULD run
+`bin/setup --profile infra` once to fully harden the shim.
 
 #### Doctor cron (`BOUCLE_DOCTOR_CRON`)
 
@@ -502,17 +606,21 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_DND_TZ` | `UTC` | Quiet-hours timezone (IANA name, e.g. `Europe/Paris`); seeded by `bin/setup` from the machine's timezone. |
 | `BOUCLE_DND_EXCLUDE_DAYS` | *(empty)* | Comma-separated weekday names never in DND (e.g. `Fri,Sat`). |
 | `BOUCLE_EXPERIMENT` | `off` | Skill-effectiveness randomisation. `on` assigns each issue to `full` / `lessons` / `none` by a hash of its id, so `bin/skills-stats --experiment` can be read causally. **Opt-in**: two arms out of three ship a deliberately degraded prompt and cost real iterations. Off = every issue gets the full prompt (current behaviour), and the arm is still recorded. |
-| `BOUCLE_METRICS_ENABLED` | `true` | Publish one measurement row per issue to the metrics branch at the terminal transition. **On by default, opt-out**: only `false` / `0` / `no` / `off` (any case) disable it; any other value leaves it on, so a well-meant `=1` cannot silently switch it off. Disabling is logged, never silent. Scope is the branch write alone — `health.jsonl` keeps being written locally either way, because `bin/health` and the escalation diagnostic depend on it. |
+| `BOUCLE_METRICS_ENABLED` | `true` | Publish one measurement row per issue to the metrics branch at the terminal transition, plus one `event=heartbeat` liveness row per loop run. **On by default, opt-out**: only `false` / `0` / `no` / `off` (any case) disable it; any other value leaves it on, so a well-meant `=1` cannot silently switch it off. Disabling is logged, never silent. Scope is the branch write alone — `health.jsonl` keeps being written locally either way, because `bin/health` and the escalation diagnostic depend on it. |
 | `BOUCLE_METRICS_BRANCH` | `boucle/metrics` | Orphan branch holding the append-only measurement log. Shares no history with the consumer's code. |
-| `BOUCLE_METRICS_FILE` | `metrics.jsonl` | File on that branch, one JSON object per issue. |
+| `BOUCLE_METRICS_FILE` | `metrics.jsonl` | File on that branch: one JSON object per issue, plus `event=heartbeat` liveness rows with no issue data. |
 | `BOUCLE_METRICS_RAW_DIR` | `raw` | Directory on that branch holding `<issue>.jsonl` — the raw per-run health lines the summary row is computed from, pushed as they are written so they outlive the ephemeral job that produced them. |
 | `BOUCLE_METRICS_SYNC` | `true` | Push each health line to the branch as it is appended. Opt-out, same falsy spellings as `BOUCLE_METRICS_ENABLED`. Turning it off costs a network round-trip per agent run and gives up the summary row for any issue whose terminal label is applied by a different job than the one that did the work — which is most of them. |
 | `BOUCLE_PROFILE` | *(empty)* | Install profile: `site` (a static site boucle builds and deploys), `infra` (a non-site repo: external deploy, diff review, command-mode e2e, neutral build — see [Non-site consumer (infra)](#non-site-consumer-infra)), or `auto` (defer the decision to the first triaged issue, #186 — see [First-issue profile determination](#first-issue-profile-determination-186)). Set by `bin/setup --profile ...` (written into the root shim as an explicit variable); an empty value is treated as `auto`. An explicit `site`/`infra` permanently suppresses the first-issue determination. |
 | `BOUCLE_DEPLOY_MODE` | `self` | Deploy mode: `self` (boucle runs `BOUCLE_DEPLOY_CMD`) or `external` (consumer's own CI/CD deploys). A repo that publishes nothing MUST use `external` — see [Non-static-site consumers](#non-static-site-consumers). |
+| `BOUCLE_DEPLOY_INLINE` | `false` | **GitLab only.** `true` builds inside the `deploy` job and excludes `build-site`, removing the `$BOUCLE_BUILD_OUTPUT` artifact upload/download (the slow part on slow runners). Ignored with `BOUCLE_DEPLOY_PROVIDER=gitlab-pages` — the `pages` job needs `build-site`'s artifact. See [Inline deploy](#inline-deploy-gitlab-only). |
 | `BOUCLE_REVIEW_MODE` | `preview` | Review mode: `preview` (tests deployed preview), `diff` (reviews PR diff + check suites), or `screenshot` (builds locally, captures screenshots of impacted pages, reviewer grades via vision-model descriptions guided by acceptance criteria). **Auto-fallback:** `preview` mode auto-activates `screenshot` when the deploy provider has no per-branch preview (`github-pages`, `gitlab-pages`) — the worker captures screenshots locally instead of overwriting production, and the reviewer grades from those screenshots. A screenshot failure degrades to `diff` review. |
 | `BOUCLE_DEPLOY_PROVIDER` | *(empty)* | Deploy provider profile: `gitlab-pages` (declarative, token-less — leave `BOUCLE_DEPLOY_CMD` empty, live URL = `$CI_PAGES_URL`) or `github-pages` (declarative, token-less — worker pushes `$BOUCLE_BUILD_OUTPUT` to `gh-pages`, live URL = `https://<owner>.github.io/<repo>/`). Empty = deploy via `BOUCLE_DEPLOY_CMD`. |
 | `BOUCLE_DEPLOY_CMD` | `npx wrangler pages deploy ...` | Deploy command (self mode). |
 | `BOUCLE_DEPLOY_URL_REGEX` | `https://[a-z0-9.-]+\.pages\.dev` | Regex to extract URL from deploy output. |
+| `BOUCLE_DEPLOY_ATTEMPTS` | `3` | Total attempts at `BOUCLE_DEPLOY_CMD`, clamped `1..4`. An attempt is repeated ONLY when it failed **and** emitted no URL — a deploy that published is never re-run. `1` = the historical single-shot behaviour. See [Deploy retry](#deploy-retry-transient-provider-failures). |
+| `BOUCLE_DEPLOY_RETRY_DELAYS` | `20 60` | Seconds waited before each retry, consumed left to right (last value repeats). Every entry MUST be an integer `0..300`, else the list falls back to the default. See [Deploy retry](#deploy-retry-transient-provider-failures). |
+| `BOUCLE_DEPLOY_RETRY_BUDGET` | `480` | Wall-clock ceiling (s) for the retry ladder, from the first attempt; clamped `3600`. Past it no further attempt starts, so the job fails classified instead of being killed by the `deploy` job timeout. See [Deploy retry](#deploy-retry-transient-provider-failures). |
 | `BOUCLE_DEPLOY_PROJECT` | `""` | Cloudflare Pages project name (self mode). |
 | `BOUCLE_LIVE_URL` | `""` | Production/live URL (overrides regex/pages.dev fallback; **required** in external mode for URL-mode e2e — optional when `BOUCLE_E2E_COMMAND` is set). |
 | `BOUCLE_PRODUCTION_URL` | `""` | Production URL fallback for e2e. |
@@ -559,6 +667,7 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_DOCTOR_BACKSTOP` | `21600` | Seconds after which a full sweep runs regardless of the fingerprint (6 h). |
 | `BOUCLE_STALENESS_IDLE_FACTOR` | `3` | Multiplier applied to `BOUCLE_STALENESS_THRESHOLD` when nothing is in flight. |
 | `BOUCLE_UPDATE_MODE` | `release` | Update mode: `release` (pinned engine release) or `dev` (tracking branch). |
+| `BOUCLE_CONSUMER_ROOT_DOCS` | `SKILL.md` | Space-separated engine-owned docs projected to the consumer repo root by `bin/update`/`bin/setup`. Each copy carries a `boucle:propagated` first line recording the engine sha256; local edits are backed up, warned about, and named in the auto-update commit. Defaults to `SKILL.md` only — at a consumer root `ARCHITECTURE.md` is the consumer's own project document, so opting it in is deliberate. |
 | `BOUCLE_LLM_BASE_URL` | — | LLM API endpoint (any OpenAI-compatible). Legacy mode: set with `BOUCLE_LLM_API_KEY`. |
 | `BOUCLE_LLM_API_KEY` | — | LLM API key (masked secret). Legacy mode: wins over freeride while both legacy variables are set. |
 | `BOUCLE_NVIDIA_API_KEY` | — | Freeride provider key (NVIDIA NIM, masked secret). |
@@ -961,11 +1070,16 @@ recent lesson titles and the open upstream proposals. The digest **cross-checks
 its own completeness** before it renders:
 
 - the data-source line carries the fetch status in **three** states —
-  `fetched: yes`, `fetched: yes, 0 rows on the branch`, `fetch failed —
+  `fetched: yes`, `fetched: yes, 0 issue rows on the branch`, `fetch failed —
   <branch> unavailable (branch, credential or
-  remote missing)` — plus the metrics row counts (in window / whole branch),
-  the issue-row count and the **last metrics row timestamp**. The timestamp
-  separates "the collector stopped at date X" from "the collector never ran";
+  remote missing)` — plus the issue-row counts (in window / whole branch), the
+  **heartbeat count**, the per-issue row count and **two** timestamps: the
+  **last metrics row** (any row, heartbeat included) separates "the collector
+  stopped at date X" from "the collector never ran"; the **last issue row**
+  separates "the push path is alive" from "the measurement layer has produced a
+  row". A heartbeat is liveness evidence, never a measurement: it is excluded
+  from every issue-row count, from the coverage reconciliation and from the
+  per-issue list;
 - a window with **closed issues and ZERO metrics rows** renders
   `WARNING: metrics blackout — 0 metrics rows for N closed issue(s) in
   window; the retro evidence layer is missing`. The banner is
@@ -973,14 +1087,36 @@ its own completeness** before it renders:
   one. Neither the legend nor any other digest line carries the `WARNING:
   metrics` prefix or the word "blackout", so a grep for either cannot
   false-positive. When the branch is readable, the banner names the cause from
-  the collector's persisted publish events — `unwired` (no event anywhere),
-  `wired-failing (reason: …)` (the last event failed) or `wired-ok, rows lost`
-  (the last event succeeded but no row is in the window). `disabled` is kept
-  apart from `wired-failing`: an explicit opt-out is deliberate. The last
+  the collector's persisted publish events and the branch's liveness signal —
+  `unwired` (no event anywhere), `wired-mid-window` (no event anywhere, but an
+  in-window heartbeat proves the push path works and the terminal hook is
+  defined at the synced engine tip: the wiring landed **after** every terminal
+  transition in this window), `wired-failing (reason: …)` (the last event
+  failed, or the previous window was `wired-mid-window` and this one is again
+  row-less) or `wired-ok, rows lost` (the last event succeeded but no row is in
+  the window). `disabled` is kept apart from `wired-failing`: an explicit
+  opt-out is deliberate. The last
   outcome is mirrored to the `BOUCLE_METRICS_LAST_PUBLISH` CI variable, so a
   consumer whose metrics **push** fails on every run — leaving no branch to
   fetch — is still classified `wired-failing`; `unclassified` remains only
   for a fetch failure with no mirrored event either;
+- when the window has closed issues, zero issue rows in it, **and** the branch
+  has never carried an issue row, the digest also prints a **machine-readable**
+  `metrics_blackout=<cause>` line on stdout: `never-populated` (the branch was
+  read and holds no issue row), `unreachable` (the branch could not be read at
+  all), `wired-mid-window` (the hook is defined at the synced engine tip but
+  landed after every terminal in this window) or `wired-failing` (the previous
+  window was `wired-mid-window` and this one is again row-less). The retro
+  stage turns `never-populated`, `unreachable` and `wired-failing` into a
+  `::warning::` annotation, a GitHub run-summary entry and a **non-zero exit
+  after recording the run** — so the cadence advances and a human fixes the
+  collector instead of the next window starting equally blind. `wired-mid-window`
+  is a **watch**, never an escalation: the collector is already fixed in code
+  and the window simply predates the fix, so the stage prints "next window MUST
+  carry issue rows, or this escalates to wired-failing" and exits 0. The class
+  is recorded in `retros.jsonl`, so a second row-less window escalates as
+  `wired-failing`. A deliberate `BOUCLE_METRICS_ENABLED=false` never escalates:
+  the blackout is the operator's documented choice, not a defect;
 - a genuinely quiet window (no closed issues, no metrics rows) stays silent —
   inactivity is NOT a blackout.
 
@@ -1386,6 +1522,31 @@ measurement log never enters the consumer's history or triggers their CI, and
 fail-open throughout: a metrics write must never be what stops an issue
 reaching done.
 
+**Every loop run leaves a heartbeat.** The publish path is fail-open by design,
+so a collector that was never wired — or whose pushes always fail — used to
+leave nothing anywhere a machine step could see. Every loop-run stage
+(`dispatch`, `triage`, `worker`, `reviewer`, `e2e`, `merger`, `post-merge`,
+`catchup`, `automerge`, `doctor`, `retro`, through `bin/boucle-ci`) appends one
+`{"event":"heartbeat","timestamp":…,"source":…}` row to `metrics.jsonl` before
+it does its work, when metrics are enabled. The row carries **no issue data**:
+it is not a measurement, it proves the credential, the branch and the push path
+work independently of any issue reaching a terminal state. A failed heartbeat is
+loud (stderr + `::warning::`), never silent, and a disabled one keeps its
+explicit notice on every run — a documented switch nobody wired must not be
+quieter than a working one. Readers that aggregate per-issue rows MUST select
+on `issue`; `bin/skills-stats` drops them before counting and names a
+heartbeat-only branch, and the retro digest counts them separately so they can
+never mask a blackout.
+
+**`bin/doctor` reports the wiring, not only the switch.** The Day-0 check reads
+the branch through `boucle_metrics_liveness` and reports
+`BOUCLE_METRICS_ENABLED`, branch existence, the heartbeat count and the last-row
+age. It **fails** when metrics are enabled and the branch has never carried an
+issue row, **warns** when only heartbeats exist (the push path is alive, the
+terminal hook is not) and **warns** when the remote cannot be queried:
+"unverifiable" is never reported as "absent". Each state names its own fix;
+collapsing them into one message sends the human to the wrong place.
+
 **A publish that fails says so where the failure outlives the job.** Because
 the path is fail-open, a failed metrics write would otherwise leave only a
 stderr `WARN` in the log of an ephemeral runner. Every terminal transition
@@ -1397,9 +1558,13 @@ attached to the run summary. The last outcome is also mirrored to the
 `BOUCLE_METRICS_LAST_PUBLISH` CI variable, which — unlike the metrics branch —
 survives the one failure this exists to diagnose: a push that never succeeds.
 The retro digest reads those events and names the blackout cause instead of
-guessing: `unwired`, `wired-failing (reason: …)`, `wired-ok, rows lost` or
-`disabled`. Absence of a row is no longer the only signal, and absence can no
-longer be mistaken for the only cause.
+guessing: `unwired`, `wired-mid-window`, `wired-failing (reason: …)`,
+`wired-ok, rows lost` or `disabled`. Absence of a row is no longer the only
+signal, and absence can no longer be mistaken for the only cause. The
+`wired-mid-window` class is the one grace state: the hook exists at the synced
+engine tip, but every terminal in the window predates it. The stage watches
+one more window instead of paging a human for a defect already fixed in code;
+the run record carries the class, so a second row-less window escalates.
 
 **An empty skills list is not a finding on its own.** Each run also records
 `skills_evidence`, which says what the empty list is evidence *of*:
@@ -1866,12 +2031,32 @@ rather than bandaging another instance.
   it embeds a `<!-- boucle:recurring v=1 refs=N,M -->` marker (optional
   `## Recurring theme` section). Absent marker = not recurring.
 - **CI** applies the `boucle:recurring` label — a **context tag** that
-  survives state transitions (`set_boucle_label` preserves it).
+  survives state transitions (`set_boucle_label` preserves it). CI drops
+  a ref equal to the issue the marker is read for: a self-reference is
+  not a prior issue, and an all-self-reference marker flags nothing.
 - **Worker** receives the prior issues' summaries and diagonalizes toward
   the root cause.
 
 Invariants: non-blocking (never gates/defers), survives transitions,
 fail-open (absent marker is harmless).
+
+## Doctor trigger health
+
+On GitLab the webhook and every chained role transition authenticate with
+the pipeline trigger token (`BOUCLE_TRIGGER_TOKEN`). A deleted token
+silences the loop, so the doctor verifies it on every pass
+(`forge_trigger_token_status`, surfaced by `boucle_trigger_health`).
+
+- **Exact match** against the project's trigger listing is the only
+  proof of validity: it wins whenever the listing shows our token.
+- **The listing is per user.** GitLab displays a trigger token in full only
+  for the user who created it and shortens every other entry. Only a
+  listing with NO shortened entry can prove the token is missing.
+- **Otherwise the doctor probes the token itself** with a trigger request
+  for a ref that has no commit: HTTP 400 means the token is valid and
+  nothing was created, HTTP 404 means it is missing, anything else is
+  reported as unknown. Never conclude from a partly shortened listing.
+- GitHub has no separate trigger token: the check reports `skipped`.
 
 ## Base-control CI (pre-existing failure detection)
 

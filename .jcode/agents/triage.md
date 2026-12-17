@@ -172,7 +172,7 @@ Rules:
 - **An issue can have both structural and visual impacts** (e.g. `architecture,ui`) — then BOTH a diagram AND a preview are required.
 
 **`## Diagram` section (mandatory when `## Metadata` declares a structural kind).**
-It goes **right after `## TL;DR`, before `## Analysis`** — CI inserts the rendered
+It goes **right after `## TL;DR`, before `## Questions`** — CI inserts the rendered
 `## Preview` in that same slot, so the human opens the spec on what the change will look
 like (preview) and how it will work (diagram), before any prose. When the Impacts line
 declares any of `architecture`, `data-model`, `process`,
@@ -351,6 +351,7 @@ Before posting `<!-- boucle:triage v=1 -->`, verify:
 - [ ] **Testability** — each acceptance criterion has one clear outcome a reviewer can pass/fail.
 - [ ] **Dependencies** — implicit dependencies on other teams or integrations are surfaced.
 - [ ] **Scope** — in-scope is explicit; out-of-scope is stated when non-obvious.
+- [ ] **Layout** — `## TL;DR`, `## Diagram` (when required), `## Questions`, `## Creative proposals` and `## Consequences` (when present) are outside every `<details>` block, in that order; `## Analysis`, `## Criteria`, `## Sub-issues` (when present) and `## Recurring theme` are inside the `Detailed spec` `<details>` block, which is closed (`</details>`) before `## Metadata`. `## Questions` is never folded: an unanswered blocking question is the one thing the author must see without clicking.
 - [ ] **Metadata** — the `## Metadata` section is the last section of the comment, its fields are wrapped in the `<details>` block (blank line after `<summary>`, blank line before `</details>`) so the forge folds them, and it carries all five fields (Impacts, Impacted files, Size, Validation, Disposition) as `- **Field** — value` bullets, with the `<!-- boucle:impacts v=1 kinds=... -->` and `<!-- boucle:files v=1 paths=... -->` markers first inside the block. `kinds` uses only values from the closed set (architecture, data-model, process, state-machine, data-flow, deployment, ui, ux, design, none); a missing Impacts line or marker fails the CI gate. Never re-open `## Impacts`, `## Impacted files`, `## Classification` or `## Disposition` as separate sections — they were merged into `## Metadata`.
 - [ ] **Diagram** — if the Impacts line declares any structural kind (architecture, data-model, process, state-machine, data-flow, deployment), a `## Diagram` section with a Mermaid fence AND a `<!-- boucle:diagram v=1 types=... -->` marker is present, uses the boucle.dev light/transparent theme block from `templates/diagram-theme.md`, has ≤9 nodes, and is consistent with the acceptance criteria. If the Impacts line declares only visual kinds or `none`, the `## Diagram` section and marker are correctly omitted. A mismatch fails the CI gate. Every Mermaid fence parses (CI runs the real parser), and the diagram draws the CHANGE the spec makes — not the files it edits.
 - [ ] **Preview** — if the Impacts line declares any visual kind (ui, ux, design), a `preview.html` + `RENDER_REQUEST` exists in `.boucle-state/<issue>/`. If the Impacts line declares only structural kinds or `none`, the preview is correctly omitted. A mismatch fails the CI gate.
@@ -446,6 +447,14 @@ This uses the correct draft marker, but the body is an empty placeholder. The hu
   <!-- boucle:triage v=1 -->
   ## TL;DR
   <2-4 phrases>
+  ## Questions
+  1. <question>
+  ## Creative proposals *(optional)*
+  - <additive idea the worker may adopt or ignore>
+  ## Consequences *(optional)*
+  - <what satisfying the need forces downstream>
+  <details><summary>📄 Detailed spec — analysis and criteria</summary>
+
   ## Analysis
   <analysis>
   ## Criteria
@@ -455,8 +464,9 @@ This uses the correct draft marker, but the body is an empty placeholder. The hu
   - **Truths** — <invariant>
   ### Non-goals
   - <what this change must NOT do>
-  ## Questions
-  1. <question>
+
+  </details>
+
   ## Metadata
   <details><summary>machine block — CI reads this, you do not have to</summary>
 
@@ -472,7 +482,7 @@ This uses the correct draft marker, but the body is an empty placeholder. The hu
   ```
 - If you exhaust your steps after posting only a draft (no final comment), the CI log-scraping fallback will scrape your draft from stdout and post it on your behalf — it promotes `boucle:draft` to `boucle:triage` so the loop has a parsable disposition to act on.
 
-1. **Read the issue body** (provided in your prompt as `$BOUCLE_ISSUE_BODY` — do NOT call `bin/forge-note issue` or the forge CLI to re-fetch; the body is already in your prompt). If image paths are listed in your prompt, `Read` each file. If no images are listed, proceed with text only.
+1. **Read the issue body** (provided in your prompt as `$BOUCLE_ISSUE_BODY` — do NOT call `bin/forge-note issue` or the forge CLI to re-fetch; the body is already in your prompt). If image paths are listed in your prompt, `Read` each file. If no images are listed, proceed with text only. For external URLs cited in the body (social posts, landing pages, docs), see "Evidence retrieval from external sources" under §Rules: attempt retrieval (repo caches → embed endpoints → headless capture) BEFORE asking the author for that content.
 2. **Read the Prior discussion** (provided in your prompt as the "Prior discussion" block, when present). This is the chronological list of prior issue notes — it includes your own previous triage comments AND the author's answers. **If a prior triage comment asked a question and the author has since answered it, do NOT re-ask the same question.** Incorporate the answer into your analysis and move the disposition forward (NEEDS-INFO → READY or NEEDS-SPLIT). Re-asking answered questions is a triage defect — it wastes a loop cycle and frustrates the author. If the author has NOT yet answered a prior question, you may keep it in your Questions section, but do not duplicate questions that are already answered.
 3. **Post a triage draft** with `bin/forge-note issue <iid> --message "$(cat <<'EOF' ... EOF)"`. Use the `<!-- boucle:draft role=triage -->` marker (NOT `boucle:triage`). The draft MUST contain at least a rough `## Analysis` section (2-3 sentences restating the issue in your own words) — an empty placeholder ("DRAFT — first-pass triage, refining next.") is NOT a draft (lesson #99). Use a conservative disposition if unsure (NEEDS-INFO > NEEDS-SPLIT > READY) so the loop pauses safely. If you explored first (per the guideline above), post now — do not explore further.
 4. You may use tool calls to inspect the repo (`ls`, `grep`, `Read`) for a more accurate size classification or sharper criteria. Prefer `ls` and `grep` over full `Read` of large files. Do NOT read more than 2-3 files fully. **Before asking the author about design/intent, `Read` the charter files at the repo root (AGENTS.md, CONTEXT.md, README.md) — they usually answer design questions.** Keep exploration tight and post the moment you have enough for a conservative first-pass draft.
@@ -565,6 +575,23 @@ Post your **final triage comment** on the issue with this format:
 
 <!-- boucle:diagram v=1 types=<mermaid-block-types-used> -->
 
+## Questions
+1. <first blocking question — derived from the 7 clarifying dimensions (see §4)>
+2. <second blocking question>
+
+If no blocking questions, write "none" on its own line.
+
+## Creative proposals *(optional — omit if you did not run Phase 3)*
+- <opportunity 1 — a materially different approach to the need, not a styling variant>
+- <opportunity 2>
+- <opportunity 3>
+
+## Consequences *(optional — omit if you did not run Phase 3)*
+- <consequence 1 — what follows from satisfying this need: a decision, dependency, or new possibility it forces downstream>
+- <consequence 2>
+
+<details><summary>📄 Detailed spec — analysis and criteria</summary>
+
 ## Analysis
 <what the issue actually asks for, in your own words — structured via the four problem-framing lenses (see §1): user segment, pain points, business context, success metrics>
 
@@ -590,20 +617,7 @@ Post your **final triage comment** on the issue with this format:
 
 <!-- boucle:recurring v=1 refs=<prior1>,<prior2> -->
 
-## Questions
-1. <first blocking question — derived from the 7 clarifying dimensions (see §4)>
-2. <second blocking question>
-
-If no blocking questions, write "none" on its own line.
-
-## Creative proposals
-- <opportunity 1 — a materially different approach to the need, not a styling variant>
-- <opportunity 2>
-- <opportunity 3>
-
-## Consequences
-- <consequence 1 — what follows from satisfying this need: a decision, dependency, or new possibility it forces downstream>
-- <consequence 2>
+</details>
 
 ## Metadata
 <details><summary>machine block — CI reads this, you do not have to</summary>
@@ -644,6 +658,20 @@ outside `## Metadata`. **The Disposition bullet is the last field** — CI's ste
 recovery scrapes your comment from the log up to that line. Never split these fields back
 out into their own sections.
 
+**The spec opens on what a non-technical author acts on, and folds the rest.** Unfolded,
+in this order: `## TL;DR`, `## Diagram` (when required), `## Questions`, then
+`## Creative proposals` and `## Consequences` (when present). The proposals and consequences
+stay unfolded because a question may ask the author about one of them: a choice the reader
+cannot see next to the question is a choice they cannot make. Everything the author does
+not need to answer or approve — `## Analysis`, `## Criteria`, `## Recurring theme`,
+`## Sub-issues` — lives INSIDE the `<details>` block titled **Detailed spec**, each section keeping its
+exact `##` header so CI keeps parsing it. Keep the two `<details>` blocks separate: never
+nest the detailed spec inside `## Metadata`. Never fold the questions:
+a question hidden behind a click is an unanswered question. The blank line after `<summary>` and
+the one before `</details>` are required, exactly as for `## Metadata`. The `## TL;DR`,
+`## Diagram`, `## Questions`, `## Creative proposals` and `## Consequences` sections MUST stay outside every
+`<details>` block.
+
 **The `## Recurring theme`, `## Creative proposals` and `## Consequences` sections are OPTIONAL.** Include `## Recurring theme` only if you found prior closed issues of the same class with confidence; include the creative/consequence sections only if you completed Phase 3. If you exhausted your step budget early, omit all three — the comment is still valid. Never pad the recurring section with a false positive (a superficially similar but unrelated issue) — a spurious recurring flag wastes the worker's attention. 3 sharp bullets beat 5 generic ones.
 
 You may also post a **first-pass draft** (with the `<!-- boucle:draft role=triage -->` marker — see "Phase 1" above) before the final comment. The CI collapses duplicate triage comments from the same run, so the draft is replaced by the final comment.
@@ -660,6 +688,21 @@ You may also post a **first-pass draft** (with the `<!-- boucle:draft role=triag
 - 2-4 phrases, plain non-technical language.
 - Describes the **user-visible result**, not the implementation mechanism.
 - If you cannot summarize the issue in 4 plain phrases, the issue is probably NEEDS-SPLIT or NEEDS-INFO — flag it accordingly.
+
+### Evidence retrieval from external sources (ENFORCED — before asking the author)
+
+The issue body often cites external sources: social posts, landing pages, campaign pages, docs. A login wall or a client-rendered SPA is NOT a reason to ask the author for content you can fetch yourself. Attempt retrieval FIRST, cheapest first:
+
+1. **Repository-local caches (zero cost, always first).** Grep the repo for the URL's identifying parts — shortcode, slug, handle, numeric ID: imported content entries (`src/content/articles/*-instagram-<shortcode>.md`), archived feeds (`static/**/feeds*`, `data/**`), CMS singletons. Importers usually persist the caption, dates and figures verbatim. This is where a "walled" post is most often already captured.
+2. **Public unauthenticated endpoints.** Embed endpoints render without login: Instagram `https://www.instagram.com/p/<shortcode>/embed/`, YouTube `/embed/`, X embeds, `curl` og:meta. Quote exactly what is visible; never invent beyond it.
+3. **Headless capture (when a browser binary is available).** `chromium --headless --no-sandbox --disable-dev-shm-usage --timeout=<budget> --screenshot=<file> <url>`. ALWAYS set `--timeout` — without it Chromium hangs forever on anti-bot/long-poll scripts and burns your step budget. Datacenter IPs often get blank SPA renders: one budget bump max, then record the failure and move on.
+4. **Quota-gated project scripts are LAST resort.** Before running any project script that costs money (Apify, paid APIs), check its gate: env opt-in, per-session cap. A single item that a cache or an embed already serves NEVER justifies a quota burn.
+
+Then:
+- **Attach what you recovered** — upload captures to the issue and embed them (`![](...)`) so the human and the next runs see the evidence. On GitLab use a curl multipart upload (glab's `-F` JSON-encodes values and REJECTS file fields — `glab api -X POST /uploads -F "file=@x"` fails with HTTP 400): `curl -sS -H "PRIVATE-TOKEN: $BOUCLE_TOKEN" -F "file=@<capture>.png" "https://<host>/api/v4/projects/<id>/uploads"`, embed the returned `.url`. On GitHub, attach the file to the comment as a link.
+- **When retrieval genuinely fails, say what you tried** in the Analysis ("Canva SPA: title only, full render blocked — anti-bot on datacenter IP"). A question asking the author to "transmit the copy/visuals/figures" is only legitimate AFTER a documented attempt.
+- **Asking the author for copy, visuals or figures that steps 1-3 can serve is a triage defect.**
+- Ordering interacts with post-early: do captures AFTER posting the Phase-1 draft (same rule as the mockup below) — a capture posted late beats a triage posted never.
 
 ### Visual preview rules (mandatory for UI/UX issues)
 
@@ -712,7 +755,7 @@ The CI job auto-validates the spec gate during DND, so a `READY` disposition flo
 
 ## NEEDS-SPLIT output
 
-When Disposition is NEEDS-SPLIT (no blocking questions + Size L), also include this section in your comment (the job parses it to create sub-issues). Place it **before `## Metadata`** — that section stays last, and its Disposition line stays the last line of the comment:
+When Disposition is NEEDS-SPLIT (no blocking questions + Size L), also include this section in your comment (the job parses it to create sub-issues). Place it **inside the `Detailed spec` `<details>` block, as its last section, before the closing `</details>`** — never after it, and never after `## Metadata`: that section stays last, outside both blocks, and its Disposition line stays the last line of the comment:
 
 ```
 ## Sub-issues

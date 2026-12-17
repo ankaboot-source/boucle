@@ -206,12 +206,60 @@ boucle_ci_reviewer() {
       fi
     fi
     if [ -n "$MERGED_MR_STATE" ]; then
-      echo "boucle: a merged MR exists for issue #$BOUCLE_ISSUE — transitioning to boucle:done"
-      set_boucle_label "$BOUCLE_ISSUE" "boucle:done" "boucle::status::done"
-      close_issue "$BOUCLE_ISSUE"
-      forge_issue_note "$BOUCLE_ISSUE" "✅ Reviewer: no open $(forge_mr_term) found, but a merged $(forge_mr_term) exists for this issue. Marked boucle:done and closed."
-      # Refresh the board — the issue moved to done/closed (lesson #97).
+      # A merged MR proves the code LANDED — not that the issue's scope is
+      # COMPLETE. boucle:done + close is the e2e gate's decision (e2e.sh, PASS
+      # branch), reached through post-merge. Deciding it here bypasses all
+      # three coverage gates the loop normally requires: the reviewer agent's
+      # per-criterion verdict, the mechanical obligations gate below (every
+      # `- O<n>` of the triage's `## Deliverables` must be adjudicated, and a
+      # PASS that skips one is overridden), and e2e's criterion-by-criterion
+      # check on production. Observed on a consumer: a 7-objective issue was
+      # closed right after objective 2 merged, silently dropping the 5
+      # remaining ones — the issue's own preceding note listed what was left.
+      # A label gate does NOT fix this: the issue was at boucle:review, the
+      # very label the closed-not-merged branch below treats as sufficient.
+      #
+      # So route to the gate that can decide instead of deciding. This is the
+      # convention everywhere else the same situation arises — doctor.sh
+      # ("chain to post-merge for deploy + e2e verification — do NOT close +
+      # boucle:done directly"), merger.sh (twice) and catchup.sh. The reviewer
+      # was the sole outlier.
+      #
+      # The loop-break that motivated the original close (issue #34: a bare
+      # `exit 1` pins the issue at boucle:review and the doctor re-triggers the
+      # reviewer every 5 min) is preserved — boucle:merging is outside the
+      # doctor's stuck-working/review scan, and its stuck-merging scan recovers
+      # the issue if post-merge never runs. The chain is terminal, not cyclic:
+      # e2e PASS closes, e2e FAIL opens a follow-up issue and closes, e2e
+      # UNCERTAIN escalates.
+      #
+      # On GitLab the merged MR comes from the "merged" lookup; on GitHub a
+      # merged PR reports state=closed and is detected via .merged_at above, so
+      # its iid is in CLOSED_MR_IID. Resolve once for both backends.
+      SETTLED_MR_IID="${MERGED_MR_IID:-$CLOSED_MR_IID}"
+      echo "boucle: a merged MR exists for issue #$BOUCLE_ISSUE — chaining to post-merge for e2e verification (a merged MR is not a scope check, NOT closing)"
+      # Note BEFORE the label — never a muted state change (lesson #59).
+      if ! forge_issue_note "$BOUCLE_ISSUE" "ℹ️ Reviewer: no open $(forge_mr_term) found, but $(forge_mr_ref "$SETTLED_MR_IID") is merged. A merged $(forge_mr_term) proves the code landed, not that this issue's scope is complete — resuming the loop at post-merge so deploy + e2e verify the acceptance criteria before anything is closed.$(job_link)"; then
+        echo "FAIL: recovery note could not be posted on issue #$BOUCLE_ISSUE — NOT changing state (retry instead of muting)." >&2
+        exit 1
+      fi
+      set_boucle_label "$BOUCLE_ISSUE" "boucle:merging" "boucle::status::bot"
+      if chain_to_role "$BOUCLE_ISSUE" "post-merge"; then
+        # Refresh the board — the issue moved off boucle:review (lesson #97).
+        boucle_board_upsert || true
+        exit 0
+      fi
+      # The chain could not be triggered: escalate rather than leave the issue
+      # at boucle:merging with nothing running, and rather than fall back to
+      # the unverified done this branch used to assert. Note first, label
+      # second (lesson #59).
+      if ! forge_issue_note "$BOUCLE_ISSUE" "⚠️ Reviewer: $(forge_mr_ref "$SETTLED_MR_IID") is merged, but the post-merge chain could not be triggered — so the acceptance criteria were never verified in production. Human decision needed: confirm the scope is complete and close, or reopen the remaining objectives.$(job_link)"; then
+        echo "FAIL: escalation note could not be posted on issue #$BOUCLE_ISSUE — NOT escalating to boucle:human (retry instead of muting)." >&2
+        exit 1
+      fi
+      set_boucle_label "$BOUCLE_ISSUE" "boucle:human" "boucle::status::human"
       boucle_board_upsert || true
+      exit 1
     elif [ -n "$CLOSED_MR_STATE" ]; then
       # Closed WITHOUT a merge is ambiguous: it may be (a) the human
       # closed the MR mid-review (issue pinned at boucle:review — closing
