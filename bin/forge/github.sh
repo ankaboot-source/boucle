@@ -233,6 +233,30 @@ forge_issue_count_by_label() {
   echo "$data" | jq 'length' 2> /dev/null || echo 0
 }
 
+# ── Member listing (onboarding, #339) ─────────────────────────────────────
+
+# forge_member_list — repository collaborators, including outside
+# collaborators. Prints one TSV line per collaborator: numeric id, login,
+# display name, access level (integer). GitHub exposes no per-collaborator
+# state (every collaborator is active); the access level is derived from the
+# .permissions booleans: admin/maintain → 40, push → 30, pull → 20, otherwise
+# 10. Best-effort like the other list helpers: an API failure prints nothing.
+forge_member_list() {
+  local out
+  out=$(_gh_api "/repos/$BOUCLE_PROJECT_ID/collaborators?affiliation=all&per_page=100") || return 0
+  [ -n "$out" ] || return 0
+  printf '%s\n' "$out" | jq -r '
+    .[] | select((.login // "") != "")
+    | [(.id // 0), .login, (.name // ""),
+       (if (.permissions.admin // false) then 40
+        elif (.permissions.maintain // false) then 40
+        elif (.permissions.push // false) then 30
+        elif (.permissions.pull // false) then 20
+        else 10 end)]
+    | @tsv
+  ' 2> /dev/null || true
+}
+
 # ── Issue update ──────────────────────────────────────────────────────────
 
 forge_issue_update() {
