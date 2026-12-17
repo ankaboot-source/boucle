@@ -257,6 +257,24 @@ _onboarding_body() {
   printf '%s\n\n%s\n\n%s' "$body" "$doc_section" "$marker"
 }
 
+# _onboarding_verify_assignment <iid> <login> — say loudly when the welcome
+# issue does not show <login> among its assignees. The assignment is what
+# makes the forge send its "assigned to you" email, and forge_issue_assign
+# returns 0 unconditionally, so without this check a failed assignment loses
+# the notification in silence. An unreadable assignee list is NOT a failure:
+# nothing is printed when the answer cannot be checked.
+_onboarding_verify_assignment() {
+  local iid="$1" login="$2" want list
+  declare -F forge_issue_get > /dev/null 2>&1 || return 0
+  want=$(_onboarding_lc "$login")
+  list=$(forge_issue_get "$iid" 2> /dev/null \
+    | jq -r '(.assignees // [])[] | (.username // .login // "")' 2> /dev/null || true)
+  [ -n "$list" ] || return 0
+  if ! printf '%s\n' "$list" | grep -qixF -- "$want"; then
+    echo "WARN: onboarding: welcome issue #$iid for @$login is not assigned to them — the forge notification email was not sent; assign the issue by hand" >&2
+  fi
+}
+
 # _onboarding_backfill — BOUCLE_ONBOARD_USERS as a newline list of lowercase
 # logins, one per line, empty entries dropped (whitespace around entries is
 # tolerated: "alice, bob").
@@ -389,7 +407,12 @@ boucle_onboarding_run() {
     [ -n "$login" ] || continue
     row=$(printf '%s\n' "$members" | awk -F'\t' -v login="$login" 'tolower($2) == tolower(login) { print; exit }')
     m_id=$(printf '%s' "$row" | cut -f1)
+    # The title follows the tutorial language; the issue list is the first
+    # thing the newcomer reads, in the forge's own notification email.
     title="Welcome to $project_name, @$login"
+    if [ "$lang" = "fr" ]; then
+      title="Bienvenue dans $project_name, @$login"
+    fi
     body=$(_onboarding_body "$login" "$project_name" "$lang")
     iid=$(forge_issue_create "$title" "$body" 2> /dev/null || echo "")
     if [ -z "$iid" ]; then
@@ -405,6 +428,7 @@ boucle_onboarding_run() {
     if ! forge_issue_assign "$iid" "$assignee"; then
       echo "onboarding: WARN — welcome issue #$iid created but could not be assigned to @$login" >&2
     fi
+    _onboarding_verify_assignment "$iid" "$login"
     echo "onboarding: welcome issue #$iid for @$login"
     key=$(_onboarding_lc "$login")
     if ! _onboarding_contains "$recorded" "$key"; then
