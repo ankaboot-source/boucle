@@ -3433,10 +3433,16 @@ parse_files_marker() {
 }
 
 # ── Recurring-theme marker parsing (non-blocking semantic link) ───────
-# parse_recurring_marker <notes_json> — extract the refs from the newest
-# `<!-- boucle:recurring v=1 refs=N,M -->` marker. Mirrors parse_files_marker.
+# parse_recurring_marker <notes_json> [self_iid] — extract the refs from the
+# newest `<!-- boucle:recurring v=1 refs=N,M -->` marker. Mirrors
+# parse_files_marker.
+#
+# self_iid (optional): the issue the marker is read for. Recurring means a
+# PRIOR issue of the same class, so a ref equal to the issue itself is a
+# self-reference and is dropped — otherwise an issue whose triage named
+# itself is flagged recurring (context tag + worker nudge) for nothing.
 parse_recurring_marker() {
-  local notes_json="$1"
+  local notes_json="$1" self_iid="${2:-}"
   [ -n "$notes_json" ] || return 0
   local marker_body
   marker_body=$(printf '%s' "$notes_json" \
@@ -3447,6 +3453,9 @@ parse_recurring_marker() {
   refs=$(printf '%s' "$marker_body" \
     | grep -oE 'refs=[0-9,]+' | head -1 | cut -d= -f2)
   refs=$(printf '%s' "$refs" | grep -oE '[0-9]+' | paste -sd, -)
+  if [ -n "$self_iid" ] && [ -n "$refs" ]; then
+    refs=$(printf '%s\n' "$refs" | tr ',' '\n' | grep -vxF "$self_iid" | paste -sd, -)
+  fi
   printf '%s' "$refs"
 }
 

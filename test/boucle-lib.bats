@@ -1823,6 +1823,33 @@ extract_notify() {
   assert_output "42,67"
 }
 
+@test "parse_recurring_marker drops the issue's own iid from the refs" {
+  # Recurring means a PRIOR issue of the same class. A marker that names the
+  # issue it is posted on is a self-reference: it must not flag the issue as
+  # recurring.
+  run bash -c '
+    BOUCLE_FORGE_HOST=h CI_PROJECT_ID=1
+    forge_issue_get() { :; }
+    source lib/boucle.sh
+    notes='"'"'[{"id":1,"created_at":"2026-01-01T00:00:00Z","body":"<!-- boucle:recurring v=1 refs=42,415 -->"}]'"'"'
+    parse_recurring_marker "$notes" 415
+  '
+  assert_success
+  assert_output "42"
+}
+
+@test "parse_recurring_marker returns empty when the only ref is the issue itself" {
+  run bash -c '
+    BOUCLE_FORGE_HOST=h CI_PROJECT_ID=1
+    forge_issue_get() { :; }
+    source lib/boucle.sh
+    notes='"'"'[{"id":1,"created_at":"2026-01-01T00:00:00Z","body":"<!-- boucle:recurring v=1 refs=415 -->"}]'"'"'
+    parse_recurring_marker "$notes" 415
+  '
+  assert_success
+  assert_output ""
+}
+
 @test "parse_recurring_marker returns empty when no marker note exists" {
   run bash -c '
     BOUCLE_FORGE_HOST=h CI_PROJECT_ID=1
