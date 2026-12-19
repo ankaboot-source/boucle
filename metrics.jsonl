@@ -563,3 +563,4 @@ x
 {"schema":1,"timestamp":"2026-12-19T21:09:43Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"catchup"}
 {"schema":1,"timestamp":"2026-12-19T21:09:47Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"dispatch"}
 {"schema":1,"timestamp":"2026-12-19T21:09:50Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"doctor-opportunistic"}
+{"schema":1,"timestamp":"2026-12-19T21:10:04Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"catchup"}
