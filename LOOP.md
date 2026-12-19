@@ -61,7 +61,11 @@ human in the loop at decision points (spec validation, MR approval).
   use at `boucle:review`); it adds no new security surface (same
   issue-author / maintainer amendment mechanism as `boucle:spec-review`
   and `boucle:human`). Concurrency is serialized by
-  `resource_group: boucle-issue-$BOUCLE_ISSUE`. See issue #2.
+  `resource_group: boucle-issue-$BOUCLE_ISSUE`. MR notes re-trigger the
+  worker only on a **loop-owned** issue — one carrying a `boucle:` label:
+  the `boucle/<iid>` branch prefix is a naming convention, not ownership,
+  and the consumer charter mandates it for interactive harness MRs too,
+  so a note on an unlabelled issue's MR is a no-op. See issue #2.
 - **Comment on an escalated issue** — a human comment on an issue at
   `boucle:human` re-queues the worker ONLY when a worker run left a durable
   trace: an MR on `boucle/<iid>[-slug]` in any state, that remote branch, or
@@ -598,6 +602,17 @@ schedule — the engine cannot read a schedule's cron expression. A consumer
 that already runs an operational schedule MAY reuse it: the doctor is
 fingerprint-optimized and skips a sweep when the board has not moved.
 
+**The doctor does not depend on your stage layout.** Its declaration carries
+`needs: []`, so it is a DAG root and MUST start as soon as a schedule pipeline
+is created, regardless of any job in an earlier stage. Do **NOT** assume the
+engine's control plane is gated behind your own jobs: a consumer job that
+fails without `allow_failure: true` would otherwise leave `doctor` in
+`created` forever, silently freezing the self-update, orphan recovery and
+diagnostics (the pipeline's overall status does not read `failed`, so nothing
+alerts). When you add stages before `verify`, the doctor still runs; if you
+need a consumer job to *block* an engine job, express it with an explicit
+`needs:` edge, never with stage ordering.
+
 ## CI/CD variables
 
 Complete reference of all boucle CI/CD variables (set as repo secrets/variables). Defaults shown; override per-consumer. `bin/setup` seeds defaults where possible (e.g. `BOUCLE_DND_TZ` from the installing machine's timezone, fallback model variables).
@@ -617,7 +632,7 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_METRICS_ENABLED` | `true` | Publish one measurement row per issue to the metrics branch at the terminal transition, plus one `event=heartbeat` liveness row per loop run. **On by default, opt-out**: only `false` / `0` / `no` / `off` (any case) disable it; any other value leaves it on, so a well-meant `=1` cannot silently switch it off. Disabling is logged, never silent. Scope is the branch write alone — `health.jsonl` keeps being written locally either way, because `bin/health` and the escalation diagnostic depend on it. |
 | `BOUCLE_METRICS_BRANCH` | `boucle/metrics` | Orphan branch holding the append-only measurement log. Shares no history with the consumer's code. |
 | `BOUCLE_METRICS_FILE` | `metrics.jsonl` | File on that branch: one JSON object per issue, plus `event=heartbeat` liveness rows with no issue data. |
-| `BOUCLE_METRICS_RAW_DIR` | `raw` | Directory on that branch holding `<issue>.jsonl` — the raw per-run health lines the summary row is computed from, pushed as they are written so they outlive the ephemeral job that produced them. |
+| `BOUCLE_METRICS_RAW_DIR` | `raw` | Directory on that branch holding `<issue>.jsonl` — the raw per-run health lines the summary row is computed from, pushed as they are written so they outlive the ephemeral job that produced them. ALWAYS compute a terminal summary row from the UNION of this durable log and the job-local `health.jsonl`, counting exact-duplicate lines once. A terminal job that runs without the state cache MUST NOT publish a `runs=0` row for a run this log proves happened. |
 | `BOUCLE_METRICS_SYNC` | `true` | Push each health line to the branch as it is appended. Opt-out, same falsy spellings as `BOUCLE_METRICS_ENABLED`. Turning it off costs a network round-trip per agent run and gives up the summary row for any issue whose terminal label is applied by a different job than the one that did the work — which is most of them. |
 | `BOUCLE_PROFILE` | *(empty)* | Install profile: `site` (a static site boucle builds and deploys), `infra` (a non-site repo: external deploy, diff review, command-mode e2e, neutral build — see [Non-site consumer (infra)](#non-site-consumer-infra)), or `auto` (defer the decision to the first triaged issue, #186 — see [First-issue profile determination](#first-issue-profile-determination-186)). Set by `bin/setup --profile ...` (written into the root shim as an explicit variable); an empty value is treated as `auto`. An explicit `site`/`infra` permanently suppresses the first-issue determination. |
 | `BOUCLE_DEPLOY_MODE` | `self` | Deploy mode: `self` (boucle runs `BOUCLE_DEPLOY_CMD`) or `external` (consumer's own CI/CD deploys). A repo that publishes nothing MUST use `external` — see [Non-static-site consumers](#non-static-site-consumers). |
@@ -711,6 +726,12 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_NOTIFY_URL` | *(empty)* | Send-only webhook for human gates and escalations. Empty = disabled. Set as a **masked** variable. |
 | `BOUCLE_NOTIFY_FORMAT` | `slack` | Payload envelope: `slack` (also Discord via a `/slack` endpoint), `ntfy`, `telegram`, `raw`. |
 | `BOUCLE_NOTIFY_EVENTS` | `spec-review,approval,human,blocked` | Which transitions fire a notification. |
+| `BOUCLE_ONBOARD_ENABLED` | `false` | New-member onboarding master switch: `true` sends a welcome issue to each human member added at Developer level or above. Off = one log line per doctor pass, no API call. See §New-member onboarding. |
+| `BOUCLE_ONBOARD_LANG` | `en` | `en` or `fr`: language of the tutorial, of the documentation section and of the issue title. Any other value falls back to `en` with a `WARN`. |
+| `BOUCLE_ONBOARD_DOC` | `README.md` | Project documentation file, read on the default branch; the welcome issue links to it and quotes its beginning. A missing file produces a not-found sentence, never a failure. |
+| `BOUCLE_ONBOARD_EXCERPT_LINES` | `40` | Number of lines quoted from `BOUCLE_ONBOARD_DOC`. Clamped to `1..200`, and to 4000 bytes (cut at a line boundary). A non-numeric value falls back to the default. |
+| `BOUCLE_ONBOARD_USERS` | *(empty)* | Comma-separated logins to onboard once although they are already members (`BOUCLE_ONBOARD_USERS=fatme,samia`). Ignored once each login is recorded. |
+| `BOUCLE_ONBOARDED` | *(auto-managed)* | Logins already onboarded (`v1:login,login`), written by the doctor and read back after each write. An empty value means "never run": the next pass records the current members as the baseline and sends nothing. Do not set by hand. |
 | `BOUCLE_MAX_NOTE_CHARS` | `1500` | Per-note cap when a note thread is injected into a prompt. Every note survives — only its tail is elided. `0` disables trimming (escape hatch). |
 | `BOUCLE_MAX_PROMPT_CHARS` | `0` | Thread-level ceiling on the **assembled** prompt. `0` = disabled. See §Prompt budget. |
 | `BOUCLE_PROMPT_WARN_CHARS` | `0` | Log a warning above this assembled size without altering the prompt. `0` = never warn. |
@@ -842,6 +863,71 @@ nothing about it is special-cased downstream. See
   `BOUCLE_MAX_PARALLEL_ISSUES` like any other.
 - **A malformed template is skipped with a warning**, never fatal, and never
   blocks the other templates.
+
+## New-member onboarding
+
+A person added to the project receives nothing that says the project runs
+boucle, how to hand work to the loop, or which document to read first.
+Opt in with `BOUCLE_ONBOARD_ENABLED=true`: each human member added at
+Developer level or above receives ONE welcome issue, assigned to them, so
+the forge sends its own "assigned to you" email.
+
+**Detection is a poll.** Neither forge delivers a member event to a
+project webhook, so the doctor lists the project members on every pass —
+BEFORE the board-fingerprint short-circuit, because a new member moves no
+issue label. Cost when enabled: one member-list call and one variable read
+per pass.
+
+```mermaid
+flowchart TD
+    A["Doctor pass"] --> B{"BOUCLE_ONBOARD_ENABLED?"}
+    B -- off --> Z["One log line, no API call"]
+    B -- on --> C["List members at Developer level or above, minus the bot"]
+    C --> D{"BOUCLE_ONBOARDED state"}
+    D -- empty --> E["Record current members as baseline, send nothing"]
+    D -- recorded --> F["Newcomers: members absent from the state"]
+    E --> G
+    F --> G{"Backfill logins in BOUCLE_ONBOARD_USERS"}
+    G -- yes --> H["Add each once"]
+    G -- no --> I
+    H --> I["Create one welcome issue per newcomer"]
+    I --> J["Assign it to the newcomer"]
+    J --> K["Forge sends its assignment email"]
+    K --> L["Write the state, read it back"]
+    L -- differs --> M["WARN: may be sent again"]
+```
+
+- **Who is onboarded.** Human, active members whose access level is
+  Developer (30) or above, other than the bot account. Members inherited
+  from a parent group count. Guests and Reporters never are.
+- **What they receive.** An issue titled `Welcome to <project>, @<login>`
+  (French with `BOUCLE_ONBOARD_LANG=fr`). Its body is the tutorial of
+  `lib/onboarding/tutorial.<lang>.md`, then a section linking to
+  `BOUCLE_ONBOARD_DOC` on the default branch and quoting its first lines.
+  The tutorial covers handing an issue over, approving a spec with 👍,
+  what an assignment back means, never editing a `boucle:` label and never
+  merging one's own MR.
+- **Consumer text wins.** An `ONBOARDING.md` at the repository root replaces
+  the engine tutorial; it is used as written, so it MUST keep the
+  `{{LOGIN}}`, `{{PROJECT_NAME}}`, `{{BOARD_URL}}` and `{{LOOP_DOC_URL}}`
+  placeholders. `bin/update` never touches this file.
+- **No label, on purpose.** The welcome issue carries no `boucle:` label and
+  only a trailing `<!-- boucle:onboard v=1 user=<login> -->` marker. An
+  unlabelled issue is outside the loop, so a newcomer's reply on it can never
+  trigger triage or a worker.
+- **Once per member.** Onboarded logins are recorded in the forge variable
+  `BOUCLE_ONBOARDED`. The first pass on a project records the current
+  members as a baseline and sends nothing: an existing team is never
+  welcomed retroactively. To onboard members who are already present, list
+  their logins in `BOUCLE_ONBOARD_USERS`; each is onboarded once.
+- **Fail-open.** A failed member listing, issue creation or state write
+  logs a `WARN` and never fails the doctor pass. The state is read back
+  after each write: when the bot token cannot write forge variables, a
+  `WARN` says the welcome issue may be created again on the next pass.
+
+On GitHub the workflow maps these variables into the job environment
+(`BOUCLE_ONBOARD_*` in `.github/workflows/boucle.yml`); on GitLab project
+CI/CD variables reach every job directly.
 
 ## Bot-PR auto-merge
 
@@ -1017,7 +1103,31 @@ its own completeness** before it renders:
   row". A heartbeat is liveness evidence, never a measurement: it is excluded
   from every issue-row count, from the coverage reconciliation and from the
   per-issue list;
-- a window with **closed issues and ZERO metrics rows** renders
+- the coverage denominator is **delivery issues only**. A closed issue whose
+  labels include any of `boucle:report`, `boucle:retro` or `boucle:board` is
+  **bookkeeping**: the loop's own report/blackout/board machinery closed it and
+  no collector row can exist for it (nothing was dispatched). Bookkeeping is
+  excluded from the denominator and reported on its own
+  `bookkeeping: N of M closed issue(s) excluded from coverage` line. Both forge
+  payloads are normalised — GitHub label objects and GitLab label strings match
+  the same names. `metrics_coverage: X/Y` therefore reads X usable rows / Y
+  delivery issues: a window whose only closed issue is a `boucle:report`
+  renders `0/0`, not `0/1`;
+- a row is **usable** only when it carries run facts. A coverage row
+  (`coverage: no-data`) and a present-but-degenerate **shell** row (`runs = 0`
+  or a `no_runs` telemetry gap) are the gap, never a measurement. A shell row
+  is counted on the coverage line as `shell rows: N (not counted)` and never
+  covers a delivery — a hollow row MUST NEVER read healthier than a missing
+  one;
+- a **partial** collapse — some delivery issues without a usable row — prints a
+  `coverage_warning: N of M delivery issue(s) lack a usable metrics row: #…
+  ; K shell row(s) present but not counted` line, with per-window renumbered
+  ids (never a raw consumer IID). The line deliberately does NOT reuse the
+  `WARNING: metrics` prefix and never says "blackout": that prefix and word
+  belong exclusively to the total-evidence banner below, so a grep for either
+  cannot false-positive on a partial window. A total collapse prints the banner
+  instead and the partial line is suppressed there;
+- a window with **delivery issues and ZERO metrics rows** renders
   `WARNING: metrics blackout — 0 metrics rows for N closed issue(s) in
   window; the retro evidence layer is missing`. The banner is
   machine-greppable **verbatim**: a hollow digest MUST never look like a quiet
@@ -1037,7 +1147,7 @@ its own completeness** before it renders:
   consumer whose metrics **push** fails on every run — leaving no branch to
   fetch — is still classified `wired-failing`; `unclassified` remains only
   for a fetch failure with no mirrored event either;
-- when the window has closed issues, zero issue rows in it, **and** the branch
+- when the window has delivery issues, zero issue rows in it, **and** the branch
   has never carried an issue row, the digest also prints a **machine-readable**
   `metrics_blackout=<cause>` line on stdout: `never-populated` (the branch was
   read and holds no issue row), `unreachable` (the branch could not be read at
@@ -1054,8 +1164,8 @@ its own completeness** before it renders:
   is recorded in `retros.jsonl`, so a second row-less window escalates as
   `wired-failing`. A deliberate `BOUCLE_METRICS_ENABLED=false` never escalates:
   the blackout is the operator's documented choice, not a defect;
-- a genuinely quiet window (no closed issues, no metrics rows) stays silent —
-  inactivity is NOT a blackout.
+- a genuinely quiet window (no delivery issues, no metrics rows) stays silent —
+  inactivity and bookkeeping-only windows are NOT a blackout.
 
 The banner is a finding, not a rendering detail: the retro MUST cite it in the
 local report instead of reading the empty aggregates as "no activity".
@@ -1459,6 +1569,21 @@ measurement log never enters the consumer's history or triggers their CI, and
 fail-open throughout: a metrics write must never be what stops an issue
 reaching done.
 
+**A closed issue always ends with exactly one metrics row.** The terminal
+`boucle:done` / `boucle:human` hook is not the only seam: the `issues: closed`
+dispatch path appends a row for a close outside the loop — an interactive
+harness, a PR body `Closes #N`, a manual close — and a bounded doctor sweep
+repairs a close whose webhook was lost or whose terminal publish failed. A
+close still carrying an in-flight `boucle:*` state is left to its terminal
+hook, so a synthesized row never shadows the real one. That synthesized row is
+a coverage row, never a delivery: `coverage: "no-data"`, every measurement
+null, and `telemetry_gap` names `close_without_collected_run` (with
+`no_health_data`, which keeps the digest from counting it as measured). The
+write is idempotent on issue id, so a close and a terminal transition for the
+same issue produce one row. An interactive harness contributes nothing to
+metrics by itself; the close path is the guarantee, and bookkeeping issues
+(`boucle:report`, `boucle:retro`, `boucle:board`) are never measured.
+
 **Every loop run leaves a heartbeat.** The publish path is fail-open by design,
 so a collector that was never wired — or whose pushes always fail — used to
 leave nothing anywhere a machine step could see. Every loop-run stage
@@ -1584,19 +1709,27 @@ aggregates rows MUST skip it (`bin/skills-stats` does, and says how many it
 skipped).
 
 **The digest reconciles coverage instead of leaving it to be inferred.** The
-retro digest compares the window's usable rows against its closed issues and
-prints one `metrics_coverage: X/Y` line naming the gap:
+retro digest compares the window's usable rows against its **delivery** issues
+and prints one `metrics_coverage: X/Y` line naming the gap. Bookkeeping issues
+(labelled `boucle:report`, `boucle:retro` or `boucle:board`) are excluded from
+the denominator and counted on a separate line:
 
 ```
-metrics_coverage: 2/33 (usable metrics rows / closed issues in the window; without a row: #3 #4 #5 (+28 more); coverage rows: 1)
+metrics_coverage: 2/33 (usable metrics rows / delivery issues in the window; without a row: #3 #4 #5 (+28 more); coverage rows: 1; shell rows: 1 (not counted))
+bookkeeping: 3 of 36 closed issue(s) excluded from coverage (boucle:report, boucle:retro, boucle:board).
 ```
 
-Coverage rows are excluded from `X` (they are the gap, not a row), the
-issues without a row are named with their per-window renumbered ids (never a
-raw IID — S3), and every per-issue row carries `gaps: [...]` in the same
-vocabulary as `telemetry_gap`. Window aggregates carry `issues_with_verdicts`
-and `gap_counts` for the same reason: `verdicts: {}` alone cannot tell "no
-gate ever ran" from "no gate outcome was ever recorded".
+Coverage rows are excluded from `X` (they are the gap, not a row), and so are
+shell rows (`runs = 0` or a `no_runs` gap): a hollow row MUST NEVER read as
+measured coverage. The issues without a usable row are named with their
+per-window renumbered ids (never a raw IID — S3), and a PARTIAL window also
+prints a `coverage_warning:` line naming how many deliveries lack a usable row
+(and how many of those are shell rows). That line never carries the
+`WARNING: metrics` prefix nor the word "blackout"; those belong to the
+total-evidence banner only. Every per-issue row carries `gaps: [...]` in the
+same vocabulary as `telemetry_gap`. Window aggregates carry
+`issues_with_verdicts` and `gap_counts` for the same reason: `verdicts: {}`
+alone cannot tell "no gate ever ran" from "no gate outcome was ever recorded".
 
 ```bash
 bin/skills-stats                # observed split (confounded, always available)
@@ -1968,12 +2101,32 @@ rather than bandaging another instance.
   it embeds a `<!-- boucle:recurring v=1 refs=N,M -->` marker (optional
   `## Recurring theme` section). Absent marker = not recurring.
 - **CI** applies the `boucle:recurring` label — a **context tag** that
-  survives state transitions (`set_boucle_label` preserves it).
+  survives state transitions (`set_boucle_label` preserves it). CI drops
+  a ref equal to the issue the marker is read for: a self-reference is
+  not a prior issue, and an all-self-reference marker flags nothing.
 - **Worker** receives the prior issues' summaries and diagonalizes toward
   the root cause.
 
 Invariants: non-blocking (never gates/defers), survives transitions,
 fail-open (absent marker is harmless).
+
+## Doctor trigger health
+
+On GitLab the webhook and every chained role transition authenticate with
+the pipeline trigger token (`BOUCLE_TRIGGER_TOKEN`). A deleted token
+silences the loop, so the doctor verifies it on every pass
+(`forge_trigger_token_status`, surfaced by `boucle_trigger_health`).
+
+- **Exact match** against the project's trigger listing is the only
+  proof of validity: it wins whenever the listing shows our token.
+- **The listing is per user.** GitLab displays a trigger token in full only
+  for the user who created it and shortens every other entry. Only a
+  listing with NO shortened entry can prove the token is missing.
+- **Otherwise the doctor probes the token itself** with a trigger request
+  for a ref that has no commit: HTTP 400 means the token is valid and
+  nothing was created, HTTP 404 means it is missing, anything else is
+  reported as unknown. Never conclude from a partly shortened listing.
+- GitHub has no separate trigger token: the check reports `skipped`.
 
 ## Base-control CI (pre-existing failure detection)
 

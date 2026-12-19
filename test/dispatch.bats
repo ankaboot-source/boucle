@@ -1065,6 +1065,94 @@ extract_recheck_block() {
   assert_success
 }
 
+# ── Close-path metrics collector (#229) ───────────────────────────────
+#
+# An issue closed outside the loop's terminal label transition used to leave
+# no metrics row, while the retro digest still counted it as a delivery. The
+# close webhook is the seam that sees every close; these tests pin the call,
+# the row it writes, and the bookkeeping exclusion.
+
+@test "close action: both forges' spellings are recognised" {
+  run dispatch_issue_close_action close
+  assert_success
+  run dispatch_issue_close_action closed
+  assert_success
+  run dispatch_issue_close_action opened
+  assert_failure
+  run dispatch_issue_close_action ""
+  assert_failure
+}
+
+@test "close path: a closed unlabelled issue gets a coverage row naming close_without_collected_run" {
+  origin="$BATS_TEST_TMPDIR/c229.git"
+  work="$BATS_TEST_TMPDIR/c229"
+  git init -q --bare "$origin"
+  git init -q "$work"
+  git -C "$work" remote add origin "$origin"
+  cd "$work" || return 1
+  export BOUCLE_WORKSPACE="$work"
+  forge_issue_labels_get() { echo ""; }
+
+  run dispatch_metrics_close_reconcile 42
+  assert_success
+  run git --git-dir="$origin" show "boucle/metrics:metrics.jsonl"
+  assert_success
+  assert_output --partial '"issue":"42"'
+  assert_output --partial '"terminal":"closed"'
+  assert_output --partial '"coverage":"no-data"'
+  assert_output --partial '"telemetry_gap":["no_health_data","close_without_collected_run"]'
+  assert_output --partial '"runs":null'
+  cd "$BATS_TEST_DIRNAME/.." || true
+}
+
+@test "close path: a bookkeeping issue is not measured" {
+  # boucle:report / boucle:retro / boucle:board are boucle's own artefacts,
+  # not deliveries. They must never enter the coverage denominator as a row.
+  origin="$BATS_TEST_TMPDIR/bk.git"
+  work="$BATS_TEST_TMPDIR/bk"
+  git init -q --bare "$origin"
+  git init -q "$work"
+  git -C "$work" remote add origin "$origin"
+  cd "$work" || return 1
+  export BOUCLE_WORKSPACE="$work"
+  forge_issue_labels_get() { echo "enhancement,boucle:report"; }
+
+  run dispatch_metrics_close_reconcile 43
+  assert_success
+  assert_output --partial "bookkeeping"
+  run bash -c "git --git-dir='$origin' rev-parse --verify boucle/metrics 2>&1 || echo ABSENT"
+  assert_output --partial "ABSENT"
+  cd "$BATS_TEST_DIRNAME/.." || true
+}
+
+@test "close path: an in-flight loop issue is left to its terminal hook" {
+  # boucle:working (or merging, review, ...) means the loop still owns the
+  # close. Writing a synthesized row now would shadow the real terminal row
+  # when the loop finishes, because the terminal publish is idempotent.
+  origin="$BATS_TEST_TMPDIR/inflight.git"
+  work="$BATS_TEST_TMPDIR/inflight"
+  git init -q --bare "$origin"
+  git init -q "$work"
+  git -C "$work" remote add origin "$origin"
+  cd "$work" || return 1
+  export BOUCLE_WORKSPACE="$work"
+  forge_issue_labels_get() { echo "boucle:working"; }
+
+  run dispatch_metrics_close_reconcile 44
+  assert_success
+  assert_output --partial "in-flight boucle state"
+  run bash -c "git --git-dir='$origin' rev-parse --verify boucle/metrics 2>&1 || echo ABSENT"
+  assert_output --partial "ABSENT"
+  cd "$BATS_TEST_DIRNAME/.." || true
+}
+
+@test "close path: the guard reconciles BEFORE it no-ops" {
+  block=$(awk '/if \[ "\$GUARD_BOT_ASSIGNED" != "true" \]; then/{p=1} p{print} p && /^[[:space:]]*dispatch_noop[[:space:]]*$/{exit}' lib/boucle-ci/dispatch.sh)
+  echo "$block" | grep -q 'dispatch_issue_close_action'
+  echo "$block" | grep -q 'dispatch_metrics_close_reconcile'
+  printf '%s\n' "$block" | awk '/dispatch_metrics_close_reconcile/{r=NR} /dispatch_noop/{n=NR} END{exit !(r && n && r < n)}'
+}
+
 # ── new-issue routing: an empty label list is not a failure ───────────
 
 @test "guard shape: an empty label list no longer aborts dispatch" {
@@ -1569,6 +1657,10 @@ extract_empty_body_guard() {
 
 run_dispatch_note_payload() {
   local json="$1"
+  # Labels the issue carries at dispatch time. Default = loop-owned (the
+  # worker could only have run on a labelled issue); pass "" or non-boucle
+  # labels to exercise the ownership guard (#311).
+  local labels="${2-boucle:working,boucle::status::bot}"
   local dir="$BATS_TEST_TMPDIR/dispatch-note"
   mkdir -p "$dir"
   printf '%s' "$json" > "$dir/payload.json"
@@ -1579,6 +1671,7 @@ run_dispatch_note_payload() {
       PATH="$PATH" \
       BOUCLE_HOME="$BOUCLE_HOME" \
       BOUCLE_FORGE=gitlab \
+      MOCK_LABELS="$labels" \
       BOUCLE_TRIGGER_PAYLOAD="$dir/payload.json" \
       bash -c '
         set -euo pipefail
@@ -1586,7 +1679,7 @@ run_dispatch_note_payload() {
         source "$BOUCLE_HOME/lib/boucle.sh"
         source "$BOUCLE_HOME/lib/boucle-ci/dispatch.sh"
         boucle_mono_user() { return 0; }
-        forge_issue_labels_get() { printf "\n"; }
+        forge_issue_labels_get() { printf "%s\n" "${MOCK_LABELS:-}"; }
         forge_mr_notes() { printf "[]\n"; }
         forge_issue_labels_set() { :; }
         boucle_board_upsert() { :; }
@@ -1622,8 +1715,8 @@ run_dispatch_note_payload() {
   [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
 }
 
-@test "MR note: a boucle/<iid>-<slug> branch still re-triggers the worker (#285)" {
-  run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"please fix","noteable_type":"MergeRequest"},"merge_request":{"iid":7,"source_branch":"boucle/123-slug"},"user":{"username":"alice"}}'
+@test "MR note: a boucle/<iid>-<slug> branch on a loop-owned issue still re-triggers the worker (#285)" {
+  run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"please fix","noteable_type":"MergeRequest"},"merge_request":{"iid":7,"source_branch":"boucle/123-slug"},"user":{"username":"alice"}}' "boucle:working,boucle::status::bot"
   assert_success
   assert_output --partial "re-triggering worker with feedback"
   assert_output --partial "CHAIN 123 worker"
@@ -1761,6 +1854,39 @@ BOT_ASSIGNED_JSON='{"object_kind":"issue","object_attributes":{"action":"update"
   ' lib/boucle-ci/dispatch.sh
   assert_success
 }
+# ── MR-note loop-ownership guard (#311) ──────────────────────────────
+# A `boucle/<iid>` branch name is a naming convention, NOT ownership: the
+# consumer charter mandates that interactive harness MRs also commit on
+# `boucle/<iid>-<slug>` so the merger can resolve them. A note on such an
+# MR must not summon the worker when the issue carries no boucle label —
+# that hijacks work the loop was never handed, labels the issue, assigns
+# the bot and opens a duplicate MR.
+
+@test "MR note: a boucle-named MR on an unlabelled issue does not summon the worker (#311)" {
+  run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"CI verte sur les deux pipelines","noteable_type":"MergeRequest"},"merge_request":{"iid":519,"source_branch":"boucle/437-404-mentions-legales-liens"},"user":{"username":"alice"}}' ""
+  assert_success
+  assert_output --partial "carries no boucle label"
+  assert_output --partial "not the loop's"
+  refute_output --partial "re-triggering worker with feedback"
+  refute_output --partial "CHAIN 437 worker"
+  [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
+}
+
+@test "MR note: non-boucle labels only do not summon the worker (#311)" {
+  run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"please fix","noteable_type":"MergeRequest"},"merge_request":{"iid":519,"source_branch":"boucle/437-slug"},"user":{"username":"alice"}}' "bug,enhancement"
+  assert_success
+  assert_output --partial "carries no boucle label"
+  refute_output --partial "CHAIN 437 worker"
+  [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
+}
+
+@test "MR note: a gross-axis boucle label alone proves loop ownership (#311)" {
+  run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"please fix","noteable_type":"MergeRequest"},"merge_request":{"iid":519,"source_branch":"boucle/437-slug"},"user":{"username":"alice"}}' "boucle::status::bot"
+  assert_success
+  assert_output --partial "re-triggering worker with feedback"
+  assert_output --partial "CHAIN 437 worker"
+}
+
 # ── boucle:human without prior worker work (issue #289) ──────────────────
 # A human note on an issue at boucle:human used to launch the worker
 # unconditionally. That branch assumes boucle:human was reached AFTER a

@@ -59,6 +59,7 @@ shaped the design.
   (`retro_scrub`); consumers never implement locally — their only local trace
   is the per-run report issue (label `boucle:retro`). See [LOOP.md](LOOP.md)
   §Auto-improvement (`BOUCLE_RETRO_*` variables).
+- **New-member onboarding** — opt-in (`BOUCLE_ONBOARD_ENABLED=true`; default off): the doctor pass lists the project members, and each human member added at Developer level or above receives one unlabelled welcome issue assigned to them — the forge then sends its own assignment email. The issue carries the engine tutorial (or the consumer's root `ONBOARDING.md`) plus a link to and an excerpt of the project documentation. The tutorial is available in English and French (`BOUCLE_ONBOARD_LANG`). See [LOOP.md](LOOP.md) §"New-member onboarding" (`BOUCLE_ONBOARD_*` variables).
 - **Bot-PR auto-merge** — opt-in (`BOUCLE_AUTOMERGE_ENABLED=true`; default off): the doctor sweep merges dependency-bot PRs (dependabot, renovate) once their checks are green — patch/minor bumps, github-actions major bumps (encapsulated CLI tooling), security bumps at any version, and `chore(boucle):` engine-sync MRs. Fail-closed policy; code-lib majors and worker MRs stay human-gated (LESSONS #85). See [LOOP.md](LOOP.md) §Bot-PR auto-merge.
 
 ## 3. Target audience

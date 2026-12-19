@@ -233,6 +233,30 @@ forge_issue_count_by_label() {
   echo "$data" | jq 'length' 2> /dev/null || echo 0
 }
 
+# ── Member listing (onboarding, #339) ─────────────────────────────────────
+
+# forge_member_list — repository collaborators, including outside
+# collaborators. Prints one TSV line per collaborator: numeric id, login,
+# display name, access level (integer). GitHub exposes no per-collaborator
+# state (every collaborator is active); the access level is derived from the
+# .permissions booleans: admin/maintain → 40, push → 30, pull → 20, otherwise
+# 10. Best-effort like the other list helpers: an API failure prints nothing.
+forge_member_list() {
+  local out
+  out=$(_gh_api "/repos/$BOUCLE_PROJECT_ID/collaborators?affiliation=all&per_page=100") || return 0
+  [ -n "$out" ] || return 0
+  printf '%s\n' "$out" | jq -r '
+    .[] | select((.login // "") != "")
+    | [(.id // 0), .login, (.name // ""),
+       (if (.permissions.admin // false) then 40
+        elif (.permissions.maintain // false) then 40
+        elif (.permissions.push // false) then 30
+        elif (.permissions.pull // false) then 20
+        else 10 end)]
+    | @tsv
+  ' 2> /dev/null || true
+}
+
 # ── Issue update ──────────────────────────────────────────────────────────
 
 forge_issue_update() {
@@ -856,24 +880,28 @@ forge_trigger_role() {
 
 forge_pipeline_list_active() {
   local issue_iid="$1"
-  # List in-progress workflow runs
-  local runs
-  runs=$(_gh_api "/repos/$BOUCLE_PROJECT_ID/actions/runs?status=in_progress&per_page=100") || {
-    echo "[]"
-    return
-  }
-  # Filter by BOUCLE_ISSUE input — need to fetch each run's details
-  # (GitHub doesn't expose inputs in the list endpoint)
-  local result="[]"
-  local run_id
-  for run_id in $(echo "$runs" | jq -r '.workflow_runs[].id' 2> /dev/null); do
-    local run_detail
-    run_detail=$(_gh_api "/repos/$BOUCLE_PROJECT_ID/actions/runs/$run_id") || continue
-    local match
-    match=$(echo "$run_detail" | jq -r --arg iid "$issue_iid" '.inputs.BOUCLE_ISSUE // empty | select(. == $iid)')
-    [ -n "$match" ] && result=$(echo "$result" | jq --argjson p "{\"id\":$run_id,\"status\":\"in_progress\"}" '. + [$p]')
+  # "Active" is queued + pending + in_progress: a run waiting for a runner
+  # is just as in-flight as a running one (issue #271 — a guard blind to
+  # queued runs re-triggers on top of them).
+  local st runs result="[]" run_id run_detail match
+  for st in in_progress queued pending; do
+    runs=$(_gh_api "/repos/$BOUCLE_PROJECT_ID/actions/runs?status=$st&per_page=100") || continue
+    # Filter by BOUCLE_ISSUE input — need to fetch each run's details
+    # (GitHub doesn't expose inputs in the list endpoint)
+    for run_id in $(echo "$runs" | jq -r '.workflow_runs[].id' 2> /dev/null); do
+      run_detail=$(_gh_api "/repos/$BOUCLE_PROJECT_ID/actions/runs/$run_id") || continue
+      match=$(echo "$run_detail" | jq -r --arg iid "$issue_iid" '.inputs.BOUCLE_ISSUE // empty | select(. == $iid)')
+      [ -n "$match" ] && result=$(echo "$result" | jq --arg id "$run_id" --arg s "$st" '. + [{id:($id | tonumber),status:$s}]')
+    done
   done
   echo "$result"
+}
+
+forge_issue_label_events() {
+  # GitHub has no label-events resource: the timeline API is the only
+  # source and it needs a special Accept header. Return [] — callers'
+  # label-age guards MUST fail open on an empty list.
+  echo "[]"
 }
 
 forge_pipeline_status_for_ref() {
