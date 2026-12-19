@@ -539,6 +539,63 @@ setup() {
   rm -rf "$tmp"
 }
 
+@test "gitlab forge_mr_lookup_by_branch translates 'open' (GitHub vocabulary) to GitLab 'opened'" {
+  # Regression (consumer #454): lib/boucle-ci/merger.sh asked for state "open",
+  # GitHub's native value. GitLab answers 400 {"error":"state does not have a
+  # valid value"}; the 2>/dev/null swallowed it, the lookup returned nothing
+  # and the merger escalated "could not find an open MR" every hour while an
+  # approved, green MR stayed open. The backend MUST accept the protocol
+  # vocabulary the callers speak, like the GitHub backend maps "opened"→"open".
+  tmp=$(mktemp -d)
+  LOG="$tmp/calls.log"
+  run env TEST_LOG="$LOG" bash -c '
+    BOUCLE_PROJECT_ID="126561"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    glab() {
+      printf "%s\n" "$*" >> "$TEST_LOG"
+      case "$*" in
+        *"state=opened"*) printf "%s\n" "[{\"iid\":538,\"source_branch\":\"boucle/454-erreur-spf\"}]" ;;
+        *)
+          printf "%s\n" "{\"error\":\"state does not have a valid value\"}"
+          return 1
+          ;;
+      esac
+    }
+    source bin/forge/gitlab.sh
+    forge_mr_lookup_by_branch "boucle/454" open
+  '
+  assert_success
+  assert_output "538"
+  # The invalid value never reached the API…
+  run grep -Eq 'state=open(&|[[:space:]]|$)' "$LOG"
+  assert_failure
+  # …and the GitLab value did.
+  run grep -q 'state=opened' "$LOG"
+  assert_success
+  rm -rf "$tmp"
+}
+
+@test "gitlab forge_mr_lookup_by_branch warns on stderr when the MR list fails" {
+  # A failed list and "no MR" must not look identical: silence is how the 400
+  # above stayed invisible for hours. stdout keeps the IID contract (empty).
+  tmp=$(mktemp -d)
+  LOG="$tmp/calls.log"
+  run --separate-stderr env TEST_LOG="$LOG" bash -c '
+    BOUCLE_PROJECT_ID="126561"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    glab() {
+      printf "%s\n" "$*" >> "$TEST_LOG"
+      return 1
+    }
+    source bin/forge/gitlab.sh
+    forge_mr_lookup_by_branch "boucle/454" opened
+  '
+  assert_success
+  assert_output ""
+  assert_stderr --partial "WARN: forge_mr_lookup_by_branch: listing MRs failed"
+  rm -rf "$tmp"
+}
+
 # ── forge_pipeline_list_active (#271) ───────────────────────────────────
 # Shared fixture: three status listings (created / pending / running) and a
 # per-pipeline variable listing. 101 carries an issue webhook payload, 102 a

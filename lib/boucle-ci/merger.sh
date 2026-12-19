@@ -18,7 +18,7 @@ boucle_ci_merger() {
   # which works on both GitLab (glab) and GitHub (gh api) — the old glab
   # call only worked on GitLab and caused "glab: command not found" on
   # GitHub consumers.
-  MR_IID=$(forge_mr_lookup_by_branch "boucle/$BOUCLE_ISSUE" "open")
+  MR_IID=$(forge_mr_lookup_by_branch "boucle/$BOUCLE_ISSUE" "opened")
   if [ -z "$MR_IID" ]; then
     # Before escalating, check if the MR was already merged manually
     # (human merged via GitLab UI before merger job ran). If so,
