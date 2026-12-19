@@ -357,3 +357,37 @@ setup() {
   assert_failure
   assert_output --partial "merge conflicts"
 }
+
+@test "github forge_pipeline_list_active lists queued and pending runs alongside in_progress (#271)" {
+  tmp=$(mktemp -d)
+  LOG="$tmp/calls.log"
+  run env TEST_LOG="$LOG" bash -c '
+    BOUCLE_PROJECT_ID="test/repo"
+    gh() {
+      [ "$1" = "api" ] || return 0
+      shift
+      printf "%s\n" "$*" >> "$TEST_LOG"
+      printf "{\"workflow_runs\":[]}\n"
+    }
+    source bin/forge/github.sh
+    forge_pipeline_list_active 42
+  '
+  assert_success
+  assert_output "[]"
+  for st in in_progress queued pending; do
+    run grep -q "actions/runs?status=$st" "$LOG"
+    assert_success
+  done
+  rm -rf "$tmp"
+}
+
+@test "github forge_issue_label_events returns [] so the doctor label-age guard fails open (#271)" {
+  run bash -c '
+    BOUCLE_PROJECT_ID="test/repo"
+    gh() { return 1; }
+    source bin/forge/github.sh
+    forge_issue_label_events 42
+  '
+  assert_success
+  assert_output "[]"
+}

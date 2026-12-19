@@ -888,7 +888,7 @@ gh variable set BOUCLE_UPDATE_DISABLE --body true
   "$BOUCLE_HOME/bin/collapse-duplicate-notes" triage "$BOUCLE_PROJECT_ID" "$IID" "$PRE_RUN_TRIAGE_ID" "$BOUCLE_FORGE_HOST" || true
 
   # ── Recurring-theme detection (non-blocking context tag) ──────────
-  RECURRING_REFS=$(parse_recurring_marker "$(printf '[{"body":%s,"created_at":"2026-01-01T00:00:00Z"}]' "$(printf '%s' "$COMMENT" | jq -Rs .)")")
+  RECURRING_REFS=$(parse_recurring_marker "$(printf '[{"body":%s,"created_at":"2026-01-01T00:00:00Z"}]' "$(printf '%s' "$COMMENT" | jq -Rs .)")" "$IID")
   if [ -n "$RECURRING_REFS" ]; then
     CURRENT_LABELS=$(forge_issue_labels_get "$IID" 2> /dev/null || echo "")
     if ! echo ",$CURRENT_LABELS," | grep -q ",boucle:recurring,"; then
