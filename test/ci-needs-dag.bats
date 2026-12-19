@@ -143,6 +143,81 @@ PY
   assert_output --partial "DAG-safe"
 }
 
+# ── The control plane is a DAG root ────────────────────────────────────────
+#
+# #266: `doctor` used to be gated by `stage: verify` alone. One unrelated
+# consumer job failing in an earlier stage without `allow_failure: true`
+# blocked every later stage, so the doctor stayed `created` forever and the
+# engine's self-update, orphan recovery and diagnostics froze silently (the
+# pipeline's overall status never read `failed`). `needs: []` makes it a DAG
+# root: GitLab starts it immediately regardless of earlier-stage outcomes.
+
+@test "doctor is a DAG root: needs is exactly []" {
+  # An explicit empty list, not an absent key. Absent means "wait for every
+  # earlier stage" — the exact bug #266. `needs: [dispatch]` would be wrong
+  # too: the doctor runs on schedule-sourced pipelines where dispatch is
+  # excluded, so the edge would reference an absent job.
+  run python3 - <<'PY'
+import yaml
+
+ci = yaml.safe_load(open(".gitlab-ci.yml"))
+doctor = ci["doctor"]
+assert "needs" in doctor, "doctor MUST declare an explicit needs: [] (absent = stage-gated, #266)"
+assert doctor["needs"] == [], "doctor needs MUST be an empty list, got %r" % (doctor["needs"],)
+# The rest of the independence contract: stage stays verify (no new stage),
+# routing stays untagged and the sweep stays serialised.
+assert doctor["stage"] == "verify", doctor["stage"]
+assert doctor.get("tags") == [], doctor.get("tags")
+assert doctor.get("resource_group") == "boucle-doctor", doctor.get("resource_group")
+print("ok")
+PY
+  assert_success
+  assert_output "ok"
+}
+
+@test "every engine job either declares needs or is a documented DAG root" {
+  # General invariant: a job added later without `needs:` silently rejoins
+  # stage gating — the #266 class, one new job at a time. Each exception below
+  # is a DELIBERATE root, justified where it is declared:
+  #   check      — first engine stage; the quality gate itself, not the
+  #                control plane. It publishes nothing another job consumes.
+  #   dispatch   — the pipeline's entry point (trigger pipelines only); there
+  #                is no earlier job to wait for.
+  #   build-site — the artifact PRODUCER; it starts from the checkout, and its
+  #                only consumer (`deploy`) needs it optionally.
+  # `doctor` is NOT listed: it is a deliberate DAG root expressed as the
+  # explicit `needs: []` the previous test pins, so removing that key lands
+  # here as a failure too.
+  run python3 - <<'PY'
+import yaml
+
+ci = yaml.safe_load(open(".gitlab-ci.yml"))
+# Roots that legitimately OMIT `needs:` (a needs: [] job is covered by the
+# presence check itself).
+OMIT_NEEDS = {"check", "dispatch", "build-site"}
+# Top-level configuration keys that are dicts but are not jobs.
+CONFIG = {"stages", "variables", "default", "workflow", "include", "image",
+          "services", "before_script", "after_script", "cache"}
+
+bad = []
+for name, job in ci.items():
+    if name in CONFIG or name.startswith(".") or not isinstance(job, dict):
+        continue  # config section or hidden template (e.g. .agent_artifacts)
+    if "needs" not in job and name not in OMIT_NEEDS:
+        bad.append(name)
+
+assert not bad, (
+    "engine jobs without `needs:` and not a documented DAG root: %s — "
+    "they are stage-gated and one unrelated failing consumer job can strand "
+    "them (#266). Add an explicit `needs:` (or `needs: []` for a root)."
+    % ", ".join(sorted(bad))
+)
+print("ok")
+PY
+  assert_success
+  assert_output "ok"
+}
+
 # ── The targeted regression: deploy must co-exclude with build-site ─────────
 
 @test "deploy carries the same publisher guard as build-site" {
