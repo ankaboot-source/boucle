@@ -46,6 +46,12 @@ case "$ENGINE_DIR" in
   "$CWD"/*) ENGINE_DIR="${ENGINE_DIR#"$CWD"/}" ;;
 esac
 
+# Shared drift classifier and marker writer for root doc propagation (#283).
+# bin/lib/ is inside the synced `bin` path, so a consumer receives this file
+# with the same bin/update that sources it.
+# shellcheck source=bin/lib/root-doc-propagation.sh
+. "$ENGINE_DIR/bin/lib/root-doc-propagation.sh"
+
 # ── Forge backend ─────────────────────────────────────────────────────
 # bin/update runs in the before_script BEFORE lib/boucle-ci.sh sources the
 # forge backend, so source it here to get forge_ci_var_set (used to record
@@ -84,10 +90,15 @@ fi
 # (lib/boucle-ci.sh + lib/boucle-ci/ live under lib/).
 # .jcode/ is synced as a whole — the engine owns it entirely (agents/,
 # skills/, UPSTREAM-FIX-WORKFLOW.md, DESIGN-template.md, prompt-overlay.md).
+# SKILL.md is synced too: .jcode/skills/boucle/SKILL.md is a relative symlink
+# (../../../SKILL.md) that climbs three levels to the ENGINE root. Synced
+# whole, .jcode/ lands under ENGINE_DIR, so the link then points at
+# ENGINE_DIR/SKILL.md — absent in a consumer, where SKILL.md was only copied
+# to the consumer ROOT (issue #267: bin/check-doc-sync red before any edit).
 if [ "${BOUCLE_FORGE:-gitlab}" = "github" ]; then
-  SYNC_PATHS="bin lib .jcode .github/workflows/boucle.yml LOOP.md"
+  SYNC_PATHS="bin lib .jcode .github/workflows/boucle.yml LOOP.md SKILL.md"
 else
-  SYNC_PATHS="bin lib .jcode .gitlab-ci.yml LOOP.md"
+  SYNC_PATHS="bin lib .jcode .gitlab-ci.yml LOOP.md SKILL.md"
 fi
 
 # ── Auth ──────────────────────────────────────────────────────────────
@@ -476,15 +487,32 @@ download_and_extract() {
 # On GitHub, the workflow file MUST be at the repo root — GitHub Actions
 # only reads .github/workflows/ at the root, not inside .boucle/. So the
 # workflow IS propagated.
-# AGENTS.md is consumer-owned (project-specific context); SKILL.md and
-# ARCHITECTURE.md are engine-owned. See bin/setup §"Charter docs" for the
-# rationale (consumer AGENTS.md overwrite regression during a real migration).
-CONSUMER_ROOT_DOCS="SKILL.md ARCHITECTURE.md"
+# AGENTS.md is consumer-owned (project-specific context); SKILL.md is
+# engine-owned. ARCHITECTURE.md is NOT propagated: at a consumer root that
+# name is the consumer's own project document (measured: a 130 350 B site
+# architecture vs the engine's 37 066 B file), the engine never shipped
+# .boucle/ARCHITECTURE.md, and .jcode/agents/triage.md points agents at the
+# repo's OWN ARCHITECTURE.md. Dropping it is a no-op today and defuses the
+# collision; a consumer that really wants the engine file opts in with
+# BOUCLE_CONSUMER_ROOT_DOCS. See bin/setup §"Charter docs" for the AGENTS.md
+# overwrite regression during a real migration.
+CONSUMER_ROOT_DOCS="${BOUCLE_CONSUMER_ROOT_DOCS:-SKILL.md}"
 
-# propagate_consumer_root_files
-# Copies engine-owned docs + CI from ENGINE_DIR to the consumer root.
-# Only runs when ENGINE_DIR != "." (i.e. submodule install model, not dogfood).
-# Returns the list of propagated file paths on stdout (for git add).
+# propagate_consumer_root_files <version>
+# Projects engine-owned docs + CI from ENGINE_DIR to the consumer root.
+# Only runs when ENGINE_DIR != "." (i.e. a consumer install, not dogfood).
+# Returns the list of propagated/changed file paths on stdout (for git add).
+#
+# Each propagated doc carries a one-line `boucle:propagated` header (its
+# sha256 and an ENGINE-OWNED statement) and is compared against it before
+# being rewritten (#283):
+#   absent / engine-update / legacy-clean → write the engine copy
+#   converged                            → no-op (a second run writes nothing)
+#   local-edits / legacy-diverged        → back up the consumer copy, WARN
+#                                          with the delta, then write; both
+#                                          the file and the backup are
+#                                          returned AND recorded in the drift
+#                                          report the commit message reads.
 #
 # The root CI file is NEVER propagated on GitLab: the consumer's root
 # .gitlab-ci.yml is a shim (include: local .boucle/.gitlab-ci.yml) written
@@ -493,23 +521,72 @@ CONSUMER_ROOT_DOCS="SKILL.md ARCHITECTURE.md"
 #
 # On GitHub, the workflow file MUST be at the repo root — GitHub Actions
 # only reads .github/workflows/ at the root, not inside .boucle/. So the
-# workflow IS propagated.
+# workflow IS propagated, unconditionally and WITHOUT a marker (a marker line
+# would break YAML, and lib/boucle-ci/worker.sh restores it from origin).
 propagate_consumer_root_files() {
   [ "$ENGINE_DIR" = "." ] && return 0
+  local version="${1:-}"
   local propagated=""
   local ci_file=""
+  local report consumer_root_docs
+  consumer_root_docs="${BOUCLE_CONSUMER_ROOT_DOCS:-$CONSUMER_ROOT_DOCS}"
+  report=$(propagation_report_file)
+  mkdir -p "$(dirname "$report")"
+  : > "$report"
   if [ "${BOUCLE_FORGE:-gitlab}" = "github" ]; then
     ci_file=".github/workflows/boucle.yml"
   fi
-  for f in $CONSUMER_ROOT_DOCS $ci_file; do
+  for f in $consumer_root_docs $ci_file; do
     [ -z "$f" ] && continue
     # Never overwrite a root .gitlab-ci.yml — it is a shim, not a copy.
     [ "$f" = ".gitlab-ci.yml" ] && continue
-    if [ -f "$ENGINE_DIR/$f" ]; then
+    [ -f "$ENGINE_DIR/$f" ] || continue
+    if [ -n "$ci_file" ] && [ "$f" = "$ci_file" ]; then
       mkdir -p "$(dirname "$f")"
       cp "$ENGINE_DIR/$f" "$f"
       propagated="$propagated $f"
+      continue
     fi
+    local state
+    state=$(root_doc_drift_state "$ENGINE_DIR/$f" "$f") || {
+      echo "[boucle] WARN: cannot classify root $f (no sha256sum/shasum) — leaving it untouched" >&2
+      continue
+    }
+    case "$state" in
+      converged)
+        # Exactly what the last propagation wrote: fast no-op.
+        ;;
+      local-edits | legacy-diverged)
+        local backup changed delta dbytes
+        if ! backup=$(propagation_backup "$f"); then
+          echo "[boucle] WARN: could not back up root $f — leaving it untouched" >&2
+          continue
+        fi
+        # Report the lines ACTUALLY replaced, not the consumer file's total
+        # size: the same figure feeds the WARN and the commit message so the
+        # log and `git log` can never disagree (#283).
+        changed=$(propagation_changed_lines "$ENGINE_DIR/$f" "$f") || changed="?"
+        delta=$(propagation_delta "$ENGINE_DIR/$f" "$f") || delta="? ?"
+        dbytes="${delta##* }"
+        echo "[boucle] WARN: root $f has local edits ($changed lines changed, $dbytes bytes vs the engine copy) — re-propagating; the previous content is preserved at $backup" >&2
+        if ! propagation_write "$ENGINE_DIR/$f" "$f" "$version"; then
+          echo "[boucle] WARN: could not re-propagate root $f — the backup at $backup holds the previous content" >&2
+          continue
+        fi
+        propagated="$propagated $f $backup"
+        printf '%s %s %s %s\n' "$f" "$state" "$changed" "$backup" >> "$report"
+        ;;
+      absent | engine-update | legacy-clean)
+        if ! propagation_write "$ENGINE_DIR/$f" "$f" "$version"; then
+          echo "[boucle] WARN: could not propagate root $f — leaving it untouched" >&2
+          continue
+        fi
+        propagated="$propagated $f"
+        ;;
+      *)
+        echo "[boucle] WARN: unknown drift state '$state' for root $f — leaving it untouched" >&2
+        ;;
+    esac
   done
 
   # ── Migrate the LESSONS.yml symlink away (one-time) ──────────────
@@ -651,7 +728,7 @@ untrack_prompt_overlay() {
 heal_consumer_root() {
   local current="$1"
   local heal_files heal_out
-  heal_files=$(propagate_consumer_root_files)
+  heal_files=$(propagate_consumer_root_files "$current")
   heal_out="${heal_files} $(untrack_prompt_overlay)"
   # shellcheck disable=SC2086 # word-splitting is intentional.
   if [ -z "$(echo $heal_out | tr -d ' ')" ]; then
@@ -676,7 +753,14 @@ heal_consumer_root() {
   done
   # shellcheck disable=SC2086
   git add $heal_addable 2> /dev/null || true
-  git commit -m "chore(boucle): re-sync consumer root files to engine $current [skip ci]" > /dev/null 2>&1 || true
+  # Name what was overwritten in the commit message (#283): a 100-line swing
+  # is otherwise invisible in `git log` without a diff. The report is written
+  # by the propagation subshell; it is a per-run handoff, deleted after use.
+  local heal_report heal_suffix
+  heal_report=$(propagation_report_file)
+  heal_suffix=$(propagation_commit_suffix "$heal_report")
+  git commit -m "chore(boucle): re-sync consumer root files to engine $current${heal_suffix} [skip ci]" > /dev/null 2>&1 || true
+  rm -f "$heal_report"
   # configure_git_push is MANDATORY here: without it the push goes out
   # under the workflow's token and is rejected for the workflow-file
   # sync (observed on boucle.dev — the heal commit was created but the
@@ -721,12 +805,19 @@ stage_engine_sync() {
 # cases the marker is left at <current> so the next pipeline retries.
 publish_engine_sync() {
   local upstream="$1" current="$2" commit_message="$3"
+  # #283: name what root-doc propagation overwrote in the commit message,
+  # then drop the per-run report. Empty report → empty suffix.
+  local report suffix
+  report=$(propagation_report_file)
+  suffix=$(propagation_commit_suffix "$report")
   if git diff --cached --quiet 2> /dev/null; then
     echo "[boucle] engine content already matches $upstream — nothing to commit"
-  elif ! git commit -m "$commit_message" > /dev/null 2>&1; then
+  elif ! git commit -m "${commit_message}${suffix}" > /dev/null 2>&1; then
     echo "[boucle] ERROR: the engine-sync commit FAILED — BOUCLE_VERSION left at $current so a later pipeline retries." >&2
+    rm -f "$report"
     return 1
   fi
+  rm -f "$report"
   configure_git_push
   if push_update; then
     # Write the marker ONLY after the content is published. Writing it
@@ -743,6 +834,11 @@ publish_engine_sync() {
 
 main() {
   local dry_run=false mode current upstream add_paths
+
+  # Clear any propagation report left by a killed run BEFORE any propagation.
+  # The commit paths read this file to name what they overwrote (#283); a stale
+  # one would decorate an unrelated later commit with a false claim.
+  rm -f "$(propagation_report_file)"
 
   # Self-update guard: never push from a push-source pipeline. A push
   # triggers a new pipeline on the default branch; if bin/update pushes
@@ -870,10 +966,11 @@ main() {
     git config user.name "${BOUCLE_BOT_USERNAME:-up-bot}"
     git update-index --cacheinfo 160000 "$submodule_sha" "$ENGINE_DIR"
     # Propagate engine-owned docs to the consumer root (submodule files
-    # are not readable by agents at the parent root — AGENTS.md etc. must
-    # be copied out). The CI checkout materializes .boucle/ so the docs
-    # are available there, but agents read them from the parent root.
-    propagated_files=$(propagate_consumer_root_files)
+    # are not readable by agents at the parent root — SKILL.md must be
+    # copied out; AGENTS.md and ARCHITECTURE.md are consumer-owned and
+    # stay). The CI checkout materializes .boucle/ so the docs are
+    # available there, but agents read them from the parent root.
+    propagated_files=$(propagate_consumer_root_files "$upstream")
     # Transition: untrack .jcode/prompt-overlay.md (was tracked empty, now
     # runtime-only — see untrack_prompt_overlay).
     overlay_untracked=$(untrack_prompt_overlay)
@@ -891,10 +988,11 @@ main() {
     return 0
   fi
 
-  # Propagate engine-owned docs + CI to the consumer root (AGENTS.md,
-  # SKILL.md, ARCHITECTURE.md, workflow). Consumer-owned docs (README.md,
-  # LOOP.md, CONTEXT.md) are NOT overwritten.
-  propagated_files=$(propagate_consumer_root_files)
+  # Propagate engine-owned docs + CI to the consumer root (SKILL.md and
+  # any BOUCLE_CONSUMER_ROOT_DOCS opt-in, plus the GitHub workflow).
+  # Consumer-owned docs (AGENTS.md, ARCHITECTURE.md, README.md, LOOP.md,
+  # CONTEXT.md) are NOT overwritten.
+  propagated_files=$(propagate_consumer_root_files "$upstream")
 
   # Transition: untrack .jcode/prompt-overlay.md (was tracked empty, now
   # runtime-only — see untrack_prompt_overlay).
