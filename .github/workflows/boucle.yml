@@ -189,6 +189,15 @@ env:
   # boucle: label is left alone until a human adds boucle:triage or assigns
   # the bot. "auto" = legacy, every new issue is taken into the loop.
   BOUCLE_ENTRY_MODE: ${{ vars.BOUCLE_ENTRY_MODE || 'label' }}
+  # New-member onboarding (#339) — this block is the only path repo Variables
+  # reach the shell, so a missing line silently disables the feature on
+  # GitHub. The doctor polls the member list (no member webhook exists); the
+  # welcome issue is unlabelled and assigned to the newcomer.
+  BOUCLE_ONBOARD_ENABLED: ${{ vars.BOUCLE_ONBOARD_ENABLED || 'false' }}
+  BOUCLE_ONBOARD_LANG: ${{ vars.BOUCLE_ONBOARD_LANG || 'en' }}
+  BOUCLE_ONBOARD_DOC: ${{ vars.BOUCLE_ONBOARD_DOC || 'README.md' }}
+  BOUCLE_ONBOARD_EXCERPT_LINES: ${{ vars.BOUCLE_ONBOARD_EXCERPT_LINES || '40' }}
+  BOUCLE_ONBOARD_USERS: ${{ vars.BOUCLE_ONBOARD_USERS || '' }}
   # Opportunistic doctor sweep at the end of dispatch — recovery rides
   # the webhooks that arrive instead of a schedule that delivers 6.5% of
   # its firings here. "auto" (default) = on for GitHub. See

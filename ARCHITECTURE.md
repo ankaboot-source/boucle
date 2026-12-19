@@ -293,9 +293,14 @@ sweep. It:
   re-triggers the appropriate role.
 - **Staleness recovery.** Re-triggers stuck worker/reviewer pipelines past
   `BOUCLE_STALENESS_THRESHOLD`, guarded by `issue_has_active_pipeline` (which
-  matches pipelines to the issue via the `BOUCLE_ISSUE` variable — not the
-  unreliable `updated_at` proxy, lesson #33) and a per-issue dedup timestamp
-  (`doctor-triggers/<iid>`).
+  matches pipelines to the issue via the `BOUCLE_ISSUE` variable or, on
+  GitLab, the issue iid carried by a webhook pipeline's `TRIGGER_PAYLOAD` —
+  never the unreliable `updated_at` proxy, lesson #33; "active" includes
+  pipelines still waiting for a runner) and a per-issue dedup timestamp
+  (`doctor-triggers/<iid>`). A stuck `boucle:triage` issue is re-triggered only
+  when both its newest triage note and the `boucle:triage` label are older than
+  15 minutes: before a triage posts, the freshly applied label is the only
+  trace of a run still starting.
 - **Adaptive sweep (fingerprint).** A cheap MONITOR pass fingerprints the
   board; when nothing has moved since the last pass it skips the full sweep.
   A backstop (`BOUCLE_DOCTOR_BACKSTOP`) forces a full sweep regardless, so a
