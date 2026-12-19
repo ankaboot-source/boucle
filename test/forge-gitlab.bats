@@ -497,3 +497,106 @@ setup() {
   assert_failure
   rm -rf "$tmp"
 }
+
+# ── forge_pipeline_list_active (#271) ───────────────────────────────────
+# Shared fixture: three status listings (created / pending / running) and a
+# per-pipeline variable listing. 101 carries an issue webhook payload, 102 a
+# note-on-issue payload, 103 a merge_request event, 104 BOUCLE_ISSUE, 105 a
+# note on a merge request. All payloads use iid 415.
+active_pipelines_fixture() {
+  cat > "$tmp/run.sh" <<'SCRIPT'
+BOUCLE_PROJECT_ID="126561"
+BOUCLE_FORGE_HOST="gitlab.example.com"
+PAYLOAD_ISSUE='{"object_kind":"issue","action":"open","object_attributes":{"iid":415,"title":"t"}}'
+PAYLOAD_NOTE='{"object_kind":"note","object_attributes":{"noteable_type":"Issue","note":"hello"},"issue":{"iid":415}}'
+PAYLOAD_MR='{"object_kind":"merge_request","object_attributes":{"iid":415,"source_branch":"boucle/415-slug"}}'
+PAYLOAD_MR_NOTE='{"object_kind":"note","object_attributes":{"noteable_type":"MergeRequest","note":"x"},"merge_request":{"iid":415}}'
+glab() {
+  local path="" a
+  for a in "$@"; do
+    case "$a" in /projects/*) path="$a" ;; esac
+  done
+  printf "%s\n" "$path" >> "$TEST_LOG"
+  case "$path" in
+    *"/pipelines?status=created"*) printf '[{"id":101,"status":"created"}]\n' ;;
+    *"/pipelines?status=pending"*) printf '[{"id":102,"status":"pending"},{"id":105,"status":"pending"}]\n' ;;
+    *"/pipelines?status=running"*) printf '[{"id":103,"status":"running"},{"id":104,"status":"running"}]\n' ;;
+    *"/pipelines/101/variables"*) jq -nc --arg v "$PAYLOAD_ISSUE" '[{key:"TRIGGER_PAYLOAD",value:$v,variable_type:"file"}]' ;;
+    *"/pipelines/102/variables"*) jq -nc --arg v "$PAYLOAD_NOTE" '[{key:"TRIGGER_PAYLOAD",value:$v,variable_type:"file"}]' ;;
+    *"/pipelines/103/variables"*) jq -nc --arg v "$PAYLOAD_MR" '[{key:"TRIGGER_PAYLOAD",value:$v,variable_type:"file"}]' ;;
+    *"/pipelines/105/variables"*) jq -nc --arg v "$PAYLOAD_MR_NOTE" '[{key:"TRIGGER_PAYLOAD",value:$v,variable_type:"file"}]' ;;
+    *"/pipelines/104/variables"*) printf '[{"key":"BOUCLE_ISSUE","value":"415"},{"key":"BOUCLE_ROLE","value":"triage"}]\n' ;;
+    *) printf '[]\n' ;;
+  esac
+}
+source bin/forge/gitlab.sh
+forge_pipeline_list_active "${1:-415}" | jq -c 'sort_by(.id)'
+SCRIPT
+}
+
+@test "gitlab forge_pipeline_list_active matches webhook pipelines by TRIGGER_PAYLOAD, never MR events (#271)" {
+  # A webhook dispatch pipeline carries no BOUCLE_ISSUE — only the raw
+  # event. The guard MUST still see it as in flight for the issue, and
+  # MUST NOT mistake a merge_request event (or a note on one) for issue
+  # work: MR iids are a different sequence.
+  tmp=$(mktemp -d)
+  LOG="$tmp/calls.log"
+  active_pipelines_fixture
+  run env TEST_LOG="$LOG" bash "$tmp/run.sh" 415
+  assert_success
+  assert_output '[{"id":101,"status":"created"},{"id":102,"status":"pending"},{"id":104,"status":"running"}]'
+  rm -rf "$tmp"
+}
+
+@test "gitlab forge_pipeline_list_active lists created, pending and running pipelines (#271)" {
+  tmp=$(mktemp -d)
+  LOG="$tmp/calls.log"
+  active_pipelines_fixture
+  run env TEST_LOG="$LOG" bash "$tmp/run.sh" 415
+  assert_success
+  run grep -c "pipelines?status=" "$LOG"
+  assert_output "3"
+  run grep -q "pipelines?status=created" "$LOG"
+  assert_success
+  run grep -q "pipelines?status=pending" "$LOG"
+  assert_success
+  run grep -q "pipelines?status=running" "$LOG"
+  assert_success
+  rm -rf "$tmp"
+}
+
+@test "gitlab forge_pipeline_list_active returns [] for an issue no pipeline mentions (#271)" {
+  tmp=$(mktemp -d)
+  active_pipelines_fixture
+  run env TEST_LOG="$tmp/calls.log" bash "$tmp/run.sh" 999
+  assert_success
+  assert_output '[]'
+  rm -rf "$tmp"
+}
+
+@test "gitlab forge_issue_label_events reads the issue's resource label events (#271)" {
+  tmp=$(mktemp -d)
+  LOG="$tmp/calls.log"
+  cat > "$tmp/run.sh" <<'SCRIPT'
+BOUCLE_PROJECT_ID="126561"
+BOUCLE_FORGE_HOST="gitlab.example.com"
+glab() {
+  local path="" a
+  for a in "$@"; do
+    case "$a" in /projects/*) path="$a" ;; esac
+  done
+  printf "%s\n" "$path" >> "$TEST_LOG"
+  # Answered newest-first: the function must not depend on the API's
+  # default order, since the doctor reads the newest add event with `last`.
+  printf '%s\n' '[{"id":2,"action":"add","created_at":"2026-12-06T12:00:00.000Z","label":{"name":"boucle:triage"}},{"id":1,"action":"add","created_at":"2026-12-06T10:00:00.000Z","label":{"name":"boucle:triage"}}]'
+}
+source bin/forge/gitlab.sh
+forge_issue_label_events 415 | jq -c 'map(.created_at)'
+SCRIPT
+  run env TEST_LOG="$LOG" bash "$tmp/run.sh"
+  assert_success
+  assert_output '["2026-12-06T10:00:00.000Z","2026-12-06T12:00:00.000Z"]'
+  run grep -q "/projects/126561/issues/415/resource_label_events" "$LOG"
+  assert_success
+  rm -rf "$tmp"
+}
