@@ -863,6 +863,26 @@ boucle_ci_reviewer() {
           approval_suffix=$(printf '%s\n\n👍 **this comment** to approve and merge.\n\n<!-- boucle:approval-request v=1 -->' "$approval_suffix")
         fi
       fi
+      # The approval request MUST also reach the ISSUE, not only the MR
+      # verdict comment: the issue is where the human follows the loop's
+      # conversation. A consumer issue (#432) reached boucle:approval and
+      # its author wrote "je ne trouve pas … à valider" — from the issue,
+      # the only traces were bare "mentioned in merge request" system
+      # notes and a label flip. The marker is the idempotence key: it
+      # carries the MR iid, so a reviewer re-run (which posts PASS again)
+      # does not duplicate the note, while a later PASS for a DIFFERENT
+      # MR still posts. It is deliberately DISTINCT from
+      # <!-- boucle:approval-request v=1 --> (the mono-user emoji-poll
+      # marker on the MR verdict note) — never reuse that one here, or
+      # the doctor would poll an issue note nobody reacts to.
+      local approval_marker approval_notice issue_approval_notified=false
+      approval_marker="<!-- boucle:approval-notice v=1 mr=$MR_IID -->"
+      # The <!-- boucle:agent --> stamp is written explicitly so it sits
+      # BEFORE the approval marker: forge_issue_note appends the agent
+      # stamp when absent, which would otherwise make the approval marker
+      # no longer the note's last line (stamp_agent_marker is idempotent,
+      # so an explicit stamp is left untouched).
+      approval_notice=$(printf '✅ Reviewer verdict: **PASS**. %s is ready to merge.\n\nThe %s has been assigned to you for approval. To approve and merge, %s [%s](%s). The merger will then rebase the %s onto %s and merge it serially (avoiding conflicts with other approved %ss).\n\n<!-- boucle:agent -->\n%s' "$mr_ref" "$mr_term" "$approve_instr" "$mr_ref" "$MR_URL" "$mr_term" "${BOUCLE_DEFAULT_BRANCH:-${CI_DEFAULT_BRANCH:-master}}" "$mr_term" "$approval_marker")
       # Amend the verdict comment with the approval instruction. If the
       # verdict note ID is known (agent posted it, or log-scraping
       # recovered it), update in place. If not (edge case: note ID
@@ -878,6 +898,7 @@ boucle_ci_reviewer() {
           local fallback_msg
           fallback_msg=$(printf '✅ Reviewer verdict: **PASS**. %s is ready to merge.\n\nThe %s has been assigned to you for approval. To approve and merge, %s [%s](%s). The merger will then rebase the %s onto %s and merge it serially (avoiding conflicts with other approved %ss).' "$mr_ref" "$mr_term" "$approve_instr" "$mr_ref" "$MR_URL" "$mr_term" "${BOUCLE_DEFAULT_BRANCH:-${CI_DEFAULT_BRANCH:-master}}" "$mr_term")
           forge_issue_note "$BOUCLE_ISSUE" "$fallback_msg" || true
+          issue_approval_notified=true
         fi
       else
         # Edge case: verdict note ID not captured (API hiccup, jq parse
@@ -887,6 +908,21 @@ boucle_ci_reviewer() {
         local fallback_msg
         fallback_msg=$(printf '✅ Reviewer verdict: **PASS**. %s is ready to merge.\n\nThe %s has been assigned to you for approval. To approve and merge, %s [%s](%s). The merger will then rebase the %s onto %s and merge it serially (avoiding conflicts with other approved %ss).' "$mr_ref" "$mr_term" "$approve_instr" "$mr_ref" "$MR_URL" "$mr_term" "${BOUCLE_DEFAULT_BRANCH:-${CI_DEFAULT_BRANCH:-master}}" "$mr_term")
         forge_issue_note "$BOUCLE_ISSUE" "$fallback_msg" || true
+        issue_approval_notified=true
+      fi
+      # Post the approval notice on the issue (unless a fallback above
+      # already notified it in this run). Fail-open: a failed post warns
+      # and never fails the reviewer job — the MR verdict note still
+      # carries the instruction.
+      if [ "$issue_approval_notified" = false ]; then
+        if forge_issue_notes "$BOUCLE_ISSUE" 2> /dev/null \
+          | jq -e --arg marker "$approval_marker" '[.[] | select((.body // "") | contains($marker))] | length > 0' > /dev/null 2>&1; then
+          echo "Approval notice already present on issue #$BOUCLE_ISSUE for $mr_ref — skipping duplicate."
+        elif forge_issue_note "$BOUCLE_ISSUE" "$approval_notice"; then
+          echo "Posted approval notice on issue #$BOUCLE_ISSUE for $mr_ref."
+        else
+          echo "[boucle] WARN: approval notice could not be posted on issue #$BOUCLE_ISSUE — the $mr_term verdict note still carries the approval instruction." >&2
+        fi
       fi
       # Race condition recovery: the human may have approved the MR
       # BEFORE the reviewer finished (the dispatch `approved` handler
