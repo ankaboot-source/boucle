@@ -280,8 +280,19 @@ forge_note_delete() {
 
 forge_mr_lookup_by_branch() {
   local branch="$1" state="${2:-opened}"
+  # The protocol vocabulary is GitHub's: callers pass "open" (merger.sh did).
+  # GitLab's API accepts only opened/closed/locked/merged/all and answers
+  # HTTP 400 {"error":"state does not have a valid value"} for "open". The
+  # 2>/dev/null below swallowed that, the lookup returned nothing, and the
+  # merger escalated "could not find an open MR" on EVERY retry while an
+  # approved MR sat open for hours (consumer #454). Translate here, the same
+  # way the GitHub backend translates "opened" → "open".
+  case "$state" in
+    open) state="opened" ;;
+  esac
   local encoded
   encoded=$(printf '%s' "$branch" | jq -sRr @uri)
+
   # Prefix matching for the protocol key "boucle/<digits>": the ACTUAL worker
   # branch is "boucle/<iid>-<slug>" (readable, deterministic), so an exact
   # source_branch match on the bare key would miss it. When the arg is a bare
@@ -300,8 +311,17 @@ forge_mr_lookup_by_branch() {
     # forge_merge_pages before jq: `first` over a paginated stream returns
     # the first match ON EACH PAGE, so a two-page list printed two iids and
     # the caller captured both as one string.
-    glab api --hostname "$BOUCLE_FORGE_HOST" --paginate \
-      "/projects/$BOUCLE_PROJECT_ID/merge_requests?state=$state&per_page=100" 2> /dev/null \
+    local listed
+    listed=$(glab api --hostname "$BOUCLE_FORGE_HOST" --paginate \
+      "/projects/$BOUCLE_PROJECT_ID/merge_requests?state=$state&per_page=100" 2> /dev/null) || true
+    # Never let a failed list masquerade as "no MR": the caller cannot tell an
+    # empty result from a rejected request, and silence is how the 400 above
+    # stayed invisible. Say it on stderr (stdout stays the IID contract).
+    if [ -z "$listed" ]; then
+      echo "[boucle] WARN: forge_mr_lookup_by_branch: listing MRs failed (state=$state) for $branch — reporting no match" >&2
+      return 0
+    fi
+    printf '%s\n' "$listed" \
       | forge_merge_pages \
       | jq -r --arg prefix "$branch" '[.[] | select(.source_branch | startswith($prefix))] | first | .iid // empty' 2> /dev/null || true
     return 0
