@@ -164,6 +164,78 @@ with open('$tmp','w') as f: yaml.dump(d, f, allow_unicode=True, sort_keys=True)
   rm -f "$tmp"
 }
 
+# ── duplicate mapping keys: a repeated number silently drops an entry ──
+# The YAML loader keeps the last value of a repeated key, so a second block
+# under an existing lesson number makes one entry invisible to every gate.
+# That is a hard error, distinct from the keyword-overlap *warnings*.
+
+@test "check-lessons fails on a duplicated top-level lesson number" {
+  tmp=$(mktemp)
+  cp "$LESSONS" "$tmp"
+  last=$(grep -oE '^[0-9]+:' "$tmp" | tail -1 | tr -d ':')
+  cat >> "$tmp" <<YAML
+$last:
+  title: A second block numbered $last
+  ✅: 'DO: something valid.'
+  ❌: DO NOT duplicate the top-level number.
+YAML
+  run "$CHECK" "$tmp"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"duplicate key \"$last\""* ]]
+  # A collapsed key is an error, never the keyword-overlap warning path.
+  [[ "$output" != *"potential duplicate"* ]]
+  rm -f "$tmp"
+}
+
+@test "check-lessons flags a duplicated key positioned anywhere" {
+  tmp=$(mktemp)
+  cp "$LESSONS" "$tmp"
+  cat >> "$tmp" <<'YAML'
+1:
+  title: A second block numbered 1
+  ✅: 'DO: something valid.'
+  ❌: DO NOT duplicate the first lesson number.
+YAML
+  run "$CHECK" "$tmp"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'duplicate key "1"'* ]]
+  rm -f "$tmp"
+}
+
+@test "check-lessons catches a YAML-coerced duplicate number (1_2_5 vs 125)" {
+  tmp=$(mktemp)
+  cp "$LESSONS" "$tmp"
+  last=$(grep -oE '^[0-9]+:' "$tmp" | tail -1 | tr -d ':')
+  # YAML 1.1 ints allow underscores: 1_2_5 and 125 are the same key.
+  coerced=$(printf '%s' "$last" | sed 's/./&_/g' | sed 's/_$//')
+  cat >> "$tmp" <<YAML
+$coerced:
+  title: A coerced duplicate of $last
+  ✅: 'DO: something valid.'
+  ❌: DO NOT rely on distinct-looking keys.
+YAML
+  run "$CHECK" "$tmp"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"duplicate key \"$last\""* ]]
+  rm -f "$tmp"
+}
+
+@test "check-lessons does not flag a pruned/merged gap as a duplicate key" {
+  tmp=$(mktemp)
+  cp "$LESSONS" "$tmp"
+  python3 -c "
+import yaml
+with open('$tmp') as f: d = yaml.safe_load(f)
+d[74] = {'pruned': True, 'reason': 'test — obsolete lesson'}
+d[75] = {'merged_into': 1, 'reason': 'test — merged into #1'}
+with open('$tmp','w') as f: yaml.dump(d, f, allow_unicode=True, sort_keys=True)
+"
+  run "$CHECK" "$tmp"
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"duplicate key"* ]]
+  rm -f "$tmp"
+}
+
 # ── --against: cross-file duplicate detection (a consumer's own lessons) ──
 # A consumer keeps its lessons in LESSONS.yml at the repo root while the
 # engine's live under .boucle/, and bin/jc injects BOTH. An entry that
@@ -187,6 +259,22 @@ write_repo_specific() {
   ✅: 'DO: run the seed task before invoking any browser suite.'
   ❌: DO NOT invoke the browser suite against an unseeded fixture volume.
 YAML
+}
+
+@test "check-lessons --against fails on a duplicated key in the other file" {
+  tmp=$(mktemp -d)
+  write_repo_specific "$tmp/LESSONS.yml"
+  cat >> "$tmp/LESSONS.yml" <<'YAML'
+1:
+  title: duplicate in the other file
+  ✅: DO something.
+  ❌: DO NOT duplicate.
+YAML
+  run "$CHECK" "$LESSONS" --against "$tmp/LESSONS.yml"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'duplicate key "1"'* ]]
+  [[ "$output" == *"$tmp/LESSONS.yml"* ]]
+  rm -rf "$tmp"
 }
 
 @test "check-lessons --against flags a lesson that restates one in the other file" {

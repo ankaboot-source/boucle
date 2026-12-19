@@ -380,7 +380,10 @@ and `✅` (DO) keys. The YAML format enables automated validation
 1. The worker runs the four-point admission test above and states on stdout
    which tests the new lesson passes.
 2. The worker adds the entry to LESSONS.yml with the next available number
-   (or reuses a pruned/merged gap only if the class is identical).
+   (or reuses a pruned/merged gap only if the class is identical). Re-check
+   that next free number against `origin`'s default branch immediately before
+   committing — two lanes racing is the observed cause of duplicates.
+   Duplicate top-level numbers fail `bin/check-lessons` (and therefore CI).
 3. The reviewer verifies the admission test passes and the format is correct.
 4. `bin/check-lessons` (CI gate) validates: format (title + ❌ + ✅), no
    `Context:` narratives, no SHA/issue/line numbers, sequential numbering,
@@ -415,6 +418,14 @@ are the contract; `bin/check-shell` enforces the static half, and `make lint`
 - **Define a trap handler and every function it calls before arming the trap.**
   A handler armed first and defined later silently emits empty fields;
   `bin/check-shell` rejects that ordering.
+- **Treat payload and forge-list values as optional input.** A webhook field, a
+  forge list entry and a human's branch/label spelling are input the pipeline
+  does not control: under `set -u` a bare expansion of one is a hard kill when
+  the shape varies, with no skip reason and no metrics row. Read the value with
+  `require_json_field`, degrade with `boucle_skip` (marker
+  `[boucle] skip: <reason>`), and normalize labels/branches with
+  `boucle_normalize_label` / `boucle_branch_issue_iid`. `bin/check-shell`
+  rejects a new bare expansion of a known payload-derived name.
 - **A trap row with every measured field empty MUST say so loudly** (see
   `emit_health_record` in `bin/jc`). An empty row is not a healthy run.
 - **Before a git push, assert the effective credential.** When a PAT is
@@ -433,7 +444,8 @@ flowchart LR
     A[Engine shell change] --> B[bash -n]
     B --> C[shellcheck: warning + quoting/unset class]
     C --> D[trap handler defined before arming]
-    D --> E{Credential push path?}
+    D --> D2[payload-derived expansion guarded]
+    D2 --> E{Credential push path?}
     E -- Yes --> F[assert extraheader purged + token scopes]
     E -- No --> G[make check]
     F --> G
