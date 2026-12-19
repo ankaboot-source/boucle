@@ -216,3 +216,42 @@ echo "$TARGET"')
   assert_success
   rm -rf "$tmp"
 }
+
+@test "check-shell rejects a bare expansion of a payload-derived variable" {
+  # #305: a payload variant that omits the field turns a bare expansion into
+  # `VAR: unbound variable` — a hard job kill with no skip reason. The lint
+  # must fire on the new call site before a consumer finds it.
+  tmp=$(mktemp -d)
+  file=$(write_fixture "$tmp" payload-bare.sh '#!/usr/bin/env bash
+set -euo pipefail
+# reads BOUCLE_TRIGGER_PAYLOAD
+echo "$MR_NOTE_SOURCE_BRANCH"')
+  run bin/check-shell "$file"
+  assert_failure
+  assert_output --partial "[payload-expansion]"
+  assert_output --partial 'payload-derived variable $MR_NOTE_SOURCE_BRANCH'
+  rm -rf "$tmp"
+}
+
+@test "check-shell accepts a defaulted payload-derived expansion" {
+  tmp=$(mktemp -d)
+  file=$(write_fixture "$tmp" payload-default.sh '#!/usr/bin/env bash
+set -euo pipefail
+# reads BOUCLE_TRIGGER_PAYLOAD
+echo "${MR_NOTE_SOURCE_BRANCH:-}"')
+  run bin/check-shell "$file"
+  assert_success
+  rm -rf "$tmp"
+}
+
+@test "check-shell accepts a payload-derived variable initialised before use" {
+  tmp=$(mktemp -d)
+  file=$(write_fixture "$tmp" payload-init.sh '#!/usr/bin/env bash
+set -euo pipefail
+# reads BOUCLE_TRIGGER_PAYLOAD
+MR_NOTE_SOURCE_BRANCH=""
+echo "$MR_NOTE_SOURCE_BRANCH"')
+  run bin/check-shell "$file"
+  assert_success
+  rm -rf "$tmp"
+}

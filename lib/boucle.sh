@@ -58,6 +58,115 @@ job_link() {
   printf '\n\n[🔍 Job log & agent transcript](%s) — the `agent-output.log` artifact shows what the agent actually did.' "$url"
 }
 
+# ── Payload-derived values (#305) ───────────────────────────────────────
+# A webhook payload, a forge list response and a human's branch/label naming
+# are input the pipeline does not control. `set -u` is the correct policy;
+# treating "the field is always there" as an invariant is the defect: a
+# variant shape then dies with `VAR: unbound variable`, a hard job kill with
+# no terminal, no skip reason and no metrics row.
+
+# require_json_field <payload-file> <jq-path> [default]
+#
+# Read ONE value from a payload or forge response and never crash on its
+# shape:
+#   - field present and non-empty → echo it, return 0
+#   - field absent/empty, default given → echo the default, log the
+#     substitution on stderr, return 0
+#   - field absent/empty, no default → echo nothing, return 1. The caller
+#     records the reason with `boucle_skip` (or handles an explicit
+#     fallback); a missing payload field is never an unbound expansion.
+#   - payload missing/unreadable/malformed → same as absent: jq's exit code
+#     is swallowed here, never a hard kill.
+#
+# <jq-path> is a jq filter path (`.merge_request.source_branch`); a fallback
+# chain (`.a // .b`) is allowed because the caller's code pins it.
+#
+#   branch=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" \
+#     '.merge_request.source_branch') \
+#     || boucle_skip "note on MR has no source_branch"
+require_json_field() {
+  local file="${1-}" path="${2-}" default="${3-}" value="" has_default=0
+  if [ "$#" -ge 3 ]; then
+    has_default=1
+  fi
+  if [ -n "$file" ] && [ -f "$file" ] && [ -r "$file" ] && [ -n "$path" ]; then
+    value=$(jq -r "$path" "$file" 2> /dev/null) || value=""
+    # jq prints JSON null for an absent path; false and 0 are real values
+    # the payload may carry (a boolean flag, a count) and MUST survive.
+    if [ "$value" = "null" ]; then
+      value=""
+    fi
+  fi
+  if [ -n "$value" ]; then
+    printf '%s\n' "$value"
+    return 0
+  fi
+  if [ "$has_default" -eq 1 ]; then
+    printf '[boucle] default: %s absent from %s; using %s\n' \
+      "$path" "$file" "${default:-<empty>}" >&2
+    printf '%s\n' "$default"
+    return 0
+  fi
+  return 1
+}
+
+# boucle_skip <reason> — end a webhook-driven job as a COMPLETED skip.
+#
+# A payload-shape variation is not an engine crash: print the machine-
+# readable marker operators and retro collection grep for, then exit 0.
+# When the dispatch stage's anti-accumulation trap is loaded, route through
+# dispatch_noop so the skip is recorded as a legitimate no-op; every other
+# stage just exits 0.
+boucle_skip() {
+  printf '[boucle] skip: %s\n' "${1:-unspecified}"
+  if declare -F dispatch_noop > /dev/null 2>&1; then
+    dispatch_noop
+  fi
+  exit 0
+}
+
+# boucle_normalize_label <label> — canonical detail state of a boucle label.
+#
+# Strips surrounding whitespace, the `boucle:` namespace and an accidental
+# doubled colon (`boucle::todo`). Gross-axis labels (`boucle::status::*`)
+# normalize to `status::*` and never match a detail-state vocabulary. A
+# non-boucle label is returned unchanged; callers decide whether to accept
+# it (catchup requires the boucle namespace before matching a detail state).
+boucle_normalize_label() {
+  local label="${1-}"
+  label="${label#"${label%%[![:space:]]*}"}"
+  label="${label%"${label##*[![:space:]]}"}"
+  case "$label" in
+    boucle:*) label="${label#boucle:}" ;;
+  esac
+  label="${label#:}"
+  # `boucle: todo` (a separator typo) is the same detail label as
+  # `boucle:todo`; trim the inner whitespace as well as the outer.
+  label="${label#"${label%%[![:space:]]*}"}"
+  label="${label%"${label##*[![:space:]]}"}"
+  printf '%s\n' "$label"
+}
+
+# boucle_branch_issue_iid <branch> — canonical issue IID of a loop branch.
+#
+# Accepts `boucle/<iid>-<slug>` (the loop's own form) and the ref-qualified
+# `refs/heads/boucle/...` some forge APIs return. Echoes the numeric IID and
+# returns 0; a branch outside the loop returns 1, so callers can skip with a
+# reason instead of matching an unset variable.
+boucle_branch_issue_iid() {
+  local branch="${1-}" candidate
+  case "$branch" in
+    refs/heads/*) branch="${branch#refs/heads/}" ;;
+  esac
+  case "$branch" in
+    boucle/*) candidate="${branch#boucle/}" ;;
+    *) return 1 ;;
+  esac
+  candidate="${candidate%%[!0-9]*}"
+  [ -n "$candidate" ] || return 1
+  printf '%s\n' "$candidate"
+}
+
 # ── Scheduled maintenance issues (#39) ──────────────────────────────────
 
 # Boucle has exactly one entry point: a human creates an issue. Its only
@@ -535,7 +644,10 @@ boucle_bot_pr_sweep() {
 
 boucle_trigger_health() {
   local status
-  status=$(forge_trigger_token_status 2> /dev/null || true)
+  # Do NOT silence forge stderr here: the redacted probe diagnostic (#254)
+  # travels on it, and the doctor shows it to the human. Callers that render
+  # a persistent surface (the board) can still suppress it at their call site.
+  status=$(forge_trigger_token_status || true)
   echo "${status:-unknown}"
 }
 
@@ -546,10 +658,12 @@ _Maintained by boucle. Edited in place — do not reply here; act on the linked 
 "
   # Trigger health: the one failure mode that makes the WHOLE loop silent
   # (webhook 404s, dispatch never runs, issues pile up in boucle:triage).
-  # The board is the human's entry point — a dead trigger must be visible
-  # here, not only in CI job logs. ok/missing render a line; skipped
-  # (GitHub) and unknown (fail-open) render nothing, so a flaky API call
-  # can never fake an alarm.
+  # The board is the human's entry point — a confirmed dead trigger must be
+  # visible here, not only in CI job logs. "missing" is only emitted after
+  # the probe's positive controls hold (#254), so the destructive remediation
+  # is safe to print. ok renders a line; skipped (GitHub) and unknown
+  # (fail-open, including an inconclusive probe) render nothing so a flaky
+  # API call can never fake an alarm — the doctor log carries the diagnostic.
   local trigger_health
   trigger_health=$(boucle_trigger_health 2> /dev/null || echo "unknown")
   case "$trigger_health" in
@@ -558,7 +672,7 @@ _Maintained by boucle. Edited in place — do not reply here; act on the linked 
 "
       ;;
     missing)
-      body+="⚠️ **Trigger health — DEAD**: \`BOUCLE_TRIGGER_TOKEN\` no longer matches any project trigger. Webhook deliveries fail silently and issues never dispatch. Re-create the trigger token (\`bin/setup\` §6) and re-point the webhook URL (§7).
+      body+="⚠️ **Trigger health — DEAD (confirmed)**: \`BOUCLE_TRIGGER_TOKEN\` matches no project trigger, and the probe confirmed it queried the right project and can read full-length tokens. Webhook deliveries fail silently and issues never dispatch. Re-create the trigger token (\`bin/setup\` §6) and re-point the webhook URL (§7).
 "
       ;;
   esac
@@ -1998,7 +2112,9 @@ boucle_metrics_hydrate_health() {
 #    "enabled":true|false, "remote_ok":true|false,
 #    "branch_exists":true|false, "fetched":true|false,
 #    "rows":N, "issue_rows":N, "heartbeats":N,
-#    "last_ts":"<iso|empty>", "last_issue_ts":"<iso|empty>"}
+#    "last_ts":"<iso|empty>", "last_issue_ts":"<iso|empty>",
+#    "last_retro_blackout":"<class|empty>", "last_retro_window":"<iso|empty>",
+#    "last_retro_ts":"<iso|empty>", "retro_watch":"armed|expired|empty"}
 #
 # The states are deliberately distinct, because they have different fixes and
 # conflating them makes the report useless:
@@ -2013,6 +2129,20 @@ boucle_metrics_hydrate_health() {
 #   issue_rows=0,          heartbeats prove the push path, but no ISSUE row
 #   heartbeats>0           was ever published: the terminal hook is the
 #                          missing half. Never reported as healthy.
+#   last_retro_blackout=   a previous retro window already spent the
+#   wired-mid-window       one-window grace. Zero issue rows now, with the
+#                          terminal hook present at this engine tip, is a
+#                          LIVE DEFECT — the doctor must fail, not keep
+#                          warning, or the grace is unbounded. The field is
+#                          the last NON-NULL class so a quiet window cannot
+#                          reset the watch.
+#   retro_watch=expired    a wired-mid-window grace was granted and a LATER
+#                          blackout window was recorded (whether it
+#                          re-escalated or, with an older digest, granted
+#                          the grace again). The doctor fails on zero rows
+#                          with the hook present. retro_watch=armed is the
+#                          grace itself: the next blackout window has not
+#                          been observed yet, so the doctor keeps warning.
 #
 # Read-only and fail-open: prints the zero-state JSON when it cannot measure.
 # Returns 0 unless jq is missing (the caller then reports the check as
@@ -2020,8 +2150,9 @@ boucle_metrics_hydrate_health() {
 boucle_metrics_liveness() {
   local branch="${BOUCLE_METRICS_BRANCH:-boucle/metrics}"
   local file="${BOUCLE_METRICS_FILE:-metrics.jsonl}"
+  local retro_file="${BOUCLE_RETRO_FILE:-retros.jsonl}"
   local enabled=false remote_ok=false branch_exists=false fetched=false
-  local tmp=""
+  local tmp="" retro_tmp=""
   # An `if`, not `cmd && assignment`: the bare short-circuit returns 1 when
   # metrics are disabled, and every caller runs under `set -e`.
   if boucle_metrics_enabled; then
@@ -2030,6 +2161,7 @@ boucle_metrics_liveness() {
   command -v jq > /dev/null 2>&1 || return 1
 
   tmp=$(mktemp 2> /dev/null) || tmp=""
+  retro_tmp=$(mktemp 2> /dev/null) || retro_tmp=""
   if [ "$enabled" = true ] && [ -n "$tmp" ] \
     && git rev-parse --git-dir > /dev/null 2>&1 \
     && git remote get-url origin > /dev/null 2>&1; then
@@ -2038,6 +2170,9 @@ boucle_metrics_liveness() {
       branch_exists=true
       remote_ok=true
       git cat-file -p "FETCH_HEAD:$file" > "$tmp" 2> /dev/null || : > "$tmp"
+      if [ -n "$retro_tmp" ]; then
+        git cat-file -p "FETCH_HEAD:$retro_file" > "$retro_tmp" 2> /dev/null || : > "$retro_tmp"
+      fi
     elif git ls-remote --heads origin "$branch" > /dev/null 2>&1; then
       # The remote answered: the branch is genuinely absent. If ls-remote
       # itself fails, the remote is unreachable and absence cannot be claimed.
@@ -2045,7 +2180,7 @@ boucle_metrics_liveness() {
     fi
   fi
 
-  local stats slurp="${tmp:-/dev/null}"
+  local stats slurp="${tmp:-/dev/null}" retro_slurp="${retro_tmp:-/dev/null}"
   stats=$(jq -n -c \
     --arg branch "$branch" \
     --arg file "$file" \
@@ -2070,7 +2205,33 @@ boucle_metrics_liveness() {
         last_ts: ([$rows[] | .timestamp // empty] | max // ""),
         last_issue_ts: ([$issues[] | .timestamp // empty] | max // "")
       }' 2> /dev/null) || stats=""
+  # Read retros.jsonl separately so one malformed line cannot affect the
+  # metrics counts, and take the last NON-NULL blackout: a quiet window writes
+  # blackout=null and must not reset the bounded watch.
+  if [ -n "$stats" ] && [ -s "$retro_slurp" ]; then
+    local retro_state
+    retro_state=$(jq -R -s -c '
+      split("\n") | map(fromjson? // empty) | map(select(type == "object")) as $records
+      | ($records | map(select((.blackout // "") != ""))) as $blackouts
+      | ($blackouts | last // {}) as $b
+      | (reduce $records[] as $rec
+          ({armed: false, expired: false};
+           if .armed and (($rec.blackout // "") != "") then
+             .expired = true
+           elif (($rec.blackout // "") == "wired-mid-window") then
+             .armed = true
+           else . end)) as $watch
+      | {last_retro_blackout: ($b.blackout // ""),
+         last_retro_window: ($b.window // ""),
+         last_retro_ts: ($b.timestamp // ""),
+         retro_watch: (if $watch.expired then "expired" elif $watch.armed then "armed" else "" end)}' \
+      "$retro_slurp" 2> /dev/null || echo "")
+    if [ -n "$retro_state" ]; then
+      stats=$(printf '%s' "$stats" | jq -c --argjson r "$retro_state" '. + $r' 2> /dev/null || printf '%s' "$stats")
+    fi
+  fi
   [ -z "$tmp" ] || rm -f "$tmp"
+  [ -z "$retro_tmp" ] || rm -f "$retro_tmp"
   [ -n "$stats" ] || return 1
   printf '%s\n' "$stats"
   return 0
