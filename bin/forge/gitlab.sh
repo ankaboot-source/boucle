@@ -160,6 +160,26 @@ forge_issue_count_by_label() {
   echo "$data" | jq 'length' 2> /dev/null || echo 0
 }
 
+# ── Member listing (onboarding, #339) ─────────────────────────────────────
+
+# forge_member_list — project members, including inherited group members.
+# Prints one TSV line per member: numeric id, login, display name, access
+# level (integer). Skips members that are not active and members with an
+# empty username. Best-effort like every other list helper: an API failure
+# prints nothing (the caller treats empty as "cannot list").
+forge_member_list() {
+  local out
+  out=$(glab api --hostname "$BOUCLE_FORGE_HOST" --paginate \
+    "/projects/$BOUCLE_PROJECT_ID/members/all?per_page=100" 2> /dev/null \
+    | forge_merge_pages) || true
+  [ -n "$out" ] || return 0
+  printf '%s\n' "$out" | jq -r '
+    .[] | select((.state // "active") == "active")
+    | select((.username // "") != "")
+    | [(.id // 0), .username, (.name // ""), (.access_level // 0)] | @tsv
+  ' 2> /dev/null || true
+}
+
 # ── Issue update ──────────────────────────────────────────────────────────
 
 forge_issue_update() {
@@ -719,33 +739,62 @@ forge_trigger_token_status() {
   # GET /projects/:id/triggers lists every pipeline trigger token WITH its
   # value. A deleted "boucle-loop" trigger is the exact incident pattern
   # that silently froze a consumer for weeks (webhook → HTTP 404, dispatch
-  # never ran, issues stuck in boucle:triage). Exact-match only: report
-  # "missing" when the list is demonstrably unredacted (at least one listed
-  # token full-length) but does not contain ours — some entries/API
-  # versions return truncated token values, and redaction must never
-  # produce a false alarm. Any doubt (empty list, API failure) → "unknown"
+  # never ran, issues stuck in boucle:triage). Exact-match only — redaction
+  # must never produce a false alarm.
+  #
+  # Redaction is PER TOKEN, not per list: GitLab displays a trigger token in
+  # full only for the user who created it and shortens every other one to
+  # four characters. A CI that runs as the bot typically sees its own doctor
+  # trigger in full and the loop trigger (created by the human who installed
+  # boucle) truncated. "At least one full-length token" therefore does NOT
+  # prove the list is unredacted — concluding "missing" on that basis raised
+  # a DEAD alarm on every doctor pass of a healthy consumer. Only a listing
+  # with NO truncated entry can convict. Otherwise exercise the token itself
+  # with a non-destructive probe: a trigger request for a ref that has no
+  # commit is refused with 400 when the token is valid and creates nothing,
+  # and answered 404 when the token is not. Any other outcome → "unknown"
   # (fail open).
   if [ -z "${BOUCLE_TRIGGER_TOKEN:-}" ]; then
     echo "unknown"
     return 0
   fi
-  local listed
+  local listed verdict
   listed=$(glab api --hostname "$BOUCLE_FORGE_HOST" \
     "/projects/$BOUCLE_PROJECT_ID/triggers" 2> /dev/null) || {
     echo "unknown"
     return 0
   }
-  echo "$listed" | jq -r --arg t "$BOUCLE_TRIGGER_TOKEN" '
+  verdict=$(echo "$listed" | jq -r --arg t "$BOUCLE_TRIGGER_TOKEN" '
     (if type == "array" then . else [] end) as $list |
     if ($list | length) == 0 then
       "unknown"
-    elif ([$list[].token | select(length >= 20)] | length) == 0 then
-      "unknown"
     elif ([$list[].token] | index($t)) != null then
       "ok"
+    elif ([$list[].token | select(length < 20)] | length) > 0 then
+      "probe"
     else
       "missing"
-    end' 2> /dev/null || echo "unknown"
+    end' 2> /dev/null) || verdict="unknown"
+  case "$verdict" in
+    ok | missing | probe) ;;
+    *) verdict="unknown" ;;
+  esac
+  [ "$verdict" != "probe" ] && {
+    echo "$verdict"
+    return 0
+  }
+  local resp http_code
+  resp=$(curl -s -o /dev/null -X POST \
+    -F "token=$BOUCLE_TRIGGER_TOKEN" \
+    -F "ref=boucle-token-probe-no-such-ref" \
+    -w '%{http_code}' \
+    "https://$BOUCLE_FORGE_HOST/api/v4/projects/$BOUCLE_PROJECT_ID/trigger/pipeline" 2> /dev/null) || true
+  http_code="${resp##*$'\n'}"
+  case "$http_code" in
+    400) echo "ok" ;;
+    404) echo "missing" ;;
+    *) echo "unknown" ;;
+  esac
 }
 
 forge_trigger_role() {
@@ -784,21 +833,50 @@ forge_trigger_role() {
 
 forge_pipeline_list_active() {
   local issue_iid="$1"
-  # List active pipelines and filter by BOUCLE_ISSUE variable
-  local pipelines
-  pipelines=$(glab api --hostname "$BOUCLE_FORGE_HOST" "/projects/$BOUCLE_PROJECT_ID/pipelines?status=running" 2> /dev/null) || {
-    echo "[]"
-    return
-  }
-  # For each pipeline, check if BOUCLE_ISSUE matches
-  local result="[]"
-  local pid vars match
-  for pid in $(echo "$pipelines" | jq -r '.[].id' 2> /dev/null); do
-    vars=$(glab api --hostname "$BOUCLE_FORGE_HOST" "/projects/$BOUCLE_PROJECT_ID/pipelines/$pid/variables" 2> /dev/null) || continue
-    match=$(echo "$vars" | jq -r --arg iid "$issue_iid" '.[] | select(.key == "BOUCLE_ISSUE" and .value == $iid) | .value' 2> /dev/null)
-    [ -n "$match" ] && result=$(echo "$result" | jq --argjson p "{\"id\":$pid,\"status\":\"running\"}" '. + [$p]')
+  # "Active" is created + pending + running: a pipeline waiting for a
+  # runner is just as in-flight as a running one, and re-triggering on
+  # top of it duplicates the role run. Querying only `running` made the
+  # guard blind to a pipeline still being scheduled.
+  local st pipelines result="[]" pid vars
+  for st in created pending running; do
+    pipelines=$(glab api --hostname "$BOUCLE_FORGE_HOST" "/projects/$BOUCLE_PROJECT_ID/pipelines?status=$st" 2> /dev/null) || continue
+    for pid in $(echo "$pipelines" | jq -r '.[].id' 2> /dev/null); do
+      vars=$(glab api --hostname "$BOUCLE_FORGE_HOST" "/projects/$BOUCLE_PROJECT_ID/pipelines/$pid/variables" 2> /dev/null) || continue
+      # Direct match: pipelines chained through the loop always propagate
+      # BOUCLE_ISSUE.
+      if echo "$vars" | jq -e --arg iid "$issue_iid" 'any(.[]; .key == "BOUCLE_ISSUE" and .value == $iid)' > /dev/null 2>&1; then
+        result=$(echo "$result" | jq --arg id "$pid" --arg s "$st" '. + [{id:($id | tonumber),status:$s}]')
+        continue
+      fi
+      # Webhook pipelines carry no BOUCLE_ISSUE — their only variable is
+      # the raw event (TRIGGER_PAYLOAD). Match an ISSUE event about
+      # $issue_iid: issue events have .object_attributes.iid, note events
+      # on issues have .issue.iid. NEVER match merge_request events (or
+      # notes on one): an MR iid is a different sequence and must not
+      # masquerade as in-flight issue work.
+      if echo "$vars" | jq -r '.[] | select(.key == "TRIGGER_PAYLOAD") | .value // empty' 2> /dev/null \
+        | jq -e --arg iid "$issue_iid" '
+            (if (.object_kind // "") == "issue" then (.object_attributes.iid // empty)
+             elif (.object_kind // "") == "note" and ((.object_attributes.noteable_type // "") == "Issue") then (.issue.iid // empty)
+             else empty end) as $ev_iid
+            | ($ev_iid | tostring) == $iid
+          ' > /dev/null 2>&1; then
+        result=$(echo "$result" | jq --arg id "$pid" --arg s "$st" '. + [{id:($id | tonumber),status:$s}]')
+      fi
+    done
   done
   echo "$result"
+}
+
+forge_issue_label_events() {
+  local issue_iid="$1"
+  # Oldest first BY CONSTRUCTION: never rely on the API's default sort
+  # order. Callers read the newest add event (`last`) — e.g. the doctor's
+  # label-age guard.
+  glab api --hostname "$BOUCLE_FORGE_HOST" \
+    "/projects/$BOUCLE_PROJECT_ID/issues/$issue_iid/resource_label_events" 2> /dev/null \
+    | jq -c 'sort_by(.created_at)' 2> /dev/null \
+    || echo "[]"
 }
 
 forge_pipeline_status_for_ref() {
