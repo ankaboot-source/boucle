@@ -89,6 +89,10 @@ A harness made for humans, by an indie product builder for product builders.
 - **Interactive takeover** — `boucle takeover` resumes the worker's jcode
   session interactively when the loop escalates.
 - **Status board** — a pinned issue answers "what is waiting on me?".
+- **New-member onboarding** — opt-in (`BOUCLE_ONBOARD_ENABLED=true`): a
+  person added to the project receives a short tutorial issue, assigned to
+  them, with a link to and an excerpt of the project's documentation. See
+  [LOOP.md](LOOP.md) §"New-member onboarding".
 - **Scheduled maintenance issues** — cron-driven issue creation from
   `.boucle/schedules/*.md`.
 - **Provider probe + fallback** — quota is probed before a run; a fallback
@@ -190,6 +194,14 @@ prefer to wire in an existing account instead.
    [AGENTS.md](AGENTS.md) §"Interactive agents (harness)".
    Set `BOUCLE_ENTRY_MODE=auto` if you want the opposite: every issue
    opened in the project taken into the loop on sight.
+
+3. Want newcomers to receive a short guide to the loop? Set
+   `BOUCLE_ONBOARD_ENABLED=true` (and `BOUCLE_ONBOARD_LANG=fr` for the French
+   tutorial). Each person you add at Developer level or above then gets one
+   welcome issue, assigned to them, which quotes the start of your
+   `README.md`. Replace the built-in text with your own by adding an
+   `ONBOARDING.md` at the repository root — see [LOOP.md](LOOP.md)
+   §"New-member onboarding".
 
 From there, the pipeline takes over. You only answer the human prompts:
 spec validation and MR approval. The `doctor` job (a scheduled
@@ -470,6 +482,14 @@ The loop-critical control-plane jobs (`dispatch`, `merger`, `post-merge`,
 `catchup`, `doctor`, `check`) keep an explicit `tags: []` and stay on any
 available runner, on purpose: an approved MR must never sit in a queue behind
 a long-running worker on your single dedicated runner.
+
+**Stage layout does not gate the doctor.** The scheduled `doctor` job declares
+`needs: []`, so it is a DAG root on GitLab: it MUST start with the schedule
+pipeline, not after your earlier stages. Do **NOT** rely on stage ordering to
+run or block it — a single failing consumer job in an earlier stage without
+`allow_failure: true` would otherwise strand `doctor` in `created` forever and
+silently freeze the engine's self-update and orphan recovery. To make a
+consumer job gate an engine job, declare an explicit `needs:` edge.
 
 **GitHub.** Set the `BOUCLE_RUNS_ON` repository variable (Settings → Secrets
 and variables → Actions). It defaults to `ubuntu-latest`; for a self-hosted

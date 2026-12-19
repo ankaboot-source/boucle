@@ -612,11 +612,16 @@ _Maintained by boucle. Edited in place — do not reply here; act on the linked 
           | .[]
           | (.iid // .number) as $id
           | select($id)
-          | (.labels // [] | map(.name)) as $ilabels
+          # Label shape differs by forge/endpoint: GitHub returns objects
+          # ({"name":...}), the GitLab issues list returns plain strings.
+          # Normalize both — a bare map(.name) on strings makes jq abort,
+          # and the 2>/dev/null below then renders an EMPTY board (all four
+          # sections "Nothing.") with no error anywhere.
+          | (.labels // [] | map(if type == "object" then .name else . end)) as $ilabels
           | select(($seen_ids | index($id)) | not)
           | select($ilabels | any(. as $l | $sect | index($l)))
           | [ $id,
-              "| #\($id) | \((.title // "")[0:70]) | \(($ilabels | map(select(startswith("boucle:")) | sub("^boucle:"; "")) | map(select($sect_short | index(.))) | first // "?")) | \((.updated_at // "")[0:10]) |"
+              "| #\($id) | \((.title // "")[0:70]) | \(($ilabels | map(select(startswith("boucle:")) | sub("^boucle:"; "")) | map(select(. as $l | $sect_short | index($l))) | first // "?")) | \((.updated_at // "")[0:10]) |"
             ] | @tsv
         ' 2> /dev/null || true)
     body="${body}
@@ -637,7 +642,7 @@ ${section_rows}"
   # Read from the same snapshot — no second forge call.
   local recurring_count
   recurring_count=$(printf '%s' "$snapshot" \
-    | jq -r '[.[] | select((.labels // []) | map(.name) | any(. == "boucle:recurring"))] | length' 2> /dev/null || echo 0)
+    | jq -r '[.[] | select((.labels // []) | map(if type == "object" then .name else . end) | any(. == "boucle:recurring"))] | length' 2> /dev/null || echo 0)
   if [ "${recurring_count:-0}" -gt 0 ] 2> /dev/null; then
     body="${body}
 
@@ -1395,6 +1400,14 @@ boucle_metrics_row() {
 # `telemetry_gap: ["no_health_data"]` says why. Readers that average rows MUST
 # skip it (bin/skills-stats does), and the retro digest counts it as a gap
 # rather than as a row.
+#
+# [reason] is a closed vocabulary, but it may be a SPACE-SEPARATED list when one
+# row has more than one thing to say. A close outside the loop carries both
+# `no_health_data` (there is no health log to summarise) and
+# `close_without_collected_run` (the issue was closed with no collected run).
+# Keeping `no_health_data` in the list is what makes the existing digest exclude
+# the row from `usable` coverage without editing retro.sh (#175 owns that file):
+# a synthesized close row MUST never be counted as a measured delivery.
 boucle_metrics_gap_row() {
   local iid="${1:-}" terminal="${2:-unknown}" reason="${3:-no_health_data}"
   [ -n "$iid" ] || return 0
@@ -1440,7 +1453,7 @@ boucle_metrics_gap_row() {
        swarm_spawns: null,
        tokens: null,
        cost_usd: null,
-       telemetry_gap: [$reason]
+       telemetry_gap: ($reason | split(" ") | map(select(. != "")))
      }' 2> /dev/null || true
 }
 
@@ -1498,7 +1511,85 @@ boucle_metrics_publish_event() {
   fi
 }
 
-# boucle_metrics_publish <iid> <terminal>
+# boucle_metrics_issue_ids
+#
+# Print the issue ids already present in <metrics branch>:<metrics file>, one
+# per line. This is the read side of per-issue idempotence: appending a second
+# row for the same issue turns one delivery into two, and a retried terminal
+# transition (or a close-path publish racing the terminal hook) must not do it.
+#
+# Returns non-zero when the branch cannot be read — missing branch, failed
+# fetch, no remote — so the caller can tell "no rows at all" from "cannot
+# tell". That distinction is the fail-open contract: a fetch failure must let a
+# publish proceed rather than silently swallow the measurement.
+#
+# `fromjson?` per line, never `jq -s`: the metrics branch is append-only and a
+# crash can leave one truncated line. `-s` aborts on it and would make every
+# issue look unpublished; `fromjson?` drops it and keeps the rows that parsed.
+boucle_metrics_issue_ids() {
+  boucle_metrics_enabled || return 1
+  git rev-parse --git-dir > /dev/null 2>&1 || return 1
+  git remote get-url origin > /dev/null 2>&1 || return 1
+  local tmp
+  tmp=$(mktemp 2> /dev/null) || return 1
+  if ! git fetch -q --depth 1 origin "$BOUCLE_METRICS_BRANCH" 2> /dev/null; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! git cat-file -p "FETCH_HEAD:$BOUCLE_METRICS_FILE" > "$tmp" 2> /dev/null; then
+    rm -f "$tmp"
+    return 1
+  fi
+  # fromjson? drops a truncated line instead of aborting the read. A jq that
+  # somehow fails here must not abort the caller under `set -e`: no ids means
+  # "proceed", which is the fail-open direction.
+  jq -R -r 'fromjson? | select(type == "object" and .issue != null and .issue != "") | (.issue | tostring)' "$tmp" 2> /dev/null || true
+  rm -f "$tmp"
+  return 0
+}
+
+# boucle_metrics_issue_has_row <iid>
+#
+# True when <iid> already has a row on the metrics branch. False when it does
+# not, and ALSO false when the branch cannot be read: a failed idempotence probe
+# must fail OPEN (publish anyway) — losing a measurement to a network hiccup is
+# the defect this whole file exists to prevent, while a duplicate row is the
+# smaller, repairable harm.
+boucle_metrics_issue_has_row() {
+  local iid="${1:-}" ids
+  [ -n "$iid" ] || return 1
+  ids=$(boucle_metrics_issue_ids 2> /dev/null) || return 1
+  [ -n "$ids" ] || return 1
+  printf '%s\n' "$ids" | grep -qxF "$iid"
+}
+
+# boucle_metrics_close_collectable <labels_csv>
+#
+# True when a CLOSED issue's close event should synthesize a metrics row.
+#
+# Unlabelled closes are the defect this exists for: an interactive harness, a
+# PR body `Closes #N`, a manual close — no boucle state label means no terminal
+# label transition, hence no other publisher. A close whose only boucle label
+# is terminal (`boucle:done` / `boucle:human`) is also collectable when its row
+# is missing (the terminal publish failed).
+#
+# IN-FLIGHT loop labels are not: the loop still owns that close, its terminal
+# hook publishes when it finishes, and a synthesized row written now would
+# shadow the real one — the later terminal publish is idempotent and would
+# skip. The doctor backstop collects the issue if that terminal never lands.
+# Bookkeeping issues (`boucle:report`/`retro`/`board`) are never deliveries.
+boucle_metrics_close_collectable() {
+  local labels="${1:-}"
+  if printf '%s\n' "$labels" | tr ',' '\n' | grep -qxE 'boucle:(report|retro|board)'; then
+    return 1
+  fi
+  if printf '%s\n' "$labels" | tr ',' '\n' | grep -qxE 'boucle:(triage|needs-info|spec-review|todo|working|review|approval|merging|split|blocked)'; then
+    return 1
+  fi
+  return 0
+}
+
+# boucle_metrics_publish <iid> <terminal> [gap_reason]
 #
 # Append one row to <metrics branch>:<metrics file>. This is the ONLY copy of
 # the measurement that outlives the job — .boucle-state/ is gitignored and
@@ -1511,14 +1602,29 @@ boucle_metrics_publish_event() {
 # never enter the consumer's history, trigger their CI, or collide with a
 # worker's branch. Fail-open throughout — a metrics write must never be the
 # thing that blocks a loop from reaching done.
+#
+# IDEMPOTENT ON ISSUE ID: a row is appended only when the issue has none. The
+# terminal hook and the close-path collector can both observe the same finish
+# (the loop sets done, then closes; GitHub can also fire the close webhook
+# first), and a retried job can call the terminal transition twice. Without the
+# guard each of those appends another row with a fresh timestamp, so one
+# delivery reads as two and the coverage denominator is inflated. The probe
+# fails OPEN (see boucle_metrics_issue_has_row): a fetch failure publishes
+# anyway. [gap_reason] overrides the `telemetry_gap` of a synthesized row; the
+# close path passes `no_health_data close_without_collected_run`, while the
+# terminal hook keeps the default.
 boucle_metrics_publish() {
-  local iid="${1:-}" terminal="${2:-unknown}"
+  local iid="${1:-}" terminal="${2:-unknown}" gap_reason="${3:-no_health_data}"
   [ -n "$iid" ] || return 0
   # Say so rather than returning silently: a disabled metric that says nothing
   # becomes "why is the metrics branch empty?" three weeks later.
   if ! boucle_metrics_enabled; then
     echo "[boucle:metrics] disabled (BOUCLE_METRICS_ENABLED=${BOUCLE_METRICS_ENABLED:-}) — issue #$iid not published; health.jsonl is still written locally" >&2
     boucle_metrics_publish_event "$iid" false "disabled"
+    return 0
+  fi
+  if boucle_metrics_issue_has_row "$iid"; then
+    echo "[boucle:metrics] issue #$iid already has a row on $BOUCLE_METRICS_BRANCH:$BOUCLE_METRICS_FILE — not appending another" >&2
     return 0
   fi
 
@@ -1532,7 +1638,7 @@ boucle_metrics_publish() {
     # nothing anywhere saying which 30 were missing. The row is written with
     # explicit nulls and the reason (coverage: no-data), so it reads as "this
     # run was not measured" rather than as a measurement of zero.
-    row=$(boucle_metrics_gap_row "$iid" "$terminal" "no_health_data" 2> /dev/null || echo "")
+    row=$(boucle_metrics_gap_row "$iid" "$terminal" "$gap_reason" 2> /dev/null || echo "")
     if [ -z "$row" ] || [ "$row" = "null" ]; then
       echo "[boucle:metrics] no health data for issue #$iid and no usable jq — nothing to publish" >&2
       boucle_metrics_publish_event "$iid" false "no_health_data"
@@ -1540,7 +1646,7 @@ boucle_metrics_publish() {
       boucle_metrics_sync_health "$iid" || true
       return 0
     fi
-    echo "[boucle:metrics] no health data for issue #$iid — publishing a coverage row (coverage=no-data, gap=no_health_data) so the run is counted, not silenced" >&2
+    echo "[boucle:metrics] no health data for issue #$iid — publishing a coverage row (coverage=no-data, gap=$gap_reason) so the run is counted, not silenced" >&2
   fi
 
   local rowfile publish_ok=1
@@ -1788,37 +1894,98 @@ boucle_metrics_sync_health() {
 
 # boucle_metrics_hydrate_health <iid>
 #
-# Print the path to a health.jsonl for <iid>, preferring the local file and
-# falling back to the copy on the metrics branch. Prints nothing when neither
-# exists — the callers already treat "no health" as "no row", which is the
-# correct answer for an issue that never ran an agent.
+# Print the path to a health.jsonl for <iid>: the job-local file when it
+# already carries run facts, otherwise the UNION of that file and the raw log
+# on the metrics branch, exact-duplicate lines kept once. Prints nothing when
+# neither exists — the callers already treat "no health" as "no row", which is
+# the correct answer for an issue that never ran an agent.
+#
+# NOT local-first for a file WITHOUT run facts. A terminal job restores state
+# only on a cache hit (actions/cache) and otherwise starts with an empty
+# `.boucle-state/`; it then writes its own outcome line (e.g. e2e's
+# `{"role":"e2e","outcome":"PASS"}`) and applies the terminal label. Reading
+# that outcome-only file and stopping produced `terminal=done, runs=0` for
+# issues the branch's raw log proved had run — the degenerate success row. An
+# outcome-only local file never shadows the durable run log; the two are
+# merged.
+#
+# A local file that DOES carry an `iteration` line is already a run log, and
+# the job that holds it is the one writing it (the worker), so it is returned
+# without a network round-trip. That keeps `boucle_metrics_row` offline and
+# hermetic for the normal path, and avoids asking the remote on every row.
+#
+# Merge order is branch first, local-only lines appended, so in the case the
+# merge exists for (the branch holds the facts, the local file holds the fresh
+# outcome) the result stays chronological. `boucle_metrics_row` derives
+# iterations with `max` and never first/last timestamps, so a local-only line
+# carrying an older timestamp cannot change the run count; exact duplicates
+# are counted once.
 #
 # Reads through the working repo's own remote, for the same credential reason
 # boucle_metrics_git_append does: a scratch clone cannot authenticate against
-# a private repository.
+# a private repository. Fail-open: when the branch cannot be read, the local
+# file is returned exactly as before.
 boucle_metrics_hydrate_health() {
   local iid="${1:-}"
   [ -n "$iid" ] || return 0
   local health="${BOUCLE_WORKSPACE:-.}/.boucle-state/${iid}/health.jsonl"
+  local has_local=0 has_runs=0
   if [ -s "$health" ]; then
+    has_local=1
+    grep -q '"iteration"' "$health" 2> /dev/null && has_runs=1
+  fi
+  if [ "$has_runs" = 1 ]; then
     printf '%s\n' "$health"
     return 0
   fi
-  boucle_metrics_enabled || return 0
-  git rev-parse --git-dir > /dev/null 2>&1 || return 0
-  git remote get-url origin > /dev/null 2>&1 || return 0
 
-  local tmp out
-  tmp=$(mktemp -d 2> /dev/null) || return 0
-  out="$tmp/health.jsonl"
-  if git fetch -q --depth 1 origin "$BOUCLE_METRICS_BRANCH" 2> /dev/null \
-    && git cat-file -p "FETCH_HEAD:$BOUCLE_METRICS_RAW_DIR/${iid}.jsonl" \
-      > "$out" 2> /dev/null \
-    && [ -s "$out" ]; then
-    printf '%s\n' "$out"
+  # Branch unreadable for any reason (disabled, not a repo, no remote, fetch
+  # failed): the local file is all there is. A caller with neither gets
+  # nothing, as before.
+  local branch_log=""
+  if boucle_metrics_enabled \
+    && git rev-parse --git-dir > /dev/null 2>&1 \
+    && git remote get-url origin > /dev/null 2>&1; then
+    local tmp
+    tmp=$(mktemp -d 2> /dev/null) || tmp=""
+    if [ -n "$tmp" ]; then
+      branch_log="$tmp/branch.jsonl"
+      if ! { git fetch -q --depth 1 origin "$BOUCLE_METRICS_BRANCH" 2> /dev/null \
+        && git cat-file -p "FETCH_HEAD:$BOUCLE_METRICS_RAW_DIR/${iid}.jsonl" \
+          > "$branch_log" 2> /dev/null \
+        && [ -s "$branch_log" ]; }; then
+        branch_log=""
+      fi
+      if [ -z "$branch_log" ]; then
+        rm -rf "$tmp"
+      fi
+    fi
+  fi
+
+  if [ -z "$branch_log" ]; then
+    [ "$has_local" = 1 ] && printf '%s\n' "$health"
     return 0
   fi
-  rm -rf "$tmp"
+  if [ "$has_local" = 0 ]; then
+    printf '%s\n' "$branch_log"
+    return 0
+  fi
+
+  # Both sources: union, branch order preserved, local-only lines appended,
+  # identical lines kept once. `!seen[$0]++` is an exact-line set, not a
+  # regex, so JSON content cannot be misread as a pattern.
+  local merged
+  merged="$(dirname "$branch_log")/merged.jsonl"
+  if command -v awk > /dev/null 2>&1 \
+    && awk '!seen[$0]++' "$branch_log" "$health" > "$merged" 2> /dev/null \
+    && [ -s "$merged" ]; then
+    printf '%s\n' "$merged"
+    return 0
+  fi
+  # awk missing or failed: never lose the run facts to a merge error — the
+  # branch raw log alone is still a better answer than the outcome-only local
+  # file this path exists to stop shadowing.
+  printf '%s\n' "$branch_log"
   return 0
 }
 
@@ -2169,13 +2336,14 @@ boucle_mono_user() {
 # boucle_branch_name <iid>
 #
 # Deterministic readable worker branch name: boucle/<iid>-<slug>. The slug is
-# derived from the issue title (lowercase, kebab-case, max 40 chars, truncated
-# at a word boundary when possible). The <iid> prefix keeps the protocol
-# identifier stable for lookups — forge_mr_lookup_by_branch prefix-matches on
-# boucle/<iid>, so a title edit that changes the slug does not break the
-# lookup. Falls back to the legacy boucle/<iid> when the title is empty or the
-# fetch fails. MUST be deterministic: same issue → same branch name across
-# iterations.
+# derived from the issue title (ASCII only, lowercase, kebab-case, max 40
+# chars, truncated at a word boundary when possible). The <iid> prefix keeps
+# the protocol identifier stable for lookups — forge_mr_lookup_by_branch
+# prefix-matches on boucle/<iid>, so a title edit that changes the slug does
+# not break the lookup. Falls back to the legacy boucle/<iid> when the title
+# is empty, the fetch fails, or the title has no ASCII letters. MUST be
+# deterministic: same issue → same branch name across iterations — and across
+# runners, whatever locale the runner/image exports (see the fold below).
 boucle_branch_name() {
   local iid="$1"
   local title slug cut
@@ -2184,10 +2352,49 @@ boucle_branch_name() {
     echo "boucle/$iid"
     return 0
   fi
-  # Lowercase, replace non-alphanumeric runs with '-', trim leading/trailing '-'.
-  slug=$(printf '%s' "$title" \
-    | tr '[:upper:]' '[:lower:]' \
-    | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')
+  # Locale-independent, ASCII-only slug. The pipeline runs under LC_ALL=C so
+  # tr/sed always see the same BYTES: under a UTF-8 locale `é` is one
+  # multi-byte character that the negated class below leaves in place, under
+  # C it is two bytes collapsed to '-' — the same title then produced two
+  # branch names on two runners (consumer incident: `boucle/432-réponses-…`
+  # and `boucle/432-r-ponses-…`), i.e. a second branch and a second open MR
+  # for one issue.
+  #
+  # Accented Latin letters are folded to their ASCII base BEFORE the
+  # non-alnum collapse: an accent must read as its letter, not as a word
+  # break (é→e, à→a, ç→c, ñ→n, ô→o, ù→u, î→i, œ→oe, æ→ae, ß→ss, upper-case
+  # equivalents included). Plain ASCII titles are untouched. A title with no
+  # transliterable letter (CJK, Arabic, …) collapses to the bare protocol
+  # key instead of a slug made of dashes.
+  #
+  # bash + tr/sed only: this function is sourced by minimal CI shells where
+  # iconv/perl/python are not guaranteed. Each accented letter is spelled out
+  # as a full byte SEQUENCE — never inside a bracket expression, which under
+  # LC_ALL=C would degrade into a set of single bytes and corrupt unrelated
+  # characters sharing a leading byte.
+  slug=$(
+    export LC_ALL=C
+    printf '%s' "$title" \
+      | sed -e '
+        s/à/a/g; s/á/a/g; s/â/a/g; s/ã/a/g; s/ä/a/g; s/å/a/g;
+        s/À/a/g; s/Á/a/g; s/Â/a/g; s/Ã/a/g; s/Ä/a/g; s/Å/a/g;
+        s/æ/ae/g; s/Æ/ae/g;
+        s/ç/c/g; s/Ç/c/g;
+        s/è/e/g; s/é/e/g; s/ê/e/g; s/ë/e/g;
+        s/È/e/g; s/É/e/g; s/Ê/e/g; s/Ë/e/g;
+        s/ì/i/g; s/í/i/g; s/î/i/g; s/ï/i/g;
+        s/Ì/i/g; s/Í/i/g; s/Î/i/g; s/Ï/i/g;
+        s/ñ/n/g; s/Ñ/n/g;
+        s/ò/o/g; s/ó/o/g; s/ô/o/g; s/õ/o/g; s/ö/o/g; s/ø/o/g;
+        s/Ò/o/g; s/Ó/o/g; s/Ô/o/g; s/Õ/o/g; s/Ö/o/g; s/Ø/o/g;
+        s/œ/oe/g; s/Œ/oe/g;
+        s/ß/ss/g;
+        s/ù/u/g; s/ú/u/g; s/û/u/g; s/ü/u/g;
+        s/Ù/u/g; s/Ú/u/g; s/Û/u/g; s/Ü/u/g;
+        s/ý/y/g; s/ÿ/y/g; s/Ý/y/g; s/Ÿ/y/g' \
+      | tr '[:upper:]' '[:lower:]' \
+      | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//'
+  )
   # Truncate to 40 chars at a word boundary if possible.
   if [ "${#slug}" -gt 40 ]; then
     cut="${slug:0:40}"
