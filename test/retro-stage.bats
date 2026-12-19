@@ -794,7 +794,73 @@ digest_run() {
   assert_output --partial "metrics_blackout=wired-failing"
   refute_output --partial "metrics_blackout=wired-mid-window"
   run cat "$TMP/after-mid-zero.md"
-  assert_output --partial "wired-failing — the previous window was wired-mid-window"
+  assert_output --partial "wired-failing — a previous window was classified wired-mid-window"
+  assert_output --partial "content convergence, not heartbeat presence"
+}
+
+@test "digest: a quiet window does not reset the wired-mid-window grace" {
+  # A retro run with no closed issues records blackout=null. Reading only the
+  # last line would reset the grace and let a broken issue-row path alternate
+  # between "watch" and "escalate" forever. The classifier must read the last
+  # NON-NULL class.
+  WORK="$TMP/after-mid-quiet-work"
+  printf '%s\n' '{"schema":1,"timestamp":"2026-10-02T09:00:00Z","event":"heartbeat","source":"doctor"}' \
+    > "$TMP/after-mid-quiet-metrics.jsonl"
+  printf '%s\n' \
+    '{"schema":1,"timestamp":"2026-10-01T00:00:00Z","blackout":"wired-mid-window"}' \
+    '{"schema":1,"timestamp":"2026-10-02T00:00:00Z","blackout":null}' \
+    > "$TMP/after-mid-quiet-retros.jsonl"
+  digest_work "$WORK" "$TMP/after-mid-quiet-metrics.jsonl" "$TMP/after-mid-quiet-retros.jsonl"
+
+  run digest_run "$WORK" "$TMP/after-mid-quiet.md" \
+    '[{"id":25,"title":"Closed","closed_at":"2026-10-03T00:00:00Z"}]'
+  assert_success
+  assert_output --partial "metrics_blackout=wired-failing"
+  refute_output --partial "metrics_blackout=wired-mid-window"
+  run cat "$TMP/after-mid-quiet.md"
+  assert_output --partial "a previous window was classified wired-mid-window"
+}
+
+@test "digest: the bounded watch expires on content convergence, not an in-window heartbeat" {
+  # Once the grace is spent, the second window's zero rows are a live defect
+  # whenever the engine content carries the hook. Requiring a fresh heartbeat
+  # would let a push-path outage downgrade a known issue-row regression to
+  # merely "unwired" and hand the human the wrong fix.
+  WORK="$TMP/after-mid-no-heartbeat-work"
+  printf '%s\n' '{"schema":1,"timestamp":"2026-08-01T09:00:00Z","event":"heartbeat","source":"doctor"}' \
+    > "$TMP/after-mid-no-heartbeat-metrics.jsonl"
+  printf '%s\n' '{"schema":1,"timestamp":"2026-10-01T00:00:00Z","blackout":"wired-mid-window"}' \
+    > "$TMP/after-mid-no-heartbeat-retros.jsonl"
+  digest_work "$WORK" "$TMP/after-mid-no-heartbeat-metrics.jsonl" "$TMP/after-mid-no-heartbeat-retros.jsonl"
+
+  run digest_run "$WORK" "$TMP/after-mid-no-heartbeat.md" \
+    '[{"id":26,"title":"Closed","closed_at":"2026-10-03T00:00:00Z"}]'
+  assert_success
+  assert_output --partial "metrics_blackout=wired-failing"
+  refute_output --partial "metrics_blackout=wired-mid-window"
+  refute_output --partial "metrics_blackout=never-populated"
+  run cat "$TMP/after-mid-no-heartbeat.md"
+  assert_output --partial "content convergence, not heartbeat presence"
+}
+
+@test "digest: a row-less window after wired-failing does not regress to the grace" {
+  # The grace is spent once. Reading the last line would see wired-failing,
+  # miss the wired-mid-window record before it, and grant a new grace to the
+  # very next window — an unbounded watch behind an alternating escalation.
+  WORK="$TMP/after-failing-work"
+  printf '%s\n' '{"schema":1,"timestamp":"2026-10-02T09:00:00Z","event":"heartbeat","source":"doctor"}' \
+    > "$TMP/after-failing-metrics.jsonl"
+  printf '%s\n' \
+    '{"schema":1,"timestamp":"2026-10-01T00:00:00Z","blackout":"wired-mid-window"}' \
+    '{"schema":1,"timestamp":"2026-10-02T00:00:00Z","blackout":"wired-failing"}' \
+    > "$TMP/after-failing-retros.jsonl"
+  digest_work "$WORK" "$TMP/after-failing-metrics.jsonl" "$TMP/after-failing-retros.jsonl"
+
+  run digest_run "$WORK" "$TMP/after-failing.md" \
+    '[{"id":27,"title":"Closed","closed_at":"2026-10-03T00:00:00Z"}]'
+  assert_success
+  assert_output --partial "metrics_blackout=wired-failing"
+  refute_output --partial "metrics_blackout=wired-mid-window"
 }
 
 # ── Escalation: a blackout that only prose describes is repeated forever ──

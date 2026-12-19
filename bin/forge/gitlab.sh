@@ -754,37 +754,74 @@ forge_attachment_download() {
 
 # ── Pipeline / workflow triggering ────────────────────────────────────────
 
+# forge_trigger_fingerprint — stdin, first 12 hex of SHA-256 on stdout.
+# Used only by redacted trigger-health diagnostics. The token value travels
+# through this pipe and NEVER reaches argv or a log line.
+forge_trigger_fingerprint() {
+  sha256sum 2> /dev/null | cut -c1-12
+}
+
+# forge_trigger_probe_diagnostic <listed-json> <reason>
+# Emit ONE redacted stderr line explaining a non-match trigger-health verdict.
+# It carries the project id, the trigger/full-length counts and 12-hex
+# SHA-256 fingerprints only — never a token value or prefix, so it is safe
+# in a CI trace. `reason` is a fixed tag supplied by the caller.
+forge_trigger_probe_diagnostic() {
+  local listed="$1" reason="$2" total full local_fp listed_fp
+  total=$(printf '%s' "$listed" \
+    | jq -r '(if type == "array" then . else [] end) | length' 2> /dev/null || echo "?")
+  full=$(printf '%s' "$listed" \
+    | jq -r '[(if type == "array" then . else [] end)[] | .token? | strings | select(length >= 20)] | length' 2> /dev/null || echo "?")
+  local_fp=$(printf '%s' "${BOUCLE_TRIGGER_TOKEN:-}" | forge_trigger_fingerprint)
+  listed_fp=$(printf '%s' "$listed" \
+    | jq -r '(if type == "array" then . else [] end)[]? | .token? | strings' 2> /dev/null \
+    | while IFS= read -r _tok; do
+      printf '%s' "$_tok" | forge_trigger_fingerprint
+    done \
+    | paste -sd, -)
+  [ -n "$listed_fp" ] || listed_fp="none"
+  echo "[boucle] trigger health probe (redacted): project_id=${BOUCLE_PROJECT_ID:-unset} triggers=$total full_length=$full local_token_fp=$local_fp listed_token_fps=$listed_fp reason=$reason" >&2
+}
+
 forge_trigger_token_status() {
   # stdout: ok | missing | skipped | unknown (contract: bin/forge/common.sh)
-  # GET /projects/:id/triggers lists every pipeline trigger token WITH its
-  # value. A deleted "boucle-loop" trigger is the exact incident pattern
-  # that silently froze a consumer for weeks (webhook → HTTP 404, dispatch
-  # never ran, issues stuck in boucle:triage). Exact-match only — redaction
-  # must never produce a false alarm.
+  # GET /projects/:id/triggers lists pipeline trigger tokens. A deleted
+  # "boucle-loop" trigger is the exact incident pattern that silently froze a
+  # consumer for weeks (webhook → HTTP 404, dispatch never ran, issues stuck
+  # in boucle:triage).
   #
-  # Redaction is PER TOKEN, not per list: GitLab displays a trigger token in
-  # full only for the user who created it and shortens every other one to
-  # four characters. A CI that runs as the bot typically sees its own doctor
-  # trigger in full and the loop trigger (created by the human who installed
-  # boucle) truncated. "At least one full-length token" therefore does NOT
-  # prove the list is unredacted — concluding "missing" on that basis raised
-  # a DEAD alarm on every doctor pass of a healthy consumer. Only a listing
-  # with NO truncated entry can convict. Otherwise exercise the token itself
-  # with a non-destructive probe: a trigger request for a ref that has no
-  # commit is refused with 400 when the token is valid and creates nothing,
-  # and answered 404 when the token is not. Any other outcome → "unknown"
-  # (fail open).
+  # "missing" is loud and prescribes a DESTRUCTIVE remediation (rotate the
+  # trigger), so positive controls must hold first (#254). Without them the
+  # check returns the fail-open "unknown":
+  #   - the project actually queried is the running project
+  #     (BOUCLE_PROJECT_ID == BOUCLE_CI_PROJECT_ID when both are set);
+  #   - the listing settles the question. Redaction is PER TOKEN, not per
+  #     list: GitLab displays a trigger token in full only for the user who
+  #     created it and shortens every other one to four characters. "At
+  #     least one full-length token" therefore does NOT prove the list is
+  #     unredacted — concluding "missing" on that basis raised a DEAD alarm
+  #     on every doctor pass of a healthy consumer. Only a listing with NO
+  #     truncated entry can convict. Otherwise exercise the token itself
+  #     with a non-destructive probe: a trigger request for a ref that has
+  #     no commit is refused with 400 when the token is valid and creates
+  #     nothing, and answered 404 when the token is not. Any other outcome
+  #     → "unknown" (fail open).
+  #
+  # When the runner-reported project id is present (BOUCLE_CI_PROJECT_ID,
+  # the production CI context), non-match verdicts also emit a redacted
+  # stderr diagnostic (counts and fingerprints only) so a human can tell a
+  # dead token from a broken probe.
   if [ -z "${BOUCLE_TRIGGER_TOKEN:-}" ]; then
     echo "unknown"
     return 0
   fi
   local listed verdict
-  listed=$(glab api --hostname "$BOUCLE_FORGE_HOST" \
-    "/projects/$BOUCLE_PROJECT_ID/triggers" 2> /dev/null) || {
+  listed=$(glab api --hostname "${BOUCLE_FORGE_HOST}" \
+    "/projects/${BOUCLE_PROJECT_ID}/triggers" 2> /dev/null) || {
     echo "unknown"
     return 0
   }
-  verdict=$(echo "$listed" | jq -r --arg t "$BOUCLE_TRIGGER_TOKEN" '
+  verdict=$(printf '%s' "$listed" | jq -r --arg t "${BOUCLE_TRIGGER_TOKEN}" '
     (if type == "array" then . else [] end) as $list |
     if ($list | length) == 0 then
       "unknown"
@@ -799,21 +836,68 @@ forge_trigger_token_status() {
     ok | missing | probe) ;;
     *) verdict="unknown" ;;
   esac
-  [ "$verdict" != "probe" ] && {
-    echo "$verdict"
+  if [ "$verdict" = "ok" ]; then
+    echo "ok"
     return 0
-  }
+  fi
+
+  # Positive control: the queried project is the running project whenever
+  # the runner reported its id. A mismatch can never conclude "missing".
+  if [ -n "${BOUCLE_CI_PROJECT_ID:-}" ] && [ "${BOUCLE_PROJECT_ID:-}" != "${BOUCLE_CI_PROJECT_ID}" ]; then
+    forge_trigger_probe_diagnostic "$listed" "project-id-mismatch"
+    echo "unknown"
+    return 0
+  fi
+
+  if [ "$verdict" = "missing" ]; then
+    # The jq decision above already required every listed token to be
+    # full-length; assert a readable listing again as a named control so a
+    # future refactor cannot drop it unnoticed.
+    local full_count
+    full_count=$(printf '%s' "$listed" \
+      | jq -r '[(if type == "array" then . else [] end)[] | .token? | strings | select(length >= 20)] | length' 2> /dev/null || echo 0)
+    case "$full_count" in
+      '' | *[!0-9]*) full_count=0 ;;
+    esac
+    if [ "$full_count" -lt 1 ]; then
+      if [ -n "${BOUCLE_CI_PROJECT_ID:-}" ]; then
+        forge_trigger_probe_diagnostic "$listed" "no-readable-token"
+      fi
+      echo "unknown"
+      return 0
+    fi
+    if [ -n "${BOUCLE_CI_PROJECT_ID:-}" ]; then
+      forge_trigger_probe_diagnostic "$listed" "no-match"
+    fi
+    echo "missing"
+    return 0
+  fi
+
+  # verdict == "probe" (partly redacted listing): settle the token itself
+  # with a non-destructive trigger request for a ref that cannot resolve to a
+  # commit. 400 = valid token ("Reference not found"), 404 = dead token; any
+  # other outcome is inconclusive.
   local resp http_code
   resp=$(curl -s -o /dev/null -X POST \
-    -F "token=$BOUCLE_TRIGGER_TOKEN" \
+    -F "token=${BOUCLE_TRIGGER_TOKEN}" \
     -F "ref=boucle-token-probe-no-such-ref" \
     -w '%{http_code}' \
-    "https://$BOUCLE_FORGE_HOST/api/v4/projects/$BOUCLE_PROJECT_ID/trigger/pipeline" 2> /dev/null) || true
+    "https://${BOUCLE_FORGE_HOST}/api/v4/projects/${BOUCLE_PROJECT_ID}/trigger/pipeline" 2> /dev/null) || true
   http_code="${resp##*$'\n'}"
   case "$http_code" in
     400) echo "ok" ;;
-    404) echo "missing" ;;
-    *) echo "unknown" ;;
+    404)
+      if [ -n "${BOUCLE_CI_PROJECT_ID:-}" ]; then
+        forge_trigger_probe_diagnostic "$listed" "probe-rejected"
+      fi
+      echo "missing"
+      ;;
+    *)
+      if [ -n "${BOUCLE_CI_PROJECT_ID:-}" ]; then
+        forge_trigger_probe_diagnostic "$listed" "probe-inconclusive"
+      fi
+      echo "unknown"
+      ;;
   esac
 }
 
