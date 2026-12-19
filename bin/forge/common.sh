@@ -617,18 +617,26 @@ forge_reaction_canonical() {
 #   token kills the webhook AND every chained re-trigger, both fail-open
 #   and silent). Returns exactly one word on stdout, never exits non-zero:
 #   "ok"      — the configured token matches an existing trigger
-#   "missing" — the token no longer matches any trigger (loud alarm)
+#   "missing" — the token matches no trigger AND the positive controls hold
+#               (the queried project is the running one, and the listing or
+#               the non-destructive probe settled its absence): loud alarm
 #   "skipped" — the forge has no separate trigger token concept (GitHub
 #               dispatches use the bot PAT; the forge_trigger_role WARN
 #               covers that failure mode)
-#   "unknown" — the check could not conclude: API failure, or an answer
-#               that proves neither validity nor absence (fail open, no
-#               alarm)
-#   (GitLab: GET /projects/:id/triggers, exact token match. "missing" is
-#    reported only when the listing carries no shortened token and still
-#    lacks ours; a listing with shortened entries (GitLab shows a token in
-#    full only to the user who created it) is settled by a non-destructive
-#    probe of the token — see bin/forge/gitlab.sh.
+#   "unknown" — the check could not conclude: API failure, empty listing,
+#               truncated listing not settled by the probe, or a failed
+#               positive control (fail open, no alarm). "missing" MUST never
+#               be reported on a probe that could not confirm its own
+#               preconditions; when the runner-reported project id is set
+#               (BOUCLE_CI_PROJECT_ID), a redacted stderr diagnostic
+#               (counts and fingerprints only) accompanies a non-match.
+#   (GitLab: GET /projects/:id/triggers, exact token match. Redaction is per
+#    token — GitLab shows a token in full only to the user who created it.
+#    "missing" is reported without a probe only when the listing carries no
+#    shortened token and still lacks ours; a listing with shortened entries
+#    is settled by a non-destructive probe of the token, and the queried
+#    project must match the runner-reported project id when both are set —
+#    see bin/forge/gitlab.sh.
 #    GitHub: stub returning "skipped".)
 
 # ── Contract: attachment upload (triage visual preview, deliverables) ────

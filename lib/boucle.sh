@@ -535,7 +535,10 @@ boucle_bot_pr_sweep() {
 
 boucle_trigger_health() {
   local status
-  status=$(forge_trigger_token_status 2> /dev/null || true)
+  # Do NOT silence forge stderr here: the redacted probe diagnostic (#254)
+  # travels on it, and the doctor shows it to the human. Callers that render
+  # a persistent surface (the board) can still suppress it at their call site.
+  status=$(forge_trigger_token_status || true)
   echo "${status:-unknown}"
 }
 
@@ -546,10 +549,12 @@ _Maintained by boucle. Edited in place — do not reply here; act on the linked 
 "
   # Trigger health: the one failure mode that makes the WHOLE loop silent
   # (webhook 404s, dispatch never runs, issues pile up in boucle:triage).
-  # The board is the human's entry point — a dead trigger must be visible
-  # here, not only in CI job logs. ok/missing render a line; skipped
-  # (GitHub) and unknown (fail-open) render nothing, so a flaky API call
-  # can never fake an alarm.
+  # The board is the human's entry point — a confirmed dead trigger must be
+  # visible here, not only in CI job logs. "missing" is only emitted after
+  # the probe's positive controls hold (#254), so the destructive remediation
+  # is safe to print. ok renders a line; skipped (GitHub) and unknown
+  # (fail-open, including an inconclusive probe) render nothing so a flaky
+  # API call can never fake an alarm — the doctor log carries the diagnostic.
   local trigger_health
   trigger_health=$(boucle_trigger_health 2> /dev/null || echo "unknown")
   case "$trigger_health" in
@@ -558,7 +563,7 @@ _Maintained by boucle. Edited in place — do not reply here; act on the linked 
 "
       ;;
     missing)
-      body+="⚠️ **Trigger health — DEAD**: \`BOUCLE_TRIGGER_TOKEN\` no longer matches any project trigger. Webhook deliveries fail silently and issues never dispatch. Re-create the trigger token (\`bin/setup\` §6) and re-point the webhook URL (§7).
+      body+="⚠️ **Trigger health — DEAD (confirmed)**: \`BOUCLE_TRIGGER_TOKEN\` matches no project trigger, and the probe confirmed it queried the right project and can read full-length tokens. Webhook deliveries fail silently and issues never dispatch. Re-create the trigger token (\`bin/setup\` §6) and re-point the webhook URL (§7).
 "
       ;;
   esac

@@ -10,6 +10,10 @@
 # Environment contract (set by the CI runner / forge shim):
 #   BOUCLE_WORKSPACE      — checkout directory (CI_PROJECT_DIR / GITHUB_WORKSPACE)
 #   BOUCLE_PROJECT_ID     — project identifier (numeric on GitLab, "owner/repo" on GitHub)
+#   BOUCLE_CI_PROJECT_ID  — the forge-reported project id, kept separate from
+#                           BOUCLE_PROJECT_ID so a trigger-health probe can
+#                           detect a caller that pointed BOUCLE_PROJECT_ID at
+#                           another project (GitLab only; empty elsewhere)
 #   BOUCLE_PROJECT_PATH   — project path (e.g. group/subgroup/project or owner/repo)
 #   BOUCLE_FORGE_HOST     — forge API host
 #   BOUCLE_DEFAULT_BRANCH — default branch name (master / main)
@@ -48,6 +52,11 @@ forge_init
 # Map forge-specific predefined vars to BOUCLE_* if not already set.
 : "${BOUCLE_WORKSPACE:=${CI_PROJECT_DIR:-${GITHUB_WORKSPACE:-$(pwd)}}}"
 : "${BOUCLE_PROJECT_ID:=${CI_PROJECT_ID:-}}"
+# Keep the runner-reported project id even when BOUCLE_PROJECT_ID was
+# overridden earlier. forge_trigger_token_status compares the two before it
+# declares a trigger token dead (#254): a mismatch means the probe queried a
+# project that is not the running one, so "missing" would be a false alarm.
+: "${BOUCLE_CI_PROJECT_ID:=${CI_PROJECT_ID:-}}"
 : "${BOUCLE_PROJECT_PATH:=${CI_PROJECT_PATH:-}}"
 : "${BOUCLE_FORGE_HOST:=${GITLAB_HOST:-github.com}}"
 : "${BOUCLE_DEFAULT_BRANCH:=${CI_DEFAULT_BRANCH:-master}}"
@@ -71,7 +80,7 @@ fi
 : "${BOUCLE_TRIGGER_PAYLOAD:=${TRIGGER_PAYLOAD:-${GITHUB_EVENT_PATH:-}}}"
 : "${BOUCLE_BOT_USERNAME:=up-bot}"
 
-export BOUCLE_WORKSPACE BOUCLE_PROJECT_ID BOUCLE_PROJECT_PATH BOUCLE_FORGE_HOST \
+export BOUCLE_WORKSPACE BOUCLE_PROJECT_ID BOUCLE_CI_PROJECT_ID BOUCLE_PROJECT_PATH BOUCLE_FORGE_HOST \
   BOUCLE_DEFAULT_BRANCH BOUCLE_PIPELINE_SOURCE BOUCLE_JOB_ID \
   BOUCLE_JOB_URL BOUCLE_TRIGGER_PAYLOAD BOUCLE_BOT_USERNAME
 
