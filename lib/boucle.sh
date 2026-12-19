@@ -58,6 +58,115 @@ job_link() {
   printf '\n\n[🔍 Job log & agent transcript](%s) — the `agent-output.log` artifact shows what the agent actually did.' "$url"
 }
 
+# ── Payload-derived values (#305) ───────────────────────────────────────
+# A webhook payload, a forge list response and a human's branch/label naming
+# are input the pipeline does not control. `set -u` is the correct policy;
+# treating "the field is always there" as an invariant is the defect: a
+# variant shape then dies with `VAR: unbound variable`, a hard job kill with
+# no terminal, no skip reason and no metrics row.
+
+# require_json_field <payload-file> <jq-path> [default]
+#
+# Read ONE value from a payload or forge response and never crash on its
+# shape:
+#   - field present and non-empty → echo it, return 0
+#   - field absent/empty, default given → echo the default, log the
+#     substitution on stderr, return 0
+#   - field absent/empty, no default → echo nothing, return 1. The caller
+#     records the reason with `boucle_skip` (or handles an explicit
+#     fallback); a missing payload field is never an unbound expansion.
+#   - payload missing/unreadable/malformed → same as absent: jq's exit code
+#     is swallowed here, never a hard kill.
+#
+# <jq-path> is a jq filter path (`.merge_request.source_branch`); a fallback
+# chain (`.a // .b`) is allowed because the caller's code pins it.
+#
+#   branch=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" \
+#     '.merge_request.source_branch') \
+#     || boucle_skip "note on MR has no source_branch"
+require_json_field() {
+  local file="${1-}" path="${2-}" default="${3-}" value="" has_default=0
+  if [ "$#" -ge 3 ]; then
+    has_default=1
+  fi
+  if [ -n "$file" ] && [ -f "$file" ] && [ -r "$file" ] && [ -n "$path" ]; then
+    value=$(jq -r "$path" "$file" 2> /dev/null) || value=""
+    # jq prints JSON null for an absent path; false and 0 are real values
+    # the payload may carry (a boolean flag, a count) and MUST survive.
+    if [ "$value" = "null" ]; then
+      value=""
+    fi
+  fi
+  if [ -n "$value" ]; then
+    printf '%s\n' "$value"
+    return 0
+  fi
+  if [ "$has_default" -eq 1 ]; then
+    printf '[boucle] default: %s absent from %s; using %s\n' \
+      "$path" "$file" "${default:-<empty>}" >&2
+    printf '%s\n' "$default"
+    return 0
+  fi
+  return 1
+}
+
+# boucle_skip <reason> — end a webhook-driven job as a COMPLETED skip.
+#
+# A payload-shape variation is not an engine crash: print the machine-
+# readable marker operators and retro collection grep for, then exit 0.
+# When the dispatch stage's anti-accumulation trap is loaded, route through
+# dispatch_noop so the skip is recorded as a legitimate no-op; every other
+# stage just exits 0.
+boucle_skip() {
+  printf '[boucle] skip: %s\n' "${1:-unspecified}"
+  if declare -F dispatch_noop > /dev/null 2>&1; then
+    dispatch_noop
+  fi
+  exit 0
+}
+
+# boucle_normalize_label <label> — canonical detail state of a boucle label.
+#
+# Strips surrounding whitespace, the `boucle:` namespace and an accidental
+# doubled colon (`boucle::todo`). Gross-axis labels (`boucle::status::*`)
+# normalize to `status::*` and never match a detail-state vocabulary. A
+# non-boucle label is returned unchanged; callers decide whether to accept
+# it (catchup requires the boucle namespace before matching a detail state).
+boucle_normalize_label() {
+  local label="${1-}"
+  label="${label#"${label%%[![:space:]]*}"}"
+  label="${label%"${label##*[![:space:]]}"}"
+  case "$label" in
+    boucle:*) label="${label#boucle:}" ;;
+  esac
+  label="${label#:}"
+  # `boucle: todo` (a separator typo) is the same detail label as
+  # `boucle:todo`; trim the inner whitespace as well as the outer.
+  label="${label#"${label%%[![:space:]]*}"}"
+  label="${label%"${label##*[![:space:]]}"}"
+  printf '%s\n' "$label"
+}
+
+# boucle_branch_issue_iid <branch> — canonical issue IID of a loop branch.
+#
+# Accepts `boucle/<iid>-<slug>` (the loop's own form) and the ref-qualified
+# `refs/heads/boucle/...` some forge APIs return. Echoes the numeric IID and
+# returns 0; a branch outside the loop returns 1, so callers can skip with a
+# reason instead of matching an unset variable.
+boucle_branch_issue_iid() {
+  local branch="${1-}" candidate
+  case "$branch" in
+    refs/heads/*) branch="${branch#refs/heads/}" ;;
+  esac
+  case "$branch" in
+    boucle/*) candidate="${branch#boucle/}" ;;
+    *) return 1 ;;
+  esac
+  candidate="${candidate%%[!0-9]*}"
+  [ -n "$candidate" ] || return 1
+  printf '%s\n' "$candidate"
+}
+
 # ── Scheduled maintenance issues (#39) ──────────────────────────────────
 
 # Boucle has exactly one entry point: a human creates an issue. Its only
