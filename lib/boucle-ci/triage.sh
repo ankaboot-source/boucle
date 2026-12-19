@@ -888,7 +888,7 @@ gh variable set BOUCLE_UPDATE_DISABLE --body true
   "$BOUCLE_HOME/bin/collapse-duplicate-notes" triage "$BOUCLE_PROJECT_ID" "$IID" "$PRE_RUN_TRIAGE_ID" "$BOUCLE_FORGE_HOST" || true
 
   # ── Recurring-theme detection (non-blocking context tag) ──────────
-  RECURRING_REFS=$(parse_recurring_marker "$(printf '[{"body":%s,"created_at":"2026-01-01T00:00:00Z"}]' "$(printf '%s' "$COMMENT" | jq -Rs .)")")
+  RECURRING_REFS=$(parse_recurring_marker "$(printf '[{"body":%s,"created_at":"2026-01-01T00:00:00Z"}]' "$(printf '%s' "$COMMENT" | jq -Rs .)")" "$IID")
   if [ -n "$RECURRING_REFS" ]; then
     CURRENT_LABELS=$(forge_issue_labels_get "$IID" 2> /dev/null || echo "")
     if ! echo ",$CURRENT_LABELS," | grep -q ",boucle:recurring,"; then
@@ -1187,6 +1187,9 @@ You can validate the ${mr_term} when it is ready. To stop auto-approving the spe
                     next
                 }
                 /^## Sub-issues/ { next }
+                # The spec folds this section inside a `<details>` block;
+                # its closing tag is chrome, never part of a sub-issue body.
+                /^<\/details>/ { next }
                 # Capture "Depends on: #N, #M" as a DEPS: record prefix.
                 # N and M are 1-based sibling indices (NOT GitLab IIDs).
                 /^Depends on:[[:space:]]*#/ {

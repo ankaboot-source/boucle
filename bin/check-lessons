@@ -63,18 +63,19 @@ class _DuplicateKeyLoader(yaml.SafeLoader):
 
     def __init__(self, stream):
         super().__init__(stream)
-        self.duplicate_keys = []  # [(key, 1-based line of the repeat), ...]
+        # [(key, 1-based line first seen, 1-based line of each repeat), ...]
+        self.duplicate_keys = []
 
     def construct_mapping(self, node, deep=False):
-        seen = set()
+        first_at = {}
         for key_node, _ in node.value:
             key = self.construct_object(key_node, deep=deep)
+            line = key_node.start_mark.line + 1
             try:
-                if key in seen:
-                    self.duplicate_keys.append(
-                        (key, key_node.start_mark.line + 1))
+                if key in first_at:
+                    self.duplicate_keys.append((key, first_at[key], line))
                 else:
-                    seen.add(key)
+                    first_at[key] = line
             except TypeError:
                 # Unhashable key (a mapping/sequence) — let PyYAML report it.
                 continue
@@ -82,6 +83,10 @@ class _DuplicateKeyLoader(yaml.SafeLoader):
 
 
 def load_lessons(path):
+    # PyYAML collapses a repeated key silently — the LAST definition wins. A
+    # lesson numbered like an earlier one therefore does not fail to parse:
+    # it replaces it, the first vanishes from every prompt, and this gate
+    # used to report the file as valid. Record every repeated key instead.
     with open(path) as f:
         loader = _DuplicateKeyLoader(f)
         try:
@@ -102,11 +107,12 @@ def duplicate_key_errors(path, duplicates):
     mapping key drops an entry entirely, so it is always an error.
     """
     errors = []
-    for key, line in duplicates:
+    for key, first, line in duplicates:
         errors.append(
             f'{path}: duplicate key "{key}" at line {line} '
-            f'(mapping keys must be unique; the YAML loader silently keeps '
-            f'the last, dropping the earlier entry)'
+            f'(first defined at line {first}; mapping keys must be unique — '
+            f'the YAML loader silently keeps the last, dropping the earlier '
+            f'entry)'
         )
     return errors
 

@@ -172,7 +172,7 @@ flowchart LR
 
 | Stage | Trigger (`BOUCLE_ROLE` gating) | `resource_group` | What it does | Script |
 |---|---|---|---|---|
-| `check` | push / MR to default branch, `boucle/*` branches | — | **engine repo:** `bin/check-shell` (bash -n, shellcheck at info severity, trap-handler ordering), shfmt, bats, doc-sync lint. **consumer repo:** `check-boucle-sync` only — the engine's gate is not the consumer's, and running `make check` against their Makefile turned their pipeline red on every push | `lib/boucle-ci/check.sh` |
+| `check` | push / MR to default branch, `boucle/*` branches | — | **engine repo:** `bin/check-shell` (bash -n, shellcheck at info severity, trap-handler ordering, case exhaustiveness), shfmt, bats, doc-sync lint. **consumer repo:** `check-boucle-sync` only — the engine's gate is not the consumer's, and running `make check` against their Makefile turned their pipeline red on every push | `lib/boucle-ci/check.sh` |
 | `dispatch` | webhook (no `BOUCLE_ROLE`) | `boucle-dispatch` | webhook router: parse payload, route to role | `lib/boucle-ci/dispatch.sh` |
 | `triage` | webhook (no `BOUCLE_ROLE`) | — (no `BOUCLE_ISSUE` at eval) | analyse issue, draft spec | `lib/boucle-ci/triage.sh` |
 | `worker` | trigger `BOUCLE_ROLE=worker` | `boucle-issue-$BOUCLE_ISSUE` | implement on `boucle/<iid>-<slug>`, deploy preview | `lib/boucle-ci/worker.sh` |
@@ -293,9 +293,14 @@ sweep. It:
   re-triggers the appropriate role.
 - **Staleness recovery.** Re-triggers stuck worker/reviewer pipelines past
   `BOUCLE_STALENESS_THRESHOLD`, guarded by `issue_has_active_pipeline` (which
-  matches pipelines to the issue via the `BOUCLE_ISSUE` variable — not the
-  unreliable `updated_at` proxy, lesson #33) and a per-issue dedup timestamp
-  (`doctor-triggers/<iid>`).
+  matches pipelines to the issue via the `BOUCLE_ISSUE` variable or, on
+  GitLab, the issue iid carried by a webhook pipeline's `TRIGGER_PAYLOAD` —
+  never the unreliable `updated_at` proxy, lesson #33; "active" includes
+  pipelines still waiting for a runner) and a per-issue dedup timestamp
+  (`doctor-triggers/<iid>`). A stuck `boucle:triage` issue is re-triggered only
+  when both its newest triage note and the `boucle:triage` label are older than
+  15 minutes: before a triage posts, the freshly applied label is the only
+  trace of a run still starting.
 - **Adaptive sweep (fingerprint).** A cheap MONITOR pass fingerprints the
   board; when nothing has moved since the last pass it skips the full sweep.
   A backstop (`BOUCLE_DOCTOR_BACKSTOP`) forces a full sweep regardless, so a
@@ -409,9 +414,23 @@ and the output taxonomy, and [AGENTS.md](AGENTS.md) §"Retro
 `bin/update` keeps a consumer's engine in sync with upstream boucle. It:
 
 - **SYNC_PATHS** — the set of engine files copied from upstream
-  (`bin lib .pi .gitlab-ci.yml|.github/workflows/boucle.yml .jcode/agents
-  .jcode/skills .jcode/UPSTREAM-FIX-WORKFLOW.md`), forge-conditional on the
-  active forge.
+  (`bin lib .jcode .gitlab-ci.yml|.github/workflows/boucle.yml LOOP.md
+  SKILL.md`), the CI file chosen by the active forge. `SKILL.md` is part of
+  the set because the shipped `.jcode/skills/boucle/SKILL.md` link climbs to
+  `ENGINE_DIR/SKILL.md` — without the file the link dangles in a consumer.
+- **Root-doc projection (#283)** — engine-owned docs named in
+  `CONSUMER_ROOT_DOCS` (`BOUCLE_CONSUMER_ROOT_DOCS`, default `SKILL.md`) are
+  projected to the consumer repo root by `propagate_consumer_root_files`.
+  Each carries a `<!-- boucle:propagated v=1 engine=… sha256=… -->` first
+  line recording the sha256 of the engine body; `root_doc_drift_state`
+  classifies the copy as converged (no-op), engine-update (re-propagate) or
+  local-edits/legacy-diverged (back the copy up to
+  `<file>.boucle-local-<hash>`, WARN with the delta, then re-propagate).
+  The backup is committed alongside the file and named in the auto-update
+  commit message. `ARCHITECTURE.md` is NOT in the default set: at a consumer
+  root that name is the consumer's own project document. `bin/doctor --audit`
+  reports local edits as drift instead of letting the next update heal them
+  without a trace.
 - **`BOUCLE_VERSION` forge Variable** — records the current upstream version
   (tag in release mode, HEAD SHA in dev mode). `bin/update` reads it to know
   the current version and writes it back after a successful sync. For
