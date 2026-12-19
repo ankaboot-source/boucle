@@ -352,10 +352,21 @@ forge_reaction_canonical() {
 #   GitHub: gh workflow run or workflow_dispatch API.)
 #
 # forge_pipeline_list_active <issue_iid>
-#   List active pipelines/workflow runs for an issue.
-#   Returns JSON array on stdout, each with: .id, .status, .variables
-#   (or enough to match BOUCLE_ISSUE=<iid>).
+#   List active pipelines/workflow runs for an issue. "Active" covers
+#   every not-yet-started state too: GitLab created/pending/running,
+#   GitHub queued/pending/in_progress — a run waiting for a runner is
+#   in flight, and re-triggering over it duplicates the role run.
+#   Returns JSON array on stdout, each with: .id, .status (the real one).
+#   Matching: the BOUCLE_ISSUE variable for loop-chained pipelines, and
+#   the issue iid of a webhook event (GitLab TRIGGER_PAYLOAD, issue and
+#   note-on-issue events only — never an MR event) for webhook pipelines.
 #   Used by the doctor to check if a pipeline is already running.
+#
+# forge_issue_label_events <iid>
+#   List the issue's label events, oldest first: each with .action
+#   ("add"/"remove"), .created_at and .label.name.
+#   (GitLab: /projects/:id/issues/:iid/resource_label_events; GitHub:
+#   stub returning [], so callers MUST fail open on an empty list.)
 #
 # forge_pipeline_status_for_ref <ref> [event]
 #   Get the status of the latest pipeline/workflow run for a ref.
@@ -586,6 +597,19 @@ forge_reaction_canonical() {
 #   (GitLab: https://<host>/<project>/-/tree/<branch>;
 #    GitHub: https://<host>/<project>/tree/<branch>.)
 
+# ── Contract: member listing (onboarding, #339) ──────────────────────────
+#
+# forge_member_list
+#   List project members/collaborators, one TSV line per member on stdout:
+#   numeric id, login, display name, access level as an integer (0 when
+#   unknown). An empty or failed listing prints nothing — the caller treats
+#   that as "cannot list", never as "no members". GitLab skips non-active
+#   members and members without a username; GitHub derives the level from
+#   .permissions (admin/maintain 40, push 30, pull 20, otherwise 10).
+#   (GitLab: GET /projects/:id/members/all; GitHub:
+#    GET /repos/:owner/:repo/collaborators.)
+
+# ── Contract: attachment upload (triage visual preview) ──────────────────
 # ── Contract: trigger token health ───────────────────────────────────────
 #
 # forge_trigger_token_status
@@ -593,18 +617,26 @@ forge_reaction_canonical() {
 #   token kills the webhook AND every chained re-trigger, both fail-open
 #   and silent). Returns exactly one word on stdout, never exits non-zero:
 #   "ok"      — the configured token matches an existing trigger
-#   "missing" — the token no longer matches any trigger AND the probe passed
-#               its positive controls (same project, readable tokens): loud alarm
+#   "missing" — the token matches no trigger AND the positive controls hold
+#               (the queried project is the running one, and the listing or
+#               the non-destructive probe settled its absence): loud alarm
 #   "skipped" — the forge has no separate trigger token concept (GitHub
 #               dispatches use the bot PAT; the forge_trigger_role WARN
 #               covers that failure mode)
-#   "unknown" — API failure, redacted token list, or a failed positive control
-#               (fail open, no alarm). "missing" MUST never be reported on a
-#               probe that could not confirm its own preconditions; a redacted
-#               stderr diagnostic accompanies the non-match path.
-#   (GitLab: GET /projects/:id/triggers, exact token match; the comparison
-#    only reports "missing" when the list looks unredacted and the queried
-#    project is the running one — see comment.
+#   "unknown" — the check could not conclude: API failure, empty listing,
+#               truncated listing not settled by the probe, or a failed
+#               positive control (fail open, no alarm). "missing" MUST never
+#               be reported on a probe that could not confirm its own
+#               preconditions; when the runner-reported project id is set
+#               (BOUCLE_CI_PROJECT_ID), a redacted stderr diagnostic
+#               (counts and fingerprints only) accompanies a non-match.
+#   (GitLab: GET /projects/:id/triggers, exact token match. Redaction is per
+#    token — GitLab shows a token in full only to the user who created it.
+#    "missing" is reported without a probe only when the listing carries no
+#    shortened token and still lacks ours; a listing with shortened entries
+#    is settled by a non-destructive probe of the token, and the queried
+#    project must match the runner-reported project id when both are set —
+#    see bin/forge/gitlab.sh.
 #    GitHub: stub returning "skipped".)
 
 # ── Contract: attachment upload (triage visual preview, deliverables) ────

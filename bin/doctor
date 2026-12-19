@@ -408,6 +408,46 @@ run_config_audit() {
     fi
   fi
 
+  # ── Consumer root doc drift (#283) ─────────────────────────────────
+  # An engine-owned root doc is a projection: its first line records the
+  # sha256 of the engine body it was copied from. A local edit makes the next
+  # bin/update back the file up and re-propagate it — a silent loss unless the
+  # doctor names it first. ARCHITECTURE.md is consumer-owned and absent from
+  # the default list, so it is never classified here.
+  local engine_dir="."
+  case "${BOUCLE_HOME:-}" in
+    */.boucle) engine_dir="$BOUCLE_HOME" ;;
+  esac
+  if [ "$engine_dir" != "." ] && [ -f "$engine_dir/bin/lib/root-doc-propagation.sh" ]; then
+    # shellcheck source=/dev/null
+    . "$engine_dir/bin/lib/root-doc-propagation.sh"
+    local root_dir="${BOUCLE_HOME%/.boucle}"
+    local consumer_root_docs="${BOUCLE_CONSUMER_ROOT_DOCS:-SKILL.md}"
+    local doc state delta dlines dbytes
+    for doc in $consumer_root_docs; do
+      [ -f "$engine_dir/$doc" ] || continue
+      # Absent at the root is not drift: bin/update seeds it.
+      [ -f "$root_dir/$doc" ] || continue
+      state=$(root_doc_drift_state "$engine_dir/$doc" "$root_dir/$doc") || continue
+      case "$state" in
+        local-edits | legacy-diverged)
+          delta=$(propagation_delta "$engine_dir/$doc" "$root_dir/$doc") || delta="? ?"
+          dlines="${delta%% *}"
+          dbytes="${delta##* }"
+          audit_degraded "root $doc carries local edits ($dlines lines, $dbytes bytes vs the engine copy)" \
+            "Edit upstream in ankaboot-source/boucle: bin/update re-propagates this file and backs up the local copy first. Move consumer-owned content to AGENTS.md or your own project doc."
+          ;;
+        engine-update)
+          audit_advisory "root $doc is a stale engine copy" \
+            "The next bin/update re-propagates it. No action needed."
+          ;;
+        *)
+          pass "root $doc is engine-owned and converged with the engine"
+          ;;
+      esac
+    done
+  fi
+
   # Weighted so blockers dominate: a repo that cannot complete a loop must
   # not score well because everything else is tidy.
   local score=$((100 - AUDIT_BLOCKERS * 40 - AUDIT_DEGRADED * 15 - AUDIT_ADVISORIES * 3))

@@ -13,6 +13,19 @@
 
 <!-- boucle:diagram v=1 types={{diagram_types}} -->
 
+## Questions
+{{questions}}
+
+If no blocking questions, write "none" on its own line.
+
+## Creative proposals *(optional — omit if you did not run Phase 3)*
+{{creative_proposals}}
+
+## Consequences *(optional — omit if you did not run Phase 3)*
+{{consequences}}
+
+<details><summary>📄 Detailed spec — analysis and criteria</summary>
+
 ## Analysis
 {{analysis}}
 
@@ -38,16 +51,7 @@
 
 <!-- boucle:recurring v=1 refs={{prior1}},{{prior2}} -->
 
-## Questions
-{{questions}}
-
-If no blocking questions, write "none" on its own line.
-
-## Creative proposals
-{{creative_proposals}}
-
-## Consequences
-{{consequences}}
+</details>
 
 ## Metadata
 <details><summary>machine block — CI reads this, you do not have to</summary>

@@ -286,3 +286,72 @@ STUB
   refute_output --partial "Trigger health"
   rm -f "$TMPF"
 }
+
+@test "board: GitLab string labels still populate the sections" {
+  # The GitLab /issues endpoint returns .labels as an array of STRINGS, while
+  # GitHub returns objects ({"name":...}). A map(.name) that only handles the
+  # object shape aborts on strings, and the surrounding 2>/dev/null turns the
+  # failure into a silently EMPTY board — every section "Nothing.".
+  TMPF=$(mktemp); board_funcs "$TMPF"
+  run bash -c "
+    source '$TMPF'
+    forge_issue_list_all() {
+      case \"\$1\" in
+        opened)
+          echo '[{\"iid\":432,\"title\":\"Réponses formulaire\",\"updated_at\":\"2026-12-09T15:44:48Z\",\"labels\":[\"boucle:approval\",\"size:s\"]}]'
+          ;;
+        *) echo '[]' ;;
+      esac
+    }
+    boucle_board_render
+  "
+  assert_success
+  assert_output --partial "| #432 |"
+  assert_output --partial "| approval |"
+  rm -f "$TMPF"
+}
+
+@test "board: recurring count reads GitLab string labels too" {
+  TMPF=$(mktemp); board_funcs "$TMPF"
+  run bash -c "
+    source '$TMPF'
+    forge_issue_list_all() {
+      case \"\$1\" in
+        opened)
+          echo '[{\"iid\":77,\"title\":\"Flaky probe\",\"updated_at\":\"2026-12-10T08:00:00Z\",\"labels\":[\"boucle:recurring\",\"bug\"]}]'
+          ;;
+        *) echo '[]' ;;
+      esac
+    }
+    boucle_board_render
+  "
+  assert_success
+  assert_output --partial "1 recurring issue(s) in flight"
+  rm -f "$TMPF"
+}
+
+@test "board: the State column names the section state, not the status marker" {
+  # A live issue carries both its state label (boucle:approval) and the status
+  # marker (boucle::status::human). Filtering the displayed label with
+  # `select($sect_short | index(.))` rebinds `.` to the section array, so the
+  # marker survived the filter and the column read ":status::human" instead of
+  # "approval". Bind the label first (`. as $l | $sect | index($l)`).
+  TMPF=$(mktemp); board_funcs "$TMPF"
+  run bash -c "
+    source '$TMPF'
+    forge_issue_list_all() {
+      case \"\$1\" in
+        opened)
+          echo '[{\"iid\":432,\"title\":\"Réponses formulaire\",\"updated_at\":\"2026-12-09T15:44:48Z\",\"labels\":[\"boucle::status::human\",\"boucle:approval\",\"size:s\"]}]'
+          ;;
+        *) echo '[]' ;;
+      esac
+    }
+    boucle_board_render
+  "
+  assert_success
+  assert_output --partial "| #432 |"
+  assert_output --partial "| approval |"
+  refute_output --partial ":status::human | 2026"
+  rm -f "$TMPF"
+}

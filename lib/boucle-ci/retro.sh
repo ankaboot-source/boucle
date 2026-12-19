@@ -578,19 +578,46 @@ _retro_build_digest() {
   # that is an artefact of the bound. closed_count is the UNBOUNDED in-window
   # count (#153): the blackout banner needs the true size of the window, not
   # the bounded slice.
+  #
+  # Labels stay in the projection so the coverage denominator can exclude the
+  # loop's OWN bookkeeping issues (#175): a boucle:report / boucle:retro /
+  # boucle:board issue is closed by the loop's machinery and no collector row
+  # can exist for it (nothing was dispatched). Both forge payloads expose
+  # labels — GitHub as objects, GitLab as bare strings — so normalise the two
+  # forms before matching.
   local closed_block="" closed_items="[]" closed_window="[]" closed_count=0
   local closed_json
   closed_json=$(forge_issue_list_all closed 2> /dev/null || echo "[]")
   closed_window=$(printf '%s' "$closed_json" | jq -c --arg since "$since" '
     [.[] | select((.pull_request // null) == null)
-     | {iid: ((.iid // .number) | tostring), title: (.title // ""), closed: (.closed_at // "")}
-     | select(.closed >= $since)]
+     | {iid: ((.iid // .number) | tostring),
+        title: (.title // ""),
+        closed: (.closed_at // ""),
+        labels: ((.labels // [])
+                 | map(if type == "string" then . else (.name // "") end))}
+     | select(.closed >= $since)
+     | . + {bookkeeping: (([.labels[]
+                            | select(. == "boucle:report"
+                                     or . == "boucle:retro"
+                                     or . == "boucle:board")]
+                           | length) > 0)}]
     | sort_by(.closed) | reverse' 2> /dev/null || echo "[]")
   closed_items=$(printf '%s' "$closed_window" | jq -c --argjson max "$_RETRO_MAX_CLOSED" '.[0:$max]' 2> /dev/null || echo "[]")
   closed_count=$(printf '%s' "$closed_json" | jq -r --arg since "$since" '
     [.[] | select((.pull_request // null) == null) | select((.closed_at // "") >= $since)] | length' \
     2> /dev/null || echo 0)
   case "$closed_count" in '' | *[!0-9]*) closed_count=0 ;; esac
+
+  # Delivery vs bookkeeping (#175): the coverage denominator is DELIVERY only.
+  # A bookkeeping issue cannot have a row by construction, so counting it would
+  # pin a blackout-report-only window at 0/1 forever and hide the recovery.
+  local delivery_ids bookkeeping_ids delivery_count bookkeeping_count
+  delivery_ids=$(printf '%s' "$closed_window" | jq -c '[.[] | select(.bookkeeping != true) | .iid]' 2> /dev/null || echo "[]")
+  bookkeeping_ids=$(printf '%s' "$closed_window" | jq -c '[.[] | select(.bookkeeping == true) | .iid]' 2> /dev/null || echo "[]")
+  delivery_count=$(printf '%s' "$delivery_ids" | jq -r 'length' 2> /dev/null || echo 0)
+  bookkeeping_count=$(printf '%s' "$bookkeeping_ids" | jq -r 'length' 2> /dev/null || echo 0)
+  case "$delivery_count" in '' | *[!0-9]*) delivery_count=0 ;; esac
+  case "$bookkeeping_count" in '' | *[!0-9]*) bookkeeping_count=0 ;; esac
 
   # ── Anonymise consumer IIDs (S3) ─────────────────────────────────────
   # Renumber #1..#N in order of first appearance (per-issue rows
@@ -606,52 +633,100 @@ _retro_build_digest() {
   map_json=$(printf '%s' "$map_tsv" | jq -Rn '[inputs | split("\t")] | map({key: .[0], value: .[1]}) | from_entries' 2> /dev/null || echo "{}")
   # ── Metrics coverage reconciliation ──────────────────────────────────
   # Coverage is the digest's own blind spot, quantified instead of inferred.
-  # A window holding 3 rows for 33 closed issues reads as "the gates never
-  # ran" when the honest reading is "30 runs emitted no measurement at all":
-  # the question the retro must answer ("did review run?") was unanswerable
-  # for lack of ROWS, not for lack of verdicts. `usable` excludes the coverage
-  # rows a terminal transition writes when it has no health log (coverage:
-  # no-data) — those ARE the gap, counting them as rows would report full
-  # coverage of a window that measured nothing.
-  local coverage_line="" closed_ids="[]"
-  closed_ids=$(printf '%s' "$closed_window" | jq -c '[.[].iid]' 2> /dev/null || echo "[]")
-  coverage_line=$(jq -n -r \
+  # The denominator is DELIVERY issues only (#175): closed issues whose labels
+  # carry none of boucle:report / boucle:retro / boucle:board. Those labels
+  # mark the loop's own bookkeeping — a retro report is closed by the retro
+  # itself and nothing was ever dispatched for it, so a collector row cannot
+  # exist by construction; counting it pinned a blackout-report-only window at
+  # 0/1 forever. Bookkeeping is reported on its own line.
+  #
+  # A row is USABLE only when it carries run facts (#251/#253): the coverage
+  # row a terminal transition writes without a health log (coverage: no-data)
+  # AND a present-but-degenerate "shell" row (runs == 0, or a no_runs
+  # telemetry gap) are both the gap, not a measurement. A shell row used to
+  # read healthier than a missing one; it is now its own counter, never
+  # covered.
+  local coverage_line="" bookkeeping_line="" coverage_warning_line=""
+  local coverage_out metrics_rows_json
+  # Parse per line with `fromjson?` like the counts above: one truncated/corrupt
+  # line (the real engine branch carries a stray non-JSON line) MUST NOT turn
+  # the whole reconciliation into "unavailable". `--slurpfile` requires every
+  # line to parse, so feed the coverage jq an already-tolerant array instead.
+  metrics_rows_json=$(jq -R -s -c '
+    split("\n") | map(fromjson? // empty) | map(select(type == "object"))' \
+    "$tmp/metrics.jsonl" 2> /dev/null) || metrics_rows_json="[]"
+  coverage_out=$(jq -n -r \
     --arg since "$since" \
     --arg fetched "$metrics_fetch" \
     --argjson map "$map_json" \
     --argjson named_max "$_RETRO_MAX_MISSING_IDS" \
-    --argjson closed "$closed_ids" \
-    --slurpfile m "$tmp/metrics.jsonl" '
+    --argjson delivery "$delivery_ids" \
+    --argjson rows "$metrics_rows_json" '
     # Issue rows only: a heartbeat has no issue and is not coverage of one.
-    ($m | map(select(type == "object"))
+    ($rows
         | map(select(.issue != null and .issue != ""))
         | map(select((.timestamp // "") >= $since))) as $window
-    | ($window | map(select(((.telemetry_gap // []) | index("no_health_data")) == null)
-                     | (.issue | tostring))) as $usable
+    # A usable row carries run facts: not a coverage:no-data row, and not a
+    # shell row (explicit runs == 0 or a no_runs gap). A row predating the
+    # run-fact fields has neither marker and stays usable: the shell class is
+    # an EXPLICIT absence of runs, not an old schema.
+    | ($window
+       | map(select(((.telemetry_gap // []) | index("no_health_data")) == null))
+       | map(select(((.telemetry_gap // []) | index("no_runs")) == null))
+       | map(select(.runs != 0))
+       | map(.issue | tostring)) as $usable
     | ($window | map(select(((.telemetry_gap // []) | index("no_health_data")) != null))
        | length) as $nodata
+    | ($window
+       | map(select(((.telemetry_gap // []) | index("no_health_data")) == null))
+       | map(select((((.telemetry_gap // []) | index("no_runs")) != null) or (.runs == 0)))
+       | map(.issue | tostring)) as $shell_issues
     # Dedupe WITHOUT `unique`, which sorts: the closed list is newest-first and
     # the named gaps must keep that order, or the reader has to re-sort them to
     # find the recent ones.
-    | (reduce $closed[] as $i ([]; if index($i) then . else . + [$i] end)) as $c
-    | ($c | map(select(. as $i | ($usable | index($i)) != null))) as $covered
-    | ($c | map(select(. as $i | ($usable | index($i)) == null))) as $missing
+    | (reduce $delivery[] as $i ([]; if index($i) then . else . + [$i] end)) as $d
+    | ($d | map(select(. as $i | ($usable | index($i)) != null))) as $covered
+    | ($d | map(select(. as $i | ($usable | index($i)) == null))) as $missing
+    | ($missing | map(select(. as $i | ($shell_issues | index($i)) != null)) | length) as $shell_missing
     # Only RENUMBERED ids are ever printed: an unmapped integer is a consumer
     # IID and the digest must never carry one (S3).
     | ($missing | map($map[.]) | map(select(. != null))) as $named
-    | "metrics_coverage: \($covered | length)/\($c | length)"
-      + " (usable metrics rows / closed issues in the window; without a row: "
-      + (if ($missing | length) == 0 then "none"
-         elif ($named | length) == 0 then "\($missing | length) (unmapped, omitted)"
-         else (($named[0:$named_max] | join(" "))
-               + (if ($missing | length) > $named_max
-                  then " (+\(($missing | length) - $named_max) more)" else "" end))
-         end)
-      + (if $nodata > 0 then "; coverage rows: \($nodata)" else "" end)
-      + (if $fetched == "yes" then ")" else "; metrics branch NOT fetched)" end)' \
+    | (($named[0:$named_max] | join(" "))
+       + (if ($missing | length) > $named_max
+          then " (+\(($missing | length) - $named_max) more)" else "" end)) as $named_str
+    | [
+        ("metrics_coverage: \($covered | length)/\($d | length)"
+         + " (usable metrics rows / delivery issues in the window; without a row: "
+         + (if ($missing | length) == 0 then "none"
+            elif ($named | length) == 0 then "\($missing | length) (unmapped, omitted)"
+            else $named_str end)
+         + (if $nodata > 0 then "; coverage rows: \($nodata)" else "" end)
+         + (if ($shell_issues | length) > 0 then "; shell rows: \($shell_issues | length) (not counted)" else "" end)
+         + (if $fetched == "yes" then ")" else "; metrics branch NOT fetched)" end)),
+        # A PARTIAL collapse (1/6, 2/100) used to be silent: the banner only
+        # fired on zero rows (#224). This line names how many DELIVERIES lack a
+        # usable row. It deliberately does NOT reuse the `WARNING: metrics`
+        # prefix and never says "blackout": that prefix/word is the exclusive
+        # signal of the total-blackout banner, so a grep for either can never
+        # false-positive on a partial window (LOOP.md invariant).
+        (if (($d | length) > 0) and (($missing | length) > 0)
+         then ("coverage_warning: \($missing | length) of \($d | length) delivery issue(s) lack a usable metrics row: "
+               + (if ($named | length) == 0 then "\($missing | length) (unmapped, omitted)"
+                  else $named_str end)
+               + (if $shell_missing > 0
+                  then "; \($shell_missing) shell row(s) present but not counted"
+                  else "" end))
+         else "" end)
+      ] | @tsv' \
     2> /dev/null || echo "")
+  if [ -n "$coverage_out" ]; then
+    coverage_line=$(printf '%s' "$coverage_out" | cut -f1)
+    coverage_warning_line=$(printf '%s' "$coverage_out" | cut -f2)
+  fi
+  bookkeeping_line="bookkeeping: $bookkeeping_count of $closed_count closed issue(s) excluded from coverage (boucle:report, boucle:retro, boucle:board)."
   if [ -z "$coverage_line" ]; then
     coverage_line="metrics_coverage: unavailable (the reconciliation could not be computed — treat EVERY number below as an undercount)"
+    coverage_warning_line=""
   fi
 
   : > "$tmp/rows.out.jsonl"
@@ -690,11 +765,13 @@ _retro_build_digest() {
   fi
 
   # ── Assemble + scrub ──────────────────────────────────────────────────
-  # A blackout is `closed issues in the window` with `0 metrics rows in the same
-  # window`. Genuinely inactive consumers stay silent: both sides zero is not a
-  # blackout, it is a quiet window.
+  # A blackout is `delivery issues in the window` with `0 metrics rows in the
+  # same window`. Bookkeeping-only windows stay silent: the retro's own report
+  # issues have no row by construction, so they are NOT evidence the collector
+  # is blind (#175). Genuinely inactive consumers stay silent too: both sides
+  # zero is not a blackout, it is a quiet window.
   local blackout=no
-  if [ "$closed_count" -gt 0 ] && [ "$metrics_window_rows" -eq 0 ]; then
+  if [ "$delivery_count" -gt 0 ] && [ "$metrics_window_rows" -eq 0 ]; then
     blackout=yes
   fi
   # Classify once: the banner and the machine marker MUST agree, and the class
@@ -769,8 +846,15 @@ _retro_build_digest() {
     echo "Window: $since → $until"
     echo "Data source: $BOUCLE_METRICS_BRANCH ($fetch_label; metrics rows: $metrics_window_rows in window, $metrics_rows on branch; heartbeats: $metrics_heartbeats on branch; issue rows: $digest_rows, bounded to $_RETRO_MAX_ISSUES; list: $list_label; last metrics row: $last_label; last issue row: $last_issue_label)"
     echo "$coverage_line"
+    echo "$bookkeeping_line"
     if [ "$blackout" = yes ]; then
-      echo "WARNING: metrics blackout — 0 metrics rows for $closed_count closed issue(s) in window; the retro evidence layer is missing: ${blackout_cause}."
+      echo "WARNING: metrics blackout — 0 metrics rows for $delivery_count closed issue(s) in window; the retro evidence layer is missing: ${blackout_cause}."
+    fi
+    # Partial coverage gets its own line, never the banner's prefix (see the
+    # jq comment above). A total blackout already prints the louder banner, so
+    # the partial line is suppressed there to avoid saying the same thing twice.
+    if [ "$blackout" != yes ] && [ -n "$coverage_warning_line" ]; then
+      echo "$coverage_warning_line"
     fi
     echo "Anonymisation: every consumer identifier is ALREADY replaced by retro_scrub — [consumer], [host], [user], [email], boucle/N-. Do not try to de-anonymise; the generics are the data."
     echo
@@ -815,7 +899,8 @@ _retro_build_digest() {
     echo "- terminal: done | human (from the metrics row); unknown when no metrics row exists."
     echo "- verdicts: reviewer/e2e outcomes. escalations: the non-verdict outcome signals (build-fail, no-changes, not-mergeable, ...)."
     echo "- gaps (per row): what that row could NOT measure — no_runs, model_unavailable, tokens_unavailable, cost_unavailable, verdict_missing, terminal_unknown. An empty verdicts array with runs > 0 IS a gap: the gates either did not run or their outcome was lost, and neither is a pass."
-    echo "- metrics_coverage: usable metrics rows / closed issues in the window. A closed issue with no row is delivery this digest cannot see at all — report the gap, never read the absence as a zero."
+    echo "- metrics_coverage: usable metrics rows / delivery issues in the window. Bookkeeping issues (closed issues labelled boucle:report, boucle:retro or boucle:board) are excluded from the denominator and counted on the bookkeeping line. A row is usable only when it carries run facts: a coverage row (coverage: no-data) and a shell row (runs = 0) are the gap, never a measurement. A delivery with no usable row is delivery this digest cannot see at all — report the gap, never read the absence as a zero."
+    echo "- coverage_warning: when some delivery issues lack a usable row, this line names how many (with their per-window renumbered ids) and how many of those are shell rows. It is the partial-coverage finding; the total-evidence banner is the only line carrying the machine banner prefix."
     echo "- tokens / cost_usd: null when no run reported a number — never a fake zero; gaps names which fields are missing and why."
     echo "- issue numbers are renumbered per window (#1..#N in order of first appearance); branch prefixes are anonymized by the scrub."
     echo "- data source: metrics rows are the collector's per-ISSUE rows in the window; on branch = all of them. heartbeats are liveness rows with no issue data — they prove the push path works and never count as evidence. The last metrics row is the newest row of any kind; the last issue row is the newest measurement. A line beginning 'WARNING: metrics' means the window has closed issues but no metrics evidence — cite it verbatim; never read the empty aggregates as 'no activity'. When the evidence layer is missing, the stage ALSO emits a machine-readable classification on stdout; that is the signal CI acts on, not this file. \`wired-mid-window\` is a grace state — the hook landed after this window's terminals — so the stage watches the next window instead of failing; every other class escalates."

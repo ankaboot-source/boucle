@@ -171,6 +171,94 @@ setup() {
   refute_stderr --partial "glptt-zzzzzzzzzzzzzzzzzzzzzz"
 }
 
+@test "gitlab forge_trigger_token_status: missing list is trusted without a probe" {
+  # A fully unredacted listing that lacks our token is proof enough: the
+  # end-to-end probe must not run (one network call less per doctor pass).
+  run bash -c '
+    BOUCLE_PROJECT_ID="126561"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    BOUCLE_TRIGGER_TOKEN="glptt-abcdefghijklmnopqrstuvwx"
+    glab() { echo "[{\"id\":9,\"token\":\"glptt-zzzzzzzzzzzzzzzzzzzzzz\",\"description\":\"other\"}]"; }
+    curl() { echo "PROBE-RAN" >&2; echo "400"; }
+    source bin/forge/gitlab.sh
+    forge_trigger_token_status
+  '
+  assert_success
+  assert_output "missing"
+}
+
+# GitLab lists a trigger token in full only for the user who created it;
+# tokens created by someone else (typically the human who installed the
+# loop, when the CI runs as the bot) come back shortened to four characters.
+# A listing that mixes both shapes is therefore NOT "demonstrably
+# unredacted": our token may simply be one of the truncated entries. The
+# only trustworthy check is then to exercise the token itself.
+
+@test "gitlab forge_trigger_token_status: ok when a partly redacted list lacks our token and the probe is accepted" {
+  run bash -c '
+    BOUCLE_PROJECT_ID="126561"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    BOUCLE_TRIGGER_TOKEN="glptt-abcdefghijklmnopqrstuvwx"
+    glab() { echo "[{\"id\":9,\"token\":\"glptt-zzzzzzzzzzzzzzzzzzzzzz\",\"description\":\"boucle-doctor\"},{\"id\":10,\"token\":\"glpt\",\"description\":\"boucle-loop\"}]"; }
+    curl() { printf "{\"message\":{\"base\":[\"Reference not found\"]}}\n400\n"; }
+    source bin/forge/gitlab.sh
+    forge_trigger_token_status
+  '
+  assert_success
+  assert_output "ok"
+}
+
+@test "gitlab forge_trigger_token_status: missing when a partly redacted list lacks our token and the probe is rejected" {
+  run bash -c '
+    BOUCLE_PROJECT_ID="126561"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    BOUCLE_TRIGGER_TOKEN="glptt-abcdefghijklmnopqrstuvwx"
+    glab() { echo "[{\"id\":9,\"token\":\"glptt-zzzzzzzzzzzzzzzzzzzzzz\",\"description\":\"boucle-doctor\"},{\"id\":10,\"token\":\"glpt\",\"description\":\"boucle-loop\"}]"; }
+    curl() { printf "{\"message\":\"404 Not Found\"}\n404\n"; }
+    source bin/forge/gitlab.sh
+    forge_trigger_token_status
+  '
+  assert_success
+  assert_output "missing"
+}
+
+@test "gitlab forge_trigger_token_status: unknown when a partly redacted list lacks our token and the probe cannot conclude" {
+  run bash -c '
+    BOUCLE_PROJECT_ID="126561"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    BOUCLE_TRIGGER_TOKEN="glptt-abcdefghijklmnopqrstuvwx"
+    glab() { echo "[{\"id\":9,\"token\":\"glptt-zzzzzzzzzzzzzzzzzzzzzz\",\"description\":\"boucle-doctor\"},{\"id\":10,\"token\":\"glpt\",\"description\":\"boucle-loop\"}]"; }
+    curl() { printf "\n000\n"; }
+    source bin/forge/gitlab.sh
+    forge_trigger_token_status
+  '
+  assert_success
+  assert_output "unknown"
+}
+
+@test "gitlab forge_trigger_token_status: probe targets a ref with no commit so no pipeline is created" {
+  # The probe is only non-destructive if the ref it names cannot resolve to
+  # a commit: a valid token then answers 400 "Reference not found" instead of
+  # creating a pipeline.
+  tmp="$(mktemp)"
+  run bash -c '
+    BOUCLE_PROJECT_ID="126561"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    BOUCLE_TRIGGER_TOKEN="glptt-abcdefghijklmnopqrstuvwx"
+    PROBE_ARGS="'"$tmp"'"
+    glab() { echo "[{\"id\":10,\"token\":\"glpt\",\"description\":\"boucle-loop\"}]"; }
+    curl() { printf "%s\n" "$@" > "$PROBE_ARGS"; echo "400"; }
+    source bin/forge/gitlab.sh
+    forge_trigger_token_status
+  '
+  assert_success
+  assert_output "ok"
+  grep -qxF "ref=boucle-token-probe-no-such-ref" "$tmp"
+  grep -qxF "token=glptt-abcdefghijklmnopqrstuvwx" "$tmp"
+  grep -qxF "https://gitlab.example.com/api/v4/projects/126561/trigger/pipeline" "$tmp"
+  rm -f "$tmp"
+}
+
 @test "gitlab forge_trigger_token_status: unknown when the token is unset" {
   run --separate-stderr bash -c '
     BOUCLE_PROJECT_ID="126561"
@@ -192,6 +280,7 @@ setup() {
     BOUCLE_FORGE_HOST="gitlab.example.com"
     BOUCLE_TRIGGER_TOKEN="glptt-abcdefghijklmnopqrstuvwx"
     glab() { echo "[{\"id\":2,\"token\":\"QWe9\"},{\"id\":3,\"token\":\"Ab12\"}]"; }
+    curl() { printf "\n000\n"; }
     source bin/forge/gitlab.sh
     forge_trigger_token_status
   '
@@ -447,5 +536,108 @@ setup() {
   assert_output --partial "note unchanged — skipping write"
   run grep -q "^PUT " "$LOG"
   assert_failure
+  rm -rf "$tmp"
+}
+
+# ── forge_pipeline_list_active (#271) ───────────────────────────────────
+# Shared fixture: three status listings (created / pending / running) and a
+# per-pipeline variable listing. 101 carries an issue webhook payload, 102 a
+# note-on-issue payload, 103 a merge_request event, 104 BOUCLE_ISSUE, 105 a
+# note on a merge request. All payloads use iid 415.
+active_pipelines_fixture() {
+  cat > "$tmp/run.sh" <<'SCRIPT'
+BOUCLE_PROJECT_ID="126561"
+BOUCLE_FORGE_HOST="gitlab.example.com"
+PAYLOAD_ISSUE='{"object_kind":"issue","action":"open","object_attributes":{"iid":415,"title":"t"}}'
+PAYLOAD_NOTE='{"object_kind":"note","object_attributes":{"noteable_type":"Issue","note":"hello"},"issue":{"iid":415}}'
+PAYLOAD_MR='{"object_kind":"merge_request","object_attributes":{"iid":415,"source_branch":"boucle/415-slug"}}'
+PAYLOAD_MR_NOTE='{"object_kind":"note","object_attributes":{"noteable_type":"MergeRequest","note":"x"},"merge_request":{"iid":415}}'
+glab() {
+  local path="" a
+  for a in "$@"; do
+    case "$a" in /projects/*) path="$a" ;; esac
+  done
+  printf "%s\n" "$path" >> "$TEST_LOG"
+  case "$path" in
+    *"/pipelines?status=created"*) printf '[{"id":101,"status":"created"}]\n' ;;
+    *"/pipelines?status=pending"*) printf '[{"id":102,"status":"pending"},{"id":105,"status":"pending"}]\n' ;;
+    *"/pipelines?status=running"*) printf '[{"id":103,"status":"running"},{"id":104,"status":"running"}]\n' ;;
+    *"/pipelines/101/variables"*) jq -nc --arg v "$PAYLOAD_ISSUE" '[{key:"TRIGGER_PAYLOAD",value:$v,variable_type:"file"}]' ;;
+    *"/pipelines/102/variables"*) jq -nc --arg v "$PAYLOAD_NOTE" '[{key:"TRIGGER_PAYLOAD",value:$v,variable_type:"file"}]' ;;
+    *"/pipelines/103/variables"*) jq -nc --arg v "$PAYLOAD_MR" '[{key:"TRIGGER_PAYLOAD",value:$v,variable_type:"file"}]' ;;
+    *"/pipelines/105/variables"*) jq -nc --arg v "$PAYLOAD_MR_NOTE" '[{key:"TRIGGER_PAYLOAD",value:$v,variable_type:"file"}]' ;;
+    *"/pipelines/104/variables"*) printf '[{"key":"BOUCLE_ISSUE","value":"415"},{"key":"BOUCLE_ROLE","value":"triage"}]\n' ;;
+    *) printf '[]\n' ;;
+  esac
+}
+source bin/forge/gitlab.sh
+forge_pipeline_list_active "${1:-415}" | jq -c 'sort_by(.id)'
+SCRIPT
+}
+
+@test "gitlab forge_pipeline_list_active matches webhook pipelines by TRIGGER_PAYLOAD, never MR events (#271)" {
+  # A webhook dispatch pipeline carries no BOUCLE_ISSUE — only the raw
+  # event. The guard MUST still see it as in flight for the issue, and
+  # MUST NOT mistake a merge_request event (or a note on one) for issue
+  # work: MR iids are a different sequence.
+  tmp=$(mktemp -d)
+  LOG="$tmp/calls.log"
+  active_pipelines_fixture
+  run env TEST_LOG="$LOG" bash "$tmp/run.sh" 415
+  assert_success
+  assert_output '[{"id":101,"status":"created"},{"id":102,"status":"pending"},{"id":104,"status":"running"}]'
+  rm -rf "$tmp"
+}
+
+@test "gitlab forge_pipeline_list_active lists created, pending and running pipelines (#271)" {
+  tmp=$(mktemp -d)
+  LOG="$tmp/calls.log"
+  active_pipelines_fixture
+  run env TEST_LOG="$LOG" bash "$tmp/run.sh" 415
+  assert_success
+  run grep -c "pipelines?status=" "$LOG"
+  assert_output "3"
+  run grep -q "pipelines?status=created" "$LOG"
+  assert_success
+  run grep -q "pipelines?status=pending" "$LOG"
+  assert_success
+  run grep -q "pipelines?status=running" "$LOG"
+  assert_success
+  rm -rf "$tmp"
+}
+
+@test "gitlab forge_pipeline_list_active returns [] for an issue no pipeline mentions (#271)" {
+  tmp=$(mktemp -d)
+  active_pipelines_fixture
+  run env TEST_LOG="$tmp/calls.log" bash "$tmp/run.sh" 999
+  assert_success
+  assert_output '[]'
+  rm -rf "$tmp"
+}
+
+@test "gitlab forge_issue_label_events reads the issue's resource label events (#271)" {
+  tmp=$(mktemp -d)
+  LOG="$tmp/calls.log"
+  cat > "$tmp/run.sh" <<'SCRIPT'
+BOUCLE_PROJECT_ID="126561"
+BOUCLE_FORGE_HOST="gitlab.example.com"
+glab() {
+  local path="" a
+  for a in "$@"; do
+    case "$a" in /projects/*) path="$a" ;; esac
+  done
+  printf "%s\n" "$path" >> "$TEST_LOG"
+  # Answered newest-first: the function must not depend on the API's
+  # default order, since the doctor reads the newest add event with `last`.
+  printf '%s\n' '[{"id":2,"action":"add","created_at":"2026-12-06T12:00:00.000Z","label":{"name":"boucle:triage"}},{"id":1,"action":"add","created_at":"2026-12-06T10:00:00.000Z","label":{"name":"boucle:triage"}}]'
+}
+source bin/forge/gitlab.sh
+forge_issue_label_events 415 | jq -c 'map(.created_at)'
+SCRIPT
+  run env TEST_LOG="$LOG" bash "$tmp/run.sh"
+  assert_success
+  assert_output '["2026-12-06T10:00:00.000Z","2026-12-06T12:00:00.000Z"]'
+  run grep -q "/projects/126561/issues/415/resource_label_events" "$LOG"
+  assert_success
   rm -rf "$tmp"
 }
