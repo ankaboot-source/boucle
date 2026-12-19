@@ -179,6 +179,12 @@ boucle workflow adapted for interactive execution:
    see — the forge issue list stays truthful, or the loop re-triages
    finished work forever.
 
+Closing the issue is also the measurement seam: the `issues: closed` dispatch
+path appends exactly one `boucle/metrics` row for it (`coverage:no-data`,
+`telemetry_gap` naming `close_without_collected_run` when no run was
+collected). A harness contributes nothing to metrics by itself and MUST NOT
+publish a row manually.
+
 ### FORBIDDEN for interactive agents
 
 - **NEVER** leave a merged issue's branches behind or keep an issue open
