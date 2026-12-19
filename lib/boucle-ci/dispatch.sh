@@ -145,6 +145,34 @@ dispatch_human_actor() {
   [ "${1:-${ACTOR:-}}" != "${BOUCLE_BOT_USERNAME:-}" ]
 }
 
+# dispatch_human_note_work_exists <iid>
+#
+# Whether a worker run ever left a durable trace on issue <iid>: an MR whose
+# source branch is boucle/<iid>[-slug] in ANY state, a remote branch
+# boucle/<iid>[-slug], or a note carrying the worker state marker. Returns 0
+# when such a trace is found, 1 otherwise — INCLUDING when a forge lookup
+# fails or answers nothing. There is no durable "spec approved" marker (the
+# approval label is stripped by the next transition), so a worker trace is
+# the evidence that the spec gate was passed: on "no evidence" the caller
+# routes to triage, never to the worker.
+# shellcheck disable=SC2120
+dispatch_human_note_work_exists() {
+  local iid="$1" key="boucle/$1" state mr branches
+  for state in opened merged closed; do
+    mr=$(forge_mr_lookup_by_branch "$key" "$state" 2> /dev/null || true)
+    [ -n "$mr" ] && return 0
+  done
+  branches=$(forge_branch_list "$key" 2> /dev/null || true)
+  # Boundary matters: forge_branch_list filters by TEXT prefix, and
+  # "boucle/35" is a prefix of "boucle/359-slug".
+  if printf '%s\n' "$branches" | grep -qE "^boucle/${iid}(-|\$)"; then
+    return 0
+  fi
+  forge_issue_notes "$iid" 2> /dev/null \
+    | jq -e --arg marker "$BOUCLE_STATE_MARKER" \
+      'any(.[]; ((.body // "") | contains($marker)))' > /dev/null 2>&1
+}
+
 # dispatch_noop
 #
 # Exit 0 for a LEGITIMATE dispatch no-op (closed-issue guard, bot-event
@@ -175,6 +203,54 @@ dispatch_noop() {
 dispatch_retro_artifact() {
   local labels="${1:-}"
   printf '%s\n' "$labels" | tr ',' '\n' | grep -qxE 'boucle:(retro|report)'
+}
+
+# dispatch_issue_close_action [action]
+#
+# True when this issue webhook is a CLOSE. The two forges spell it differently:
+# GitHub sends action=closed, GitLab sends object_attributes.action=close. The
+# closed-issue guard below sees both and must not mistake one for the other.
+dispatch_issue_close_action() {
+  local action="${1:-${ACTION:-}}"
+  case "$action" in
+    close | closed) return 0 ;;
+  esac
+  return 1
+}
+
+# dispatch_metrics_close_reconcile <iid>
+#
+# Guarantee a metrics row for an issue closed OUTSIDE the loop's terminal label
+# transition. `set_boucle_label` is the only other publisher, so an interactive
+# harness, a PR body `Closes #N`, or a manual close used to leave no row at all
+# while the retro digest still counted the issue as a delivery (#229/#236/#239/
+# #243). This is the close event's seam: it runs on the dispatcher that already
+# exists for every issue webhook, adds no job and no pipeline, and is
+# idempotent — boucle_metrics_publish skips when a row already exists, so an
+# issue that went through the loop's terminal hook is not double-written.
+#
+# The synthesized row is a coverage row, not a delivery: `coverage:no-data`,
+# every measurement null, and `telemetry_gap` names
+# `close_without_collected_run` (alongside `no_health_data`, which is what
+# keeps the digest from counting it as a measured row).
+#
+# Only closes the loop does NOT still own are collected: an in-flight boucle
+# state label (`boucle:working`, `boucle:merging`, ...) means its terminal hook
+# will publish, and a row written now would shadow the real one (the terminal
+# publish is idempotent and would skip). Bookkeeping issues
+# (`boucle:report`/`retro`/`board`) are never deliveries. The doctor backstop
+# collects a close whose terminal hook never lands. Fail-open throughout: a
+# metrics write must never be the thing that fails a close webhook.
+dispatch_metrics_close_reconcile() {
+  local iid="${1:-}" labels
+  [ -n "$iid" ] || return 0
+  type boucle_metrics_publish > /dev/null 2>&1 || return 0
+  labels=$(forge_issue_labels_get "$iid" 2> /dev/null || echo "")
+  if ! boucle_metrics_close_collectable "$labels"; then
+    echo "boucle: issue #$iid is bookkeeping or still owned by an in-flight boucle state — no synthesized metrics row"
+    return 0
+  fi
+  boucle_metrics_publish "$iid" "closed" "no_health_data close_without_collected_run" || true
 }
 
 # dispatch_auto_entry_enabled
@@ -775,6 +851,19 @@ boucle_ci_dispatch() {
       # not the worker. Any other comment at boucle:approval is feedback →
       # re-trigger the worker (the human is reviewing, not approving).
       MR_NOTE_LABELS_FOR_GATE=$(forge_issue_labels_get "$MR_NOTE_ISSUE_IID" 2> /dev/null || echo "")
+      # Loop-ownership guard (#311): the `boucle/<iid>` branch prefix proves
+      # the naming convention, NOT loop ownership — the consumer charter
+      # mandates that interactive harness MRs also commit on
+      # `boucle/<iid>-<slug>` (a differently-named branch makes the merger
+      # unable to resolve it). An issue that carries no boucle label is a
+      # plain issue: a human note on its MR MUST NOT label it, assign the
+      # bot or summon the worker. Both entry routes (boucle:triage label,
+      # bot assignment) leave a boucle label before any loop job runs, so
+      # this already-fetched list is the ownership proof — no extra call.
+      if ! printf '%s\n' "$MR_NOTE_LABELS_FOR_GATE" | tr ',' '\n' | grep -qE '^boucle:{1,2}[a-z]'; then
+        echo "Note on MR !${MR_NOTE_IID} (issue #$MR_NOTE_ISSUE_IID) but the issue carries no boucle label — not the loop's, skipping"
+        dispatch_noop
+      fi
       if echo "$MR_NOTE_LABELS_FOR_GATE" | grep -q "boucle:approval"; then
         MR_NOTE_BODY=$(dispatch_note_body)
         MR_NOTE_FIRST_LINE=$(printf '%s' "$MR_NOTE_BODY" | head -n 1 | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
@@ -852,6 +941,16 @@ boucle_ci_dispatch() {
         GUARD_BOT_ASSIGNED=true
       fi
       if [ "$GUARD_BOT_ASSIGNED" != "true" ]; then
+        # A close is the one event that must always leave a measurement, even
+        # when it never passed through the loop (interactive harness, PR body
+        # `Closes #N`, manual close). Collect it BEFORE the no-op — the write
+        # is a side effect of the close, not loop work, so the job still exits
+        # via dispatch_noop: .boucle-issue would re-trigger triage on a closed
+        # issue, and .boucle-noop is precisely what keeps the anti-accumulation
+        # EXIT trap from turning a legitimate metadata write into a failure.
+        if [ "$OBJECT_KIND" = "issue" ] && dispatch_issue_close_action "$GUARD_ACTION"; then
+          dispatch_metrics_close_reconcile "$IID" || true
+        fi
         echo "boucle: issue #$IID is closed — skipping $OBJECT_KIND webhook (no-op on closed issue)"
         dispatch_noop
       fi
@@ -1218,9 +1317,22 @@ boucle_ci_dispatch() {
     # boucle:human are silently ignored (the loop is paused, waiting for
     # a terminal action like MR approval or manual re-assignment). The
     # human expects their comment to be acted on, not ignored.
+    #
+    # But that only holds once a worker run happened. An issue also lands on
+    # boucle:human BEFORE any implementation: triage escalates there
+    # pre-implementation (size L, NEEDS-SPLIT without sub-issues, unreadable
+    # or incomplete spec, model failure), and an author can park an
+    # unapproved spec there by swapping boucle:spec-review for
+    # boucle:human. There, no spec was ever approved and "re-trigger the
+    # worker" makes it implement from the comment alone, with no triage and
+    # no spec gate. Route to TRIAGE unless the worker left a durable trace.
     # dispatch_human_actor handles mono-user mode.
     if [ "$OBJECT_KIND" = "note" ] && dispatch_human_actor; then
-      SHOULD_WORK=true
+      if dispatch_human_note_work_exists "$IID"; then
+        SHOULD_WORK=true
+      else
+        SHOULD_TRIAGE=true
+      fi
     fi
   elif echo "$LABELS" | grep -q "boucle:working"; then
     # Amend-in-flight (issue #2): a human comment on an issue at

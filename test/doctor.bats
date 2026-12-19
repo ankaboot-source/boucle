@@ -647,3 +647,113 @@ doctor_metrics_run() {
   refute_output --partial "never wired"
   assert_output --partial "FAILURES=0"
 }
+
+# ── Recover stuck boucle:triage (#271) ─────────────────────────────────
+
+extract_stuck_triage_recovery() {
+  awk '
+    p == 1 { print }
+    p == 1 && /^  # ── Recover orphaned triages on UNLABELED open issues/ { exit }
+    /^  # ── Recover stuck boucle:triage issues/ { p = 1 }
+  ' lib/boucle-ci/doctor.sh
+}
+
+@test "doctor stuck-triage recovery reads the newest triage note: notes are newest-first, so first is the newest (#271)" {
+  # Trap: `first` looks like "the oldest note" but forge_issue_notes is
+  # newest-first by contract (bin/forge/github.sh reverses GitHub's
+  # ascending list to honour it). `last` would read the OLDEST triage and
+  # let the 15 min grace window expire on every re-triaged issue.
+  block=$(extract_stuck_triage_recovery)
+  echo "$block" | grep -F 'contains("<!-- boucle:triage"))] | first | .id // 0'
+  if echo "$block" | grep -F 'contains("<!-- boucle:triage"))] | last |'; then
+    return 1
+  fi
+}
+
+@test "doctor stuck-triage recovery skips when boucle:triage was (re)applied under 15 min ago (#271)" {
+  # Before it posts anything, an in-flight triage leaves only the label
+  # behind: the guard reads the label's own age from the label events and
+  # must sit BEFORE the re-trigger.
+  block=$(extract_stuck_triage_recovery)
+  guard=$(echo "$block" | grep -n 'forge_issue_label_events' | head -1 | cut -d: -f1)
+  trigger=$(echo "$block" | grep -n 'chain_to_role "\$IID" ""' | head -1 | cut -d: -f1)
+  [ -n "$guard" ] && [ -n "$trigger" ] && [ "$guard" -lt "$trigger" ]
+  echo "$block" | grep -q 'boucle:triage'
+  echo "$block" | grep -q 'LABEL_AGE'
+}
+
+# Runs the real stuck-triage loop body with the forge and chain calls
+# stubbed, so the skip / re-trigger decisions are exercised, not grepped.
+# $1 = notes JSON (newest-first, per the forge_issue_notes contract)
+# $2 = label events JSON (oldest-first, per forge_issue_label_events)
+# $3 = iid to sweep
+run_stuck_triage_sweep() {
+  cat > "$tmp/sweep.sh" <<'SCRIPT'
+NOTES_JSON="$1"
+LABEL_EVENTS_JSON="$2"
+TRIAGE_ISSUES="$3"
+forge_issue_notes() { printf '%s\n' "$NOTES_JSON"; }
+forge_issue_label_events() { printf '%s\n' "$LABEL_EVENTS_JSON"; }
+issue_has_active_pipeline() { return 1; }
+doctor_should_skip_dedup() { return 1; }
+doctor_mark_triggered() { :; }
+chain_to_role() { printf 'CHAINED %s|%s\n' "$1" "$2" >> "$TEST_LOG"; }
+RECOVERED=0
+eval "$SWEEP_BLOCK"
+SCRIPT
+  # The whole `for ... done` loop, and nothing after it. No backticks in
+  # the test names below: bats runs them as command substitutions.
+  export SWEEP_BLOCK="$(awk '
+    /^  for IID in \$TRIAGE_ISSUES; do$/ { p = 1 }
+    p { print }
+    p && /^  done$/ { exit }
+  ' lib/boucle-ci/doctor.sh)"
+  run env TEST_LOG="$LOG" bash "$tmp/sweep.sh" "$1" "$2" "$3"
+}
+
+triage_label_added() { # $1 = age (e.g. "2 minutes ago")
+  printf '[{"action":"add","created_at":"%s","label":{"name":"boucle:triage"}}]' "$(date -u -d "$1" +%Y-%m-%dT%H:%M:%SZ)"
+}
+
+@test "doctor stuck-triage recovery: boucle:triage re-applied 2 min ago skips the re-trigger (#271)" {
+  tmp=$(mktemp -d); LOG="$tmp/sweep.log"
+  : > "$LOG"
+  run_stuck_triage_sweep '[]' "$(triage_label_added '2 minutes ago')" 415
+  assert_success
+  assert_output --partial "label applied"
+  run cat "$LOG"
+  assert_output ""   # no chain_to_role call recorded
+  rm -rf "$tmp"
+}
+
+@test "doctor stuck-triage recovery: label and note both older than 15 min re-triggers (#271)" {
+  tmp=$(mktemp -d); LOG="$tmp/sweep.log"; : > "$LOG"
+  notes="[$(printf '{"id":2,"body":"<!-- boucle:triage -->","created_at":"%s"}' "$(date -u -d '20 minutes ago' +%Y-%m-%dT%H:%M:%SZ)")]"
+  run_stuck_triage_sweep "$notes" "$(triage_label_added '1 hour ago')" 415
+  assert_success
+  run cat "$LOG"
+  assert_output 'CHAINED 415|'
+  rm -rf "$tmp"
+}
+
+@test "doctor stuck-triage recovery: no label events fails open and re-triggers (#271)" {
+  tmp=$(mktemp -d); LOG="$tmp/sweep.log"; : > "$LOG"
+  run_stuck_triage_sweep '[]' '[]' 415
+  assert_success
+  run cat "$LOG"
+  assert_output 'CHAINED 415|'
+  rm -rf "$tmp"
+}
+
+@test "doctor stuck-triage recovery: a fresh triage note wins over an old label even when an older note exists (#271)" {
+  # Notes are newest-first: the 2-min-old note is read, not the hour-old one.
+  tmp=$(mktemp -d); LOG="$tmp/sweep.log"; : > "$LOG"
+  notes="[$(printf '{"id":3,"body":"<!-- boucle:triage -->","created_at":"%s"},{"id":1,"body":"<!-- boucle:triage -->","created_at":"%s"}' \
+    "$(date -u -d '2 minutes ago' +%Y-%m-%dT%H:%M:%SZ)" "$(date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%SZ)")]"
+  run_stuck_triage_sweep "$notes" "$(triage_label_added '1 hour ago')" 415
+  assert_success
+  assert_output --partial "still in progress, skipping"
+  run cat "$LOG"
+  assert_output ""   # no chain_to_role call recorded
+  rm -rf "$tmp"
+}
