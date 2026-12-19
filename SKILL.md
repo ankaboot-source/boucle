@@ -220,9 +220,11 @@ stateDiagram-v2
     review --> approval: reviewer PASS
     review --> todo: reviewer FAIL (retry, iter < max)
     review --> human: reviewer FAIL (iter cap) / UNCERTAIN / no verdict
+    review --> todo: human comment on the issue (amend)
     approval --> merging: human approved MR (native Approve button)
     approval --> review: MR updated (push to boucle/<iid>-<slug>)
     approval --> human: MR closed without merge
+    approval --> todo: human comment on the issue / bot re-assigned (take back)
     merging --> done: merge succeeded + e2e PASS
     merging --> human: merge conflict / not mergeable
     done --> [*]
@@ -369,8 +371,11 @@ Two re-queue paths exist, and they are **not** equivalent.
 bot to an issue (any idle state: `boucle:human`, `boucle:needs-info` without
 reply, unlabeled, `boucle:todo`, `boucle:spec-review`), the `issue update`
 webhook fires with an assignee change. Dispatch detects `BOT_JUST_ASSIGNED`
-(dispatch.sh:504-539) and routes to triage from any idle state. This is the
-explicit "reopen and resume" signal.
+(dispatch.sh:504-539) and routes to triage from any idle state — EXCEPT
+`boucle:approval`, where the implementation and the MR already exist: there
+the assignment is
+a take-it-back and re-triggers the **worker** (§4.6b), never triage. This
+is the explicit "reopen and resume" signal.
 
 **A plain note on an issue at `boucle:human` is routed by whether a worker
 run ever left a durable trace** — `dispatch_human_note_work_exists` in
@@ -513,6 +518,18 @@ PR's source branch via `forge_mr_get` (it is not in the payload). Without
 this, the PR's (empty) labels would trip the dispatch ABORT gate and human PR
 feedback could never re-trigger the worker.
 
+### 4.6b Comment on the issue at `boucle:review` / `boucle:approval` — worker re-run
+
+A human note on the **issue** (not the MR) while it sits at `boucle:review`
+or `boucle:approval` is feedback, a change request or a question. Dispatch
+rewrites the label to `boucle:todo` and re-triggers the worker with the note
+thread — exactly like `boucle:human` and the in-flight amend at
+`boucle:working`: the existing branch and MR are reused, no new
+implementation starts. Only a text note triggers work; an emoji award or
+label churn does not. Re-assigning the bot at `boucle:approval` is the same
+signal (a take-it-back), routed to the worker rather than triage (§4.1).
+Consumer #432: both signals were silent no-ops before this branch existed.
+
 ### 4.7 Closed-issue guard
 
 Any webhook (note/emoji/update) on a **closed issue** is a no-op
@@ -585,10 +602,25 @@ as a human reply (I7).
 
 The worker branch is `boucle/<iid>-<slug>` (e.g. `boucle/42-fix-nav-link`).
 `boucle_branch_name` (lib/boucle.sh) derives the slug deterministically from
-the issue title: lowercase, kebab-case, max 40 chars, truncated at a word
-boundary when possible. The name MUST stay deterministic — same issue → same
-branch across iterations. When the title is empty or the fetch fails, the
-name falls back to the legacy bare `boucle/<iid>`.
+the issue title: ASCII-only (accented Latin letters are folded to their ASCII
+base, e.g. `é`→`e`, `ç`→`c`, `œ`→`oe`, `ß`→`ss`), lowercase, kebab-case, max
+40 chars, truncated at a word boundary when possible. The pipeline runs under
+`LC_ALL=C`, so the same title yields the same slug whatever locale the runner
+exports — a locale-dependent name once forked a second branch and a second MR
+for one issue. The name MUST stay deterministic — same issue → same branch
+across iterations. When the title is empty, the fetch fails, or it has no
+transliterable ASCII letter, the name falls back to the legacy bare
+`boucle/<iid>`.
+
+When an OPEN MR already exists for the issue, the worker reuses that MR's
+`source_branch` instead of the computed name: `source_branch` is authoritative
+(it carries every prior iteration, whatever the slug), it is fetched and
+checked out from `origin`, and the retry strategies (reset/preserve/rebase)
+apply to it in every runner state. This prevents a title edit (or a legacy
+slug) from forking a second branch and a second MR. The reused branch MUST
+carry the issue's `boucle/<iid>` protocol key — the same prefix-match rule as
+the lookup — so a textual near-match (`boucle/4320-…` for issue 432) never
+captures the checkout.
 
 `boucle/<iid>` remains the **protocol key**: every MR lookup
 (`forge_mr_lookup_by_branch`) prefix-matches on it, so an issue-title edit
