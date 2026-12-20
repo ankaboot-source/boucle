@@ -907,7 +907,7 @@ flowchart TD
   The tutorial covers handing an issue over, approving a spec with 👍,
   what an assignment back means, never editing a `boucle:` label and never
   merging one's own MR.
-- **The interactive-mode guide.** The tutorial links `lib/onboarding/harness.<lang>.md`,
+- **The interactive-mode guide.** The tutorial links `lib/onboarding/harness-<lang>.md`,
   a short guide for people who work with their own coding assistant: what
   boucle adds to interactive work (the issue as the reference description, who
   delivers, shared rules and lessons, docs, status board, taking over), and an

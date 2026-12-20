@@ -249,7 +249,7 @@ _onboarding_body() {
   # The interactive-mode guide lives in the engine, published upstream so the
   # link works in every consumer whatever its install layout (submodule or
   # vendored tree).
-  harness="https://github.com/${BOUCLE_UPSTREAM_REPO:-ankaboot-source/boucle}/blob/main/lib/onboarding/harness.$lang.md"
+  harness="https://github.com/${BOUCLE_UPSTREAM_REPO:-ankaboot-source/boucle}/blob/main/lib/onboarding/harness-$lang.md"
 
   body=$(printf '%s\n' "$template" | _onboarding_render "$login" "$project" "$board" "$loopdoc" "$harness")
   doc_section=$(_onboarding_doc_section "$lang" "$doc_path" "$branch")
