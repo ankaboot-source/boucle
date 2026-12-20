@@ -598,3 +598,4 @@ x
 {"schema":1,"timestamp":"2026-12-20T12:46:47Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"catchup"}
 {"schema":1,"timestamp":"2026-12-20T15:30:08Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"doctor"}
 {"schema":1,"timestamp":"2026-12-20T15:31:00Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"retro"}
+{"schema":1,"timestamp":"2026-12-20T15:31:15Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"post-merge"}
