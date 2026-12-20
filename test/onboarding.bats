@@ -126,15 +126,16 @@ boucle_onboarding_run'
   assert_success
   run grep -q '^> # Test project$' "$TEST_TMP/body"
   assert_success
-  # No boucle:board issue → the board URL falls back to the issues list.
-  run grep -q 'https://gitlab.example.com/group/proj/-/issues$' "$TEST_TMP/body"
+  # The interactive-mode guide is linked from the engine's public repository.
+  run grep -q 'https://github.com/ankaboot-source/boucle/blob/main/lib/onboarding/harness.en.md$' "$TEST_TMP/body"
   assert_success
   run cat "$TEST_TMP/state"
   assert_output "v1:alice,bob"
 }
 
-@test "onboarding: an existing boucle:board issue is linked when present" {
+@test "onboarding: an ONBOARDING.md override can link the boucle:board issue" {
   seed_readme
+  printf 'Board: {{BOARD_URL}} for @{{LOGIN}}\n' > "$TEST_TMP/ONBOARDING.md"
   printf 'v1:alice' > "$TEST_TMP/state"
   run_onboarding "$STUBS"'
 forge_member_list() { printf "1\talice\tAlice\t40\n2\tbob\tBob\t30\n"; }
@@ -143,7 +144,7 @@ forge_issue_create() { printf "%s" "$2" > "$TMP/body"; echo 42; }
 source lib/boucle-ci/onboarding.sh
 boucle_onboarding_run'
   assert_success
-  run grep -q 'https://gitlab.example.com/group/proj/-/issues/77' "$TEST_TMP/body"
+  run grep -q '^Board: https://gitlab.example.com/group/proj/-/issues/77 for @bob$' "$TEST_TMP/body"
   assert_success
 }
 
