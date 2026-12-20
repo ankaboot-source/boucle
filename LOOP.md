@@ -410,6 +410,57 @@ broken UI. `nav_is` compares stdout to the literal `true` instead. A parcours
 that runs zero assertions also exits non-zero — an empty script must never
 read as PASS.
 
+### Deterministic gate (`BOUCLE_GATE_COMMAND`)
+
+`BOUCLE_REVIEW_COMMAND` produces evidence that the reviewer agent still
+grades. The deterministic gate is the opposite: a consumer-supplied command
+whose **exit code is the verdict**. No agent reads its output — a non-zero
+exit or a timeout blocks before any paid work (image descriptions, the
+reviewer agent) is spent.
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `BOUCLE_GATE_COMMAND` | *(empty)* | Consumer-supplied gate command. Exit `0` = PASS; any other exit, or a timeout, blocks. Empty = no gate, reviewer behaviour unchanged. Runs at the MR head and MUST install its own dependencies (e.g. `npm ci && npm test`). |
+| `BOUCLE_GATE_COMMAND_TIMEOUT` | `900` | Max seconds the command may run. Exceeding it kills the command and blocks (`TIMEOUT`, exit `124`) — never a pass. |
+
+The gate runs fail-closed. The reviewer workspace is checked out on the
+default branch, so CI first fetches the MR head and moves the workspace there
+(`refs/merge-requests/<iid>/head` on GitLab, `refs/pull/<iid>/head` on
+GitHub); a head that cannot be reached escalates immediately as
+`gate-unavailable` (side `harness`) — a gate that cannot run never passes.
+An exit `127` (command not found, or its dependencies missing) is treated the
+same way: an environment problem escalates immediately instead of burning
+worker iterations on a gate that cannot change outcome.
+
+- **PASS (exit `0`)** — a SHA-anchored note is posted on the issue and the
+  reviewer prompt carries the result as established fact
+  (`BOUCLE_GATE_EVIDENCE`). The reviewer does NOT re-run the command; it
+  covers only what the command cannot check.
+- **FAIL / TIMEOUT** — the reviewer agent is NOT invoked and no reviewer
+  verdict is posted. The outcome is posted on the issue as a SHA-anchored
+  machine note (`<!-- boucle:gate v=1 status=fail|timeout exit=N sha=<short-sha> -->`)
+  carrying the last 4 KB of output. The block consumes an iteration: the
+  issue is re-labelled for the worker, whose next prompt carries the note
+  (`BOUCLE_GATE_FEEDBACK`). At `BOUCLE_MAX_ITERATIONS` the issue escalates to
+  `boucle:human` with a structured diagnostic (`gate-failure` — side `model`;
+  `gate-timeout` — side `unknown`).
+
+```mermaid
+flowchart TD
+    A[Reviewer stage] --> B{BOUCLE_GATE_COMMAND set?}
+    B -- no --> Z[Reviewer runs unchanged]
+    B -- yes --> C[Checkout MR head]
+    C --> D{head reachable?}
+    D -- no --> H[boucle:human — gate-unavailable]
+    D -- yes --> E[Run gate command]
+    E --> F{GATE_STATUS}
+    F -- PASS --> G[Post pass note<br/>reviewer runs with BOUCLE_GATE_EVIDENCE]
+    F -- FAIL or TIMEOUT --> I[Post block note with log tail]
+    I --> J{"iteration < MAX?"}
+    J -- yes --> K[Re-trigger worker with BOUCLE_GATE_FEEDBACK]
+    J -- no --> L[boucle:human — gate-failure or gate-timeout]
+```
+
 ### Command-mode e2e (`BOUCLE_E2E_COMMAND`)
 
 By default e2e probes a live URL (URL-mode). A non-static-site repo has no
@@ -660,6 +711,10 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_REVIEW_CHECKS_WAIT` | `900` | Max seconds to wait for PR check suites in diff mode. |
 | `BOUCLE_REVIEW_COMMAND` | *(empty)* | Functional navigation checks run against the preview before the reviewer agent, with `$BASE` = `BOUCLE_PREVIEW_URL`. Output is injected into the agent's prompt as evidence. Fail-open on the stage, fail-closed on the verdict. See §Functional navigation checks. |
 | `BOUCLE_REVIEW_COMMAND_TIMEOUT` | `600` | Max seconds the functional check command may run; exceeding it reports `TIMEOUT`. |
+| `BOUCLE_GATE_COMMAND` | *(empty)* | Deterministic gate command run before the reviewer agent, on the MR head: exit `0` = PASS, any other exit blocks (reviewer never runs, issue returns to the worker with the log tail). Fail-closed. Empty = no gate. See §Deterministic gate. |
+| `BOUCLE_GATE_COMMAND_TIMEOUT` | `900` | Max seconds the gate command may run; exceeding it blocks (`TIMEOUT`, exit `124`). |
+| `BOUCLE_GATE_EVIDENCE` | *(empty)* | Auto-managed — the gate PASS fact injected into the reviewer prompt. Do not set manually. |
+| `BOUCLE_GATE_FEEDBACK` | *(empty)* | Auto-managed — the latest gate block note (marker + log tail) injected into the worker prompt. Do not set manually. |
 | `BOUCLE_AGENT_BROWSER` | *(empty)* | Explicit path to the `agent-browser` CLI, bypassing PATH discovery (used by the test suite to inject a stub). |
 | `BOUCLE_BUILD_CMD` | `npm ci && npm run build` | Build command. |
 | `BOUCLE_BUILD_OUTPUT` | `public` | Build output directory. |
