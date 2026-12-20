@@ -12,7 +12,7 @@ Without boucle, an assistant session produces a change whose history stays in th
 2. **You choose who does the work.** Add the `boucle:triage` label (or assign the issue to the bot): the autonomous loop takes the issue, from analysis to production, with a review by an agent. Leave the issue with no `boucle:` label: your own session delivers it. In both cases the change arrives as a merge request reviewed by a human.
 3. **Your assistant reads the same rules as the loop.** The project's rules are in `AGENTS.md`, and the list of mistakes already made is in `LESSONS.yml`. The loop and your assistant read both: a mistake fixed once does not recur.
 4. **The documentation moves with the code.** Every change updates, in the same merge request, the documents it concerns.
-5. **The status board shows who is waiting for what.** {{BOARD_URL}}
+5. **The status board shows who is waiting for what.** It is the project's “boucle — status board” issue: it lists the issues waiting for your answer, in progress or blocked.
 6. **The loop and you can each take over the other's work.** In an issue comment, `boucle pause` puts the loop on hold so you can take an issue in progress, `boucle resume` hands it back, `boucle restart` begins again from the start, and `boucle takeover` prints the steps to follow.
 
 ## An interactive piece of work, step by step
