@@ -41,6 +41,13 @@ type forge_init &> /dev/null && {
 # shellcheck source=/dev/null
 . "$(dirname "${BASH_SOURCE[0]}")/profile.sh" 2> /dev/null || true
 
+# ── Mechanical diff-size limit (#345) ────────────────────────────────────
+# Sourced here so the worker stage (and bin/diff-size, which sources the
+# file directly) share the same counting and exclusion helpers. Fail-open:
+# an install without the file leaves BOUCLE_MAX_DIFF_LINES inert.
+# shellcheck source=/dev/null
+. "$(dirname "${BASH_SOURCE[0]}")/diff-size.sh" 2> /dev/null || true
+
 # ── Escalation context ──────────────────────────────────────────────────
 
 # job_link — markdown pointer to the CI job behind the current run.

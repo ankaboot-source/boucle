@@ -158,6 +158,11 @@ env:
   BOUCLE_UPDATE_MODE: ${{ vars.BOUCLE_UPDATE_MODE || 'release' }}
   BOUCLE_MAX_PARALLEL_ISSUES: ${{ vars.BOUCLE_MAX_PARALLEL_ISSUES || '5' }}
   BOUCLE_MAX_ITERATIONS: ${{ vars.BOUCLE_MAX_ITERATIONS || '5' }}
+  # Mechanical diff-size limit (#345): 0 = disabled. Empty exclude = default
+  # lockfiles + generated output; "none"/"off" excludes nothing. Keep in sync
+  # with the .gitlab-ci.yml default.
+  BOUCLE_MAX_DIFF_LINES: ${{ vars.BOUCLE_MAX_DIFF_LINES || '0' }}
+  BOUCLE_MAX_DIFF_EXCLUDE: ${{ vars.BOUCLE_MAX_DIFF_EXCLUDE || '' }}
   BOUCLE_STALENESS_THRESHOLD: ${{ vars.BOUCLE_STALENESS_THRESHOLD || '2400' }}
   # MUST stay in sync with the .gitlab-ci.yml default and LOOP.md: a build
   # without dependency install exits 127 ("astro: not found") on a fresh

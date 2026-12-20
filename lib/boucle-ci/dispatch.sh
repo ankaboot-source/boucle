@@ -649,6 +649,10 @@ boucle_ci_dispatch() {
         # current boucle label (issue #34):
         #   - terminal (done, human): the loop considers this issue
         #     settled; a close webhook is a no-op.
+        #   - split: the parent was split into sub-issues and has no work
+        #     left. A diff-size overflow past the first iteration (#345)
+        #     leaves the parent's MR open on the preserved branch; closing
+        #     it is housekeeping, never a rejection to redo.
         #   - approval: the user closed the MR without merging while
         #     awaiting approval — a human decision, escalate to
         #     boucle:human rather than restarting the worker.
@@ -658,7 +662,7 @@ boucle_ci_dispatch() {
         MR_LABELS=$(forge_issue_labels_get "$MR_ISSUE_IID")
         CURRENT_BOUCLE=$(echo "$MR_LABELS" | tr ',' '\n' | grep -E '^boucle:(triage|needs-info|spec-review|todo|working|review|approval|merging|done|human|split|blocked)$' | head -1)
         case "$CURRENT_BOUCLE" in
-          boucle:done | boucle:human)
+          boucle:done | boucle:human | boucle:split)
             echo "boucle: issue #$MR_ISSUE_IID is already at $CURRENT_BOUCLE (terminal) — close webhook ignored"
             dispatch_noop
             ;;

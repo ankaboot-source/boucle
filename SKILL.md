@@ -217,6 +217,7 @@ stateDiagram-v2
     working --> review: worker shipped code
     working --> todo: worker no-changes / build-fail (retry, iter < max)
     working --> human: worker iteration cap / API down (exit 4)
+    working --> triage: diff over BOUCLE_MAX_DIFF_LINES (re-split, opt-in)
     review --> approval: reviewer PASS
     review --> todo: reviewer FAIL (retry, iter < max)
     review --> human: reviewer FAIL (iter cap) / UNCERTAIN / no verdict
@@ -326,6 +327,7 @@ harness MUST use the markers correctly or dispatch will misroute its writes.
 | `<!-- boucle:conflict-retry N -->` | `N=<retry-count>` | boucle.sh:1099 (on re-trigger after rebase conflict) | boucle.sh:1085 (jq parse, count retries) | Posted on each re-trigger after a rebase conflict. Bounded retry count — after N retries, the conflict is handed to the worker agent for resolution. |
 | `<!-- boucle:file-blocked v=1 on=N paths=... -->` | `v=1 on=<active-issue> paths=<overlap>` | gates.sh:106 (check_file_gate — defer on file overlap) | gates.sh:192 (unblock path, last marker) | The file-impact gate (LESSONS.yml lesson #62): posted when a worker would edit files claimed by an in-flight sibling issue. The unblock path fires when the named blocker closes. |
 | `<!-- boucle:files v=1 paths=... -->` | `v=1 paths=<impacted-files>` | triage agent (embedded in the spec comment's `## Metadata` section); worker job (lib/boucle-ci/worker.sh, refresh in a separate note after the branch diff) | worker job (jq, find last marker note excluding the spec comment) | File-impact declaration (LESSONS.yml lesson #62): the triage predicts the impacted files inside its spec comment, the worker refreshes the claim in a separate machine note with the actual branch diff. Consumed by `check_file_gate` to defer parallel workers on overlap. |
+| `<!-- boucle:diff-size v=1 status=overflow lines=N limit=N -->` | `v=1 status=overflow lines=<count> limit=<limit>` | lib/diff-size.sh (`boucle_diff_size_gate` overflow note, #345) | `bin/jc` (raw `BOUCLE_ISSUE_NOTES` overflow banner) + triage agent (`Prior discussion`) | Marks a diff-size overflow note: the worker branch changed more lines than `BOUCLE_MAX_DIFF_LINES` (after `BOUCLE_MAX_DIFF_EXCLUDE`), so the reviewer was NOT invoked. The note carries the count, limit, top files and per-file breakdown; the issue is routed back to triage, which MUST answer `NEEDS-SPLIT` and partition the spec into Size S/M sub-issues — unless a human `limit:` note is newer than the overflow note, in which case triage re-queues the worker without splitting. The branch and its commits are preserved. A human comment whose first line is `limit: <n>` or `limit: off` overrides the limit for that issue. |
 | `<!-- boucle:evidence-pack v=1 -->` | `v=1` | bin/build-evidence-pack (header first line of the evidence pack) | — | Marks the auto-generated evidence pack (charter doc snapshot + diff brief) attached to escalations. |
 | `<!-- boucle:allow-list v=1 user=<username> -->` | `v=1 user=<author-username>` | boucle.sh (check_allow_list_gate — rejection note) | — | Posted on an issue whose resolved human reporter is not in `BOUCLE_ALLOWED_USERS`. The issue is not accepted by the loop (no role triggered). Fail-open when the variable is unset (legacy). |
 | `<!-- boucle:interactive v=1 -->` | `v=1` | bin/boucle (cmd_pause, cmd_resume, cmd_restart — interactive harness) | — | Marks a comment posted by the interactive harness (`boucle pause`/`resume`/`restart`). Distinguishes a voluntary human takeover from a `boucle:human` escalation. Informational — dispatch does not act on it. |
@@ -448,7 +450,9 @@ push). Otherwise it re-runs the reviewer on the updated MR.
 ### 4.5 MR close — label-dependent
 
 Closing the MR (not merging) fires `merge_request close` (dispatch.sh:207-258):
-- `boucle:done` / `boucle:human` → no-op (terminal).
+- `boucle:done` / `boucle:human` / `boucle:split` → no-op (terminal). A split
+  parent has no work left: the stale MR a diff-size overflow leaves on its
+  preserved branch is housekeeping to close, never a rejection to redo.
 - `boucle:approval` → escalate to `boucle:human` (user decision).
 - any other (`boucle:todo`/`working`/`review`/`merging`) → revert to
   `boucle:todo` + `chain_to_role worker` (fresh start).
