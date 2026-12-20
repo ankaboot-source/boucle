@@ -438,12 +438,24 @@ webhook is silently dropped (dispatch requires `boucle:approval`/`human`). The
 reviewer's PASS branch checks `forge_mr_approvals` and triggers the merger
 directly to recover.
 
+### 4.3b MR events require loop ownership (#350)
+
+Every MR arm (`update`, `reopen`, `unapproved`, `close`, `merge`) first checks
+`dispatch_issue_owned_by_loop`: the issue must carry a `boucle:` label OR have
+the bot assigned. The branch prefix `boucle/<iid>-<slug>` is a naming
+convention, NOT an opt-in: an interactive (harness-owned) issue that uses it
+gets a stated skip, never a reviewer/worker/catchup. The closed-issue guard
+runs first and keeps its own diagnosis. The opt-out tombstone removes the
+labels, so a tombstoned issue reads as not owned here too.
+
 ### 4.4 Push to `boucle/<iid>-<slug>` — re-review
 
 A push to the worker branch (`boucle/<iid>-<slug>`) fires `merge_request update`
-(dispatch.sh:187-205). If the issue was at `boucle:approval`, it reverts to
-`boucle:review` and re-runs the reviewer (the approval is invalidated by the
-push). Otherwise it re-runs the reviewer on the updated MR.
+(dispatch.sh:187-205). For an issue owned by the loop (§4.3b): if the issue was
+at `boucle:approval`, it reverts to `boucle:review` and re-runs the reviewer
+(the approval is invalidated by the push). Otherwise it re-runs the reviewer
+on the updated MR. For an issue the loop does not own, the webhook is a
+legitimate no-op.
 
 ### 4.5 MR close — label-dependent
 

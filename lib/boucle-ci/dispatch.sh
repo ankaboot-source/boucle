@@ -173,6 +173,37 @@ dispatch_human_note_work_exists() {
       'any(.[]; ((.body // "") | contains($marker)))' > /dev/null 2>&1
 }
 
+# dispatch_issue_owned_by_loop <iid>
+#
+# True when the issue belongs to the loop: it carries a boucle: label OR the
+# bot is assigned to it. Those are the two opt-ins of the issue path
+# (BOUCLE_ENTRY_MODE defaults to label; assigning the bot is the other).
+#
+# The MR event path resolves the issue from the branch prefix alone
+# (boucle_branch_issue_iid). Without this predicate an INTERACTIVE issue —
+# harness-owned, no boucle label, no bot assignee — whose branch happens to
+# be named boucle/<iid>-<slug> gets a reviewer on every push and a catchup
+# (audit note + boucle:merging + post-merge/e2e) on merge (#350). The branch
+# name is a naming convention, not an opt-in: the MR path must honour the
+# same gate as the issue path. The opt-out tombstone removes the labels, so
+# a tombstoned issue reads as not owned here too.
+#
+# Forge-agnostic: labels arrive as a CSV of names (forge_issue_labels_get
+# normalizes both forges); assignees are read from forge_issue_get, whose
+# GitLab and GitHub shapes both carry .assignees[] with username/login and id.
+dispatch_issue_owned_by_loop() {
+  local iid="${1:-${MR_ISSUE_IID:-}}" labels
+  [ -n "$iid" ] || return 1
+  labels=$(forge_issue_labels_get "$iid" 2> /dev/null || true)
+  if printf '%s\n' "$labels" | tr ',' '\n' | grep -q '^boucle:'; then
+    return 0
+  fi
+  forge_issue_get "$iid" 2> /dev/null \
+    | jq -e --arg b "${BOUCLE_BOT_USERNAME:-}" --arg bid "${BOUCLE_BOT_ID:-}" \
+      'any(.assignees[]?; (($b != "") and ((.username // .login // "") == $b)) or (($bid != "") and ((.id | tostring) == $bid)))' \
+      > /dev/null 2>&1
+}
+
 # dispatch_noop
 #
 # Exit 0 for a LEGITIMATE dispatch no-op (closed-issue guard, bot-event
@@ -598,6 +629,18 @@ boucle_ci_dispatch() {
         echo "boucle: issue #$MR_ISSUE_IID is closed — skipping $MR_ACTION webhook (no-op)"
         dispatch_noop
       fi
+    fi
+
+    # Opt-in guard (#350): the branch prefix alone must not claim an issue.
+    # An interactive (harness-owned) issue carries no boucle label and no bot
+    # assignee; every MR webhook for it is a legitimate no-op, exactly like
+    # the issue path's entry gate. No action is exempt: `update`/`reopen`/
+    # `unapproved` would re-review an issue the loop never owned, `close`
+    # would re-run a worker on it, and `merge` would catchup → label, audit
+    # note and e2e it. The closed-issue guard above stays first (terminal
+    # issues are skipped for a different, stated reason).
+    if ! dispatch_issue_owned_by_loop "$MR_ISSUE_IID"; then
+      boucle_skip "MR !${MR_IID} (${MR_ACTION:-unknown}) on issue #$MR_ISSUE_IID: no boucle label and no bot assignee — interactive issue, not owned by the loop"
     fi
 
     case "$MR_ACTION" in
