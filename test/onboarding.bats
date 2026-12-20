@@ -310,6 +310,9 @@ boucle_onboarding_run'
   assert_success
   run grep -q '^## La documentation de votre projet$' "$TEST_TMP/body"
   assert_success
+  # The interactive-mode guide is linked from the engine's public repository.
+  run grep -q 'https://github.com/ankaboot-source/boucle/blob/main/lib/onboarding/harness.fr.md$' "$TEST_TMP/body"
+  assert_success
   # The title follows the language too: it is the subject of the forge email.
   printf 'v1:alice' > "$TEST_TMP/state"
   run_onboarding "$STUBS"'
