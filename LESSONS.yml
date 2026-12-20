@@ -1204,3 +1204,11 @@
   ✅:
   - 'DO push new branches with an explicit destination refspec (git push origin <branch>:refs/heads/<branch>) — it cannot be redirected by branch config — and verify the remote refs with ls-remote after the first push.'
   - 'DO check the inherited upstream right after creating a branch from a remote-tracking ref (git config --get-regexp ^branch\.<name>) and unset branch.<name>.merge when it points at a protected branch.'
+126:
+  title: Every entry route must apply the loop opt-in — a routing key is not an opt-in
+  ❌:
+  - 'DO NOT route a webhook event class on a naming convention alone (branch prefix boucle/<iid>-<slug>, title pattern, label-like string) without the same ownership gate the other entry routes apply. The MR arms resolved the issue from the branch prefix and chained reviewer/worker/catchup unconditionally, so an interactive harness-owned issue with no boucle label and no bot assignee was re-reviewed on every push and caught up on merge (#350): seven reviewer dispatches and one catchup in an hour, saturating the self-hosted runners.'
+  - 'DO NOT assume the opt-out tombstone covers a new route: it guards the unlabeled issue route only, so an MR path that skips the ownership check re-appropriates a tombstoned issue.'
+  ✅:
+  - 'DO gate every entry route on dispatch_issue_owned_by_loop (a boucle: label OR the bot assigned) and skip with a stated reason otherwise; keep the closed-issue guard first so terminal issues keep their own diagnosis.'
+  - 'DO test the new route with negative controls (an unowned issue must chain NOTHING), not only the owned happy path — a happy-path-only suite passes against the buggy router.'
