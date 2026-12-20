@@ -125,6 +125,17 @@ variables:
   # Iteration cap: max worker re-runs per issue (rebase conflicts, empty MRs,
   # reviewer FAIL). Default 5. Override per-project if you want more/fewer retries.
   BOUCLE_MAX_ITERATIONS: "5"
+  # Mechanical diff-size limit (#345): max changed lines (additions +
+  # deletions, merge-base view) allowed on a worker branch before deploy/MR/
+  # review. Default 0 = disabled (no git/forge call, behaviour unchanged).
+  # On overflow the reviewer is NOT invoked: a machine note is posted and the
+  # issue is routed back to triage to split the spec; branch commits stay.
+  BOUCLE_MAX_DIFF_LINES: "0"
+  # Comma-separated globs excluded from the diff-size count (matched against
+  # the relative path or the basename). Empty = default lockfiles + generated
+  # output (package-lock.json,yarn.lock,pnpm-lock.yaml,*.min.js,*.lock).
+  # "none"/"off" = exclude nothing.
+  BOUCLE_MAX_DIFF_EXCLUDE: ""
   # Doctor staleness threshold (seconds): how long before a boucle:working or
   # boucle:review issue is considered stuck and re-triggered. Default 2400
   # (40 min). MUST be strictly greater than the longest job timeout
