@@ -1,39 +1,34 @@
 # Bienvenue dans {{PROJECT_NAME}}, @{{LOGIN}}
 
-Vous venez d'être ajouté·e à ce projet. Ce projet utilise **boucle**, un assistant qui transforme une issue en changement proposé, et ce petit guide vous montre comment travailler avec lui. Lisez-le une fois : trois minutes suffisent.
+Vous venez de rejoindre ce projet, qui utilise **boucle**. Boucle est un assistant qui réalise les changements que vous demandez dans le projet. Ce guide explique comment travailler avec lui : trois minutes de lecture.
 
 ## Ce que fait boucle
 
-Vous décrivez ce que vous voulez dans une **issue**. Boucle l'analyse, rédige un cahier des charges court, puis le met en œuvre et propose une merge request. Vous gardez la main à deux moments : vous approuvez le cahier des charges, et un humain approuve la merge request.
+Vous décrivez votre besoin dans une **issue**. Boucle vous propose une façon de le réaliser. Quand vous l'acceptez, boucle réalise le changement et le présente à la relecture. Vous intervenez à deux moments : vous acceptez la proposition, puis vous relisez le résultat.
 
 ## Demander un changement
 
-1. Ouvrez une issue. Décrivez le problème et le résultat attendu, en langage simple. Une issue, un seul changement.
-2. Confiez-la à boucle : ajoutez le label `boucle:triage`, ou assignez l'issue au compte du robot.
-3. Boucle répond par un commentaire qui contient le cahier des charges.
+1. Ouvrez une issue et décrivez votre besoin et le résultat attendu. Une issue porte un seul changement.
+2. Remettez cette issue à boucle : ajoutez-lui le label `boucle:triage`, ou assignez l'issue au compte du robot.
+3. Boucle publie sa **proposition de réalisation** sur l'issue.
 
-## Approuver le cahier des charges
+## Accepter la proposition de réalisation
 
-- Réagissez avec 👍 sur le commentaire de cahier des charges de boucle. Seul·e l'auteur·e de l'issue peut approuver.
-- Une réponse écrite n'est pas une approbation : elle modifie la demande et boucle analyse l'issue de nouveau. Répondez quand vous voulez ajouter ou corriger quelque chose, puis approuvez le nouveau cahier des charges avec 👍.
-- Si quelqu'un d'autre a ouvert l'issue, demandez à cette personne d'approuver.
+Lisez la proposition attentivement, et en particulier les **questions** qu'elle vous pose : vos réponses précisent ce qui sera réalisé.
 
-## Pendant que boucle travaille
+- Pour accepter, réagissez avec 👍 sur le message de la proposition. C'est l'auteur de l'issue qui accepte.
+- Pour corriger ou compléter, répondez dans l'issue. Boucle met alors à jour sa proposition : relisez-la et acceptez-la avec 👍.
 
-- Quand boucle vous assigne l'issue, il attend quelque chose de vous : votre approbation, une réponse, ou votre décision sur la merge request. Ce n'est pas une nouvelle tâche.
-- N'ajoutez et ne retirez jamais un label `boucle:` vous-même. Ces labels représentent l'état de boucle ; les modifier casse le suivi de votre issue.
-- Ne fusionnez jamais votre propre merge request. Demandez la relecture à un autre membre.
+## Relire le résultat
 
-## Si vous êtes mainteneur ou mainteneuse
+Quand le changement est prêt, boucle le présente à la relecture sur la merge request. Vérifiez que le résultat correspond à votre demande, puis donnez votre accord ou indiquez ce qu'il faut ajuster.
 
-- Ne poussez jamais directement sur la branche principale. Tout changement passe par une issue et une merge request, même une petite correction, pour que les vérifications du projet s'exécutent et que quelqu'un relise.
-- Les règles du projet pour les contributeurs sont dans sa documentation, liée ci-dessous.
+Quand une issue vous est assignée, boucle attend votre réponse. Le dernier message de boucle sur l'issue vous dit laquelle.
 
-## Où trouver de l'aide
+## Pour aller plus loin
 
-- Le tableau de bord liste ce qui attend votre réponse : {{BOARD_URL}}
-- La documentation du projet est liée dans la section suivante.
-- La documentation de référence de boucle : {{LOOP_DOC_URL}}
 - Le site de boucle : https://boucle.dev
+- La documentation du projet : voir ci-dessous.
+- Vous travaillez avec un assistant de code (Claude Code, Codex, OpenCode, Cursor…) ? Le guide du mode interactif explique ce que boucle ajoute : {{HARNESS_GUIDE_URL}}
 
 <!-- boucle:onboard v=1 user={{LOGIN}} -->

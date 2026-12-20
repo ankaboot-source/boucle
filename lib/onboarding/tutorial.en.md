@@ -1,39 +1,34 @@
 # Welcome to {{PROJECT_NAME}}, @{{LOGIN}}
 
-You were just added to this project. This project uses **boucle**, an assistant that turns an issue into a proposed change, and this short guide shows you how to work with it. Read it once: it takes three minutes.
+You have just joined this project, which uses **boucle**. Boucle is an assistant that carries out the changes you ask for in the project. This guide explains how to work with it: three minutes of reading.
 
 ## What boucle does
 
-You describe what you want in an **issue**. Boucle analyses it, writes a short specification, then implements it and submits a merge request. You stay in control at two moments: you approve the specification, and a human approves the merge request.
+You describe what you need in an **issue**. Boucle proposes a way to deliver it. When you accept, boucle carries out the change and presents it for review. You step in twice: you accept the proposal, then you review the result.
 
-## How to ask for a change
+## Ask for a change
 
-1. Open an issue. Describe the problem and the expected result in plain language. One issue, one change.
-2. Hand it to boucle: add the `boucle:triage` label, or assign the issue to the bot account.
-3. Boucle answers with a specification comment on the issue.
+1. Open an issue and describe what you need and the result you expect. One issue carries one change.
+2. Hand the issue to boucle: add the `boucle:triage` label, or assign the issue to the bot account.
+3. Boucle posts its **proposal** on the issue.
 
-## How to approve the specification
+## Accept the proposal
 
-- React with 👍 on boucle's specification comment. Only the issue's author can approve.
-- A written reply does not approve: it changes the request and boucle analyses the issue again. Reply when you want to add or correct something, then approve the new specification with 👍.
-- If someone else opened the issue, ask that person to approve.
+Read the proposal carefully, and pay particular attention to the **questions** it asks you: your answers make precise what will be delivered.
 
-## While boucle works
+- To accept, react with 👍 on the proposal message. The author of the issue is the one who accepts.
+- To correct or add something, reply in the issue. Boucle updates its proposal: read it again and accept it with 👍.
 
-- When boucle assigns the issue back to you, it is waiting for you: your approval, an answer, or your decision on the merge request. It is not a new task.
-- Never add or remove a `boucle:` label yourself. These labels are boucle's state; changing them breaks the follow-up of your issue.
-- Never merge your own merge request. Ask another member to review it.
+## Review the result
 
-## If you are a maintainer
+When the change is ready, boucle presents it for review on the merge request. Check that the result matches what you asked for, then give your approval or say what needs adjusting.
 
-- Never push directly to the main branch. Every change goes through an issue and a merge request, including small fixes, so that the project's checks run and someone reviews.
-- The project's rules for contributors are in its documentation, linked below.
+When an issue is assigned to you, boucle is waiting for your answer. Boucle's last message on the issue tells you which one.
 
-## Where to get help
+## Going further
 
-- The status board lists what is waiting for you: {{BOARD_URL}}
-- The project's documentation is linked in the next section.
-- Boucle's reference documentation: {{LOOP_DOC_URL}}
-- Boucle's site: https://boucle.dev
+- The boucle website: https://boucle.dev
+- The project's documentation: see below.
+- Do you work with a coding assistant (Claude Code, Codex, OpenCode, Cursor…)? The interactive-mode guide explains what boucle adds: {{HARNESS_GUIDE_URL}}
 
 <!-- boucle:onboard v=1 user={{LOGIN}} -->

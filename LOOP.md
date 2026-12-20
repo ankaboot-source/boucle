@@ -907,10 +907,17 @@ flowchart TD
   The tutorial covers handing an issue over, approving a spec with 👍,
   what an assignment back means, never editing a `boucle:` label and never
   merging one's own MR.
+- **The interactive-mode guide.** The tutorial links `lib/onboarding/harness-<lang>.md`,
+  a short guide for people who work with their own coding assistant: what
+  boucle adds to interactive work (the issue as the reference description, who
+  delivers, shared rules and lessons, docs, status board, taking over), and an
+  interactive piece of work step by step. The link points at the engine's
+  public repository, so it works whatever the install layout.
 - **Consumer text wins.** An `ONBOARDING.md` at the repository root replaces
   the engine tutorial; it is used as written, so it MUST keep the
-  `{{LOGIN}}`, `{{PROJECT_NAME}}`, `{{BOARD_URL}}` and `{{LOOP_DOC_URL}}`
-  placeholders. `bin/update` never touches this file.
+  `{{LOGIN}}`, `{{PROJECT_NAME}}`, `{{BOARD_URL}}` and `{{HARNESS_GUIDE_URL}}`
+  placeholders (`{{LOOP_DOC_URL}}` is still substituted). `bin/update` never
+  touches this file.
 - **No label, on purpose.** The welcome issue carries no `boucle:` label and
   only a trailing `<!-- boucle:onboard v=1 user=<login> -->` marker. An
   unlabelled issue is outside the loop, so a newcomer's reply on it can never
