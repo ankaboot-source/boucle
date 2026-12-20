@@ -60,6 +60,7 @@ shaped the design.
   is the per-run report issue (label `boucle:retro`). See [LOOP.md](LOOP.md)
   §Auto-improvement (`BOUCLE_RETRO_*` variables).
 - **New-member onboarding** — opt-in (`BOUCLE_ONBOARD_ENABLED=true`; default off): the doctor pass lists the project members, and each human member added at Developer level or above receives one unlabelled welcome issue assigned to them — the forge then sends its own assignment email. The issue carries the engine tutorial (or the consumer's root `ONBOARDING.md`) plus a link to and an excerpt of the project documentation. The tutorial is available in English and French (`BOUCLE_ONBOARD_LANG`). See [LOOP.md](LOOP.md) §"New-member onboarding" (`BOUCLE_ONBOARD_*` variables).
+- **Deterministic gate** — opt-in (`BOUCLE_GATE_COMMAND`): a consumer-supplied command run at the MR head before the reviewer agent, whose exit code is the verdict. A block consumes an iteration and returns the issue to the worker with the output; at `BOUCLE_MAX_ITERATIONS` it escalates with a `gate-failure` / `gate-timeout` diagnostic. Empty = reviewer behaviour unchanged. See [LOOP.md](LOOP.md) §Deterministic gate (`BOUCLE_GATE_COMMAND`).
 - **Bot-PR auto-merge** — opt-in (`BOUCLE_AUTOMERGE_ENABLED=true`; default off): the doctor sweep merges dependency-bot PRs (dependabot, renovate) once their checks are green — patch/minor bumps, github-actions major bumps (encapsulated CLI tooling), security bumps at any version, and `chore(boucle):` engine-sync MRs. Fail-closed policy; code-lib majors and worker MRs stay human-gated (LESSONS #85). See [LOOP.md](LOOP.md) §Bot-PR auto-merge.
 
 ## 3. Target audience
@@ -136,6 +137,9 @@ Contributions to boucle must align with this line.
 
 - **Fail-open**: auto-update must NEVER block the pipeline. Any error →
   warning + exit 0. A stale version is always better than a broken pipeline.
+  The deterministic gate is the deliberate exception: when the consumer sets
+  `BOUCLE_GATE_COMMAND`, a non-zero exit, timeout, or unreachable MR head
+  blocks before the reviewer runs — never a pass.
 - **Upstream-first**: fix in boucle FIRST, then update consumer, then
   remediate data. You must NEVER patch a consumer to work around a boucle
   defect.
