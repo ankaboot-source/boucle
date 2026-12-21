@@ -399,6 +399,22 @@ EOF
     echo "[boucle] INFO: no prior notes for issue #$BOUCLE_ISSUE (first worker run)."
   fi
 
+  # ── Gate feedback channel (BOUCLE_GATE_COMMAND) ───────────────────
+  # When the deterministic gate blocked the previous iteration, the reviewer
+  # stage posted a SHA-anchored `<!-- boucle:gate v=1 status=fail|timeout -->`
+  # note carrying the command's output. The latest such note goes into the
+  # worker prompt (BOUCLE_GATE_FEEDBACK, bin/jc). A blocked gate consumed an
+  # iteration without producing a reviewer verdict, so the verdict-count
+  # derivation above undercounts: raise BOUCLE_ITERATION, never lower it.
+  local gate_blocked_count
+  gate_blocked_count=$(boucle_gate_blocked_count "$notes_json")
+  if [ "$gate_blocked_count" -gt 0 ] && [ "${BOUCLE_ITERATION:-1}" -lt "$((verdict_count + gate_blocked_count + 1))" ]; then
+    echo "[boucle] BOUCLE_ITERATION raised ${BOUCLE_ITERATION:-1} → $((verdict_count + gate_blocked_count + 1)) ($verdict_count reviewer verdict(s) on the MR, $gate_blocked_count gate block(s) on the issue)"
+    export BOUCLE_ITERATION=$((verdict_count + gate_blocked_count + 1))
+  fi
+  export BOUCLE_GATE_FEEDBACK
+  BOUCLE_GATE_FEEDBACK=$(boucle_gate_feedback "$notes_json")
+
   # Highest note id at job start — the terminal amend-recheck compares
   # against this (see the "Direct amend recheck" block near the
   # boucle:review transition): a NON-boucle note with a higher id at the

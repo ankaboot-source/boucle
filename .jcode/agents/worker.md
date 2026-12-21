@@ -123,6 +123,8 @@ Doc updates rules:
 
 When the consumer configures `BOUCLE_REVIEW_COMMAND`, a real browser drives the deployed preview before the reviewer is invoked. **The parcours script that browser runs is part of your deliverable, in the same MR as the feature.**
 
+When the consumer configures `BOUCLE_GATE_COMMAND`, a deterministic command runs before the reviewer agent, on your committed head. Its exit code decides: `0` passes, anything else sends the issue back to you with the command's output in your prompt ("Deterministic gate failure from the previous iteration"). Fix the root cause. **NEVER make the gate pass by weakening it** — do not skip, delete or loosen tests, and do not edit the CI configuration or the gate command itself. Run the gate command yourself before claiming done when it is fast enough to run locally.
+
 You are the right author for a mechanical reason: you just wrote the markup, so you already know the selectors. Do NOT explore the site to discover them, and do NOT navigate to find out what you built.
 
 - **Where:** a bash script under the consumer's parcours directory (`tests/nav/` unless the repo says otherwise), sourcing `$BOUCLE_HOME/bin/nav-assert`. Read that file's header for the available helpers — `nav_open`, `nav_viewport`, `nav_click`, `nav_fill`, `nav_is`, `nav_text`.
