@@ -343,6 +343,7 @@ all have sane defaults — override them only when you need to:
 | `BOUCLE_DEPLOY_MODE` | `self` | Deploy handling: `self` (default — boucle runs `BOUCLE_DEPLOY_CMD`) or `external` (consumer's own CI/CD deploys). **A repo that publishes nothing MUST use `external`** — see [LOOP.md](LOOP.md) §Non-static-site consumers. |
 | `BOUCLE_DEPLOY_INLINE` | `false` | **GitLab only.** `true` builds inside the `deploy` job and excludes `build-site`, skipping the `$BOUCLE_BUILD_OUTPUT` artifact upload/download on slow runners. Ignored with `BOUCLE_DEPLOY_PROVIDER=gitlab-pages` (the `pages` job needs `build-site`'s artifact). See [LOOP.md](LOOP.md) §Inline deploy. |
 | `BOUCLE_REVIEW_MODE` | `preview` | Reviewer gate: `preview` (default — tests deployed preview) or `diff` (reviews PR diff + check suites). |
+| `BOUCLE_GATE_COMMAND` | *(empty)* | Deterministic gate run at the MR head before the reviewer: exit `0` passes, anything else blocks and returns the issue to the worker with the output. See [LOOP.md](LOOP.md) §Deterministic gate. |
 | `BOUCLE_MAX_DIFF_LINES` | `0` | Mechanical diff-size limit: max changed lines on a worker branch before review (`0` = disabled). Over the limit the reviewer is not invoked — a machine note is posted and the issue is routed back to triage to split the spec. See [LOOP.md](LOOP.md) §Diff-size limit. |
 | `BOUCLE_MAX_DIFF_EXCLUDE` | lockfiles + generated | Comma-separated globs excluded from the diff-size count (relative path or basename); `none`/`off` excludes nothing. |
 | `BOUCLE_LIVE_URL` | *(unset)* | Canonical e2e target URL — **required** in `external` mode for URL-mode e2e; optional when `BOUCLE_E2E_COMMAND` is set, and an override in `self` mode. |
@@ -531,6 +532,13 @@ probing a URL; asked, default `true`), a neutral `BOUCLE_BUILD_CMD`, and offers
 a root shim whose header carries the `inherit: {default: false}` contract every
 pre-existing job MUST honour, so no job inherits the `boucle-agents` image or
 the engine's ~200-line `before_script`.
+
+A repo with a test suite can make it a hard verdict before review instead of
+the reviewer's opinion: set `BOUCLE_GATE_COMMAND` (e.g. `npm ci && npm test`,
+timeout `BOUCLE_GATE_COMMAND_TIMEOUT` default `900`). Boucle checks out the MR
+head and runs the command before the reviewer agent — a non-zero exit blocks
+and sends the output back to the worker; empty leaves review unchanged. See
+[LOOP.md](LOOP.md) §Deterministic gate (`BOUCLE_GATE_COMMAND`).
 
 Interactive installs are asked which profile to use; non-interactive installs
 default to `site` (unchanged behaviour), so pass `--profile infra` explicitly
