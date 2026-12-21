@@ -187,12 +187,12 @@ _onboarding_doc_section() {
     "$excerpt"
 }
 
-# _onboarding_render <login> <project> <board> <loopdoc> — substitute the
+# _onboarding_render <login> <project> <board> <loopdoc> <harness> — substitute the
 # {{PLACEHOLDER}} tokens line by line. The replacement values are escaped for
 # awk's gsub (& = matched text, \ = escape), so a project name or URL can never
 # corrupt the body (the template is data, never executed or sed-modified).
 _onboarding_render() {
-  awk -v login="$1" -v project="$2" -v board="$3" -v loopdoc="$4" '
+  awk -v login="$1" -v project="$2" -v board="$3" -v loopdoc="$4" -v harness="$5" '
     function esc(s) {
       gsub(/\\/, "\\\\", s)
       gsub(/&/, "\\&", s)
@@ -203,6 +203,7 @@ _onboarding_render() {
       project = esc(project)
       board = esc(board)
       loopdoc = esc(loopdoc)
+      harness = esc(harness)
     }
     {
       out = $0
@@ -210,6 +211,7 @@ _onboarding_render() {
       gsub(/\{\{PROJECT_NAME\}\}/, project, out)
       gsub(/\{\{BOARD_URL\}\}/, board, out)
       gsub(/\{\{LOOP_DOC_URL\}\}/, loopdoc, out)
+      gsub(/\{\{HARNESS_GUIDE_URL\}\}/, harness, out)
       print out
     }'
 }
@@ -223,7 +225,7 @@ _onboarding_body() {
   local engine_home="${BOUCLE_HOME:-}" ws="${BOUCLE_WORKSPACE:-}"
   local branch="${BOUCLE_DEFAULT_BRANCH:-main}"
   local doc_path="${BOUCLE_ONBOARD_DOC:-README.md}"
-  local source_file="" template="" board="" loopdoc="" body="" doc_section="" marker=""
+  local source_file="" template="" board="" loopdoc="" harness="" body="" doc_section="" marker=""
 
   if [ -n "$ws" ] && [ -f "$ws/ONBOARDING.md" ]; then
     source_file="$ws/ONBOARDING.md"
@@ -244,8 +246,12 @@ _onboarding_body() {
   [ -n "$board" ] || board="${BOUCLE_PROJECT_PATH:-the project issue tracker}"
   loopdoc=$(_onboarding_blob_url "LOOP.md" "$branch")
   [ -n "$loopdoc" ] || loopdoc="LOOP.md"
+  # The interactive-mode guide lives in the engine, published upstream so the
+  # link works in every consumer whatever its install layout (submodule or
+  # vendored tree).
+  harness="https://github.com/${BOUCLE_UPSTREAM_REPO:-ankaboot-source/boucle}/blob/main/lib/onboarding/harness-$lang.md"
 
-  body=$(printf '%s\n' "$template" | _onboarding_render "$login" "$project" "$board" "$loopdoc")
+  body=$(printf '%s\n' "$template" | _onboarding_render "$login" "$project" "$board" "$loopdoc" "$harness")
   doc_section=$(_onboarding_doc_section "$lang" "$doc_path" "$branch")
   marker="<!-- boucle:onboard v=1 user=$login -->"
   # Exactly one marker in the final body: drop any line the source already
