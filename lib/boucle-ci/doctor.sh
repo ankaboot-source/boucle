@@ -1118,16 +1118,22 @@ boucle_ci_doctor() {
         MR_MERGED_STATE=$(forge_mr_get "$MR_MERGED_IID" | jq -r 'if .merged == true then "merged" else .state // empty end')
       fi
       if [ "$MR_MERGED_STATE" = "merged" ]; then
-        # An open MR coexisting with a merged MR = reopened for a new
-        # iteration — skip (the open MR is the active work).
+        # An open MR coexisting with a merged MR on a CLOSED issue is a
+        # zombie duplicate (stale branch/slug drift, or a worker that ran
+        # before the close), NOT a new iteration — the loop never runs on a
+        # closed issue (lesson #44). Close it so the forge stays truthful,
+        # then still run post-merge/e2e for the merged work (lesson #102).
+        # The old "reopened for a new iteration, skipping" no-op stranded the
+        # closed issue at a non-terminal label and the zombie MR open forever
+        # (observed on a consumer, 2026-12).
         MR_OPEN_IID=$(forge_mr_lookup_by_branch "boucle/$IID" opened)
         MR_OPEN_STATE=""
         if [ -n "$MR_OPEN_IID" ]; then
           MR_OPEN_STATE=$(forge_mr_get "$MR_OPEN_IID" | jq -r 'if .state == "open" then "opened" else .state // empty end')
         fi
         if [ "$MR_OPEN_STATE" = "opened" ]; then
-          echo "  → #$IID: merged MR but open MR exists — reopened for new iteration, skipping"
-          continue
+          echo "  → #$IID: merged MR but open zombie MR !${MR_OPEN_IID} on a closed issue — closing it"
+          forge_mr_close "$MR_OPEN_IID"
         fi
         # Active-pipeline guard: skip if a post-merge/e2e pipeline is
         # already in flight (the webhook path may have triggered it).

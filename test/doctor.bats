@@ -351,6 +351,56 @@ extract_spec_review_recovery() {
   assert_success
 }
 
+# Extract the merged-MR branch of the closed-issue zombie scan so it can be
+# run in isolation with the forge layer stubbed. The branch opens at
+# `if [ "$MR_MERGED_STATE" = "merged" ]; then` (6-space indent) and closes at
+# the matching 6-space `fi`.
+extract_closed_merged_mr_branch() {
+  awk '
+    /^      if \[ "\$MR_MERGED_STATE" = "merged" \]; then$/ { p = 1 }
+    p == 1 { print }
+    p == 1 && /^      fi$/ { exit }
+  ' lib/boucle-ci/doctor.sh
+}
+
+@test "doctor: closed issue with merged MR + open zombie MR closes the zombie, then post-merge" {
+  # Observed on a consumer (2026-12): the work landed via a sibling MR and
+  # the issue closed, but a stale open MR on the same boucle/<iid> branch
+  # stayed open and conflicted as the default branch advanced. The scan treated
+  # "merged MR + open MR" as "reopened for a new iteration" and skipped —
+  # stranding the closed issue at a non-terminal label and the zombie MR open
+  # forever. On a CLOSED issue the loop never runs (lesson #44), so the open
+  # MR is a zombie: close it, then still run post-merge/e2e for the merged
+  # work (lesson #102).
+  local block
+  block=$(extract_closed_merged_mr_branch)
+  [ -n "$block" ]
+  run bash -c '
+    set -euo pipefail
+    IID=440
+    RECOVERED=0
+    forge_mr_lookup_by_branch() { case "$2" in merged) echo 521 ;; opened) echo 522 ;; *) echo "" ;; esac; }
+    forge_mr_get() { case "$1" in 521) printf "{\"merged\":true}\n" ;; 522) printf "{\"state\":\"opened\"}\n" ;; *) printf "{}\n" ;; esac; }
+    forge_mr_close() { printf "CLOSE %s\n" "$1"; }
+    issue_has_active_pipeline() { return 1; }
+    doctor_should_skip_dedup() { return 1; }
+    set_boucle_label() { printf "SETLABELS %s %s\n" "$1" "$2"; }
+    chain_to_role() { printf "CHAIN %s %s\n" "$1" "$2"; }
+    doctor_mark_triggered() { :; }
+    for IID in 440; do
+      MR_MERGED_STATE="merged"
+      '"$block"'
+    done
+  '
+  assert_success
+  # The zombie open MR is closed...
+  assert_output --partial "CLOSE 522"
+  # ...and the merged work still gets post-merge/e2e.
+  assert_output --partial "CHAIN 440 post-merge"
+  # The old "reopened for a new iteration, skipping" no-op is gone.
+  refute_output --partial "reopened for new iteration, skipping"
+}
+
 # ── Mono-user mode: marker-based human-reply classification (#100) ──────
 # In mono-user mode BOUCLE_BOT_USERNAME falls back to "up-bot" (nobody),
 # so identity filters classify EVERY note — including boucle's own — as

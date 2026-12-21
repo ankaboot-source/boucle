@@ -531,6 +531,14 @@ PR's source branch via `forge_mr_get` (it is not in the payload). Without
 this, the PR's (empty) labels would trip the dispatch ABORT gate and human PR
 feedback could never re-trigger the worker.
 
+A note on the MR of a **closed issue** is a no-op: the closed-issue guard
+runs before the approval gate and any label write, so the dispatch neither
+relabels the closed issue nor chains the worker/merger (the worker refuses to
+run on a closed issue). It posts one explanatory note on the MR telling the
+human to reopen the issue to resume work. Without this guard a human comment
+on a closed issue's MR relabelled it to `boucle:todo` and chained a no-op
+worker, leaving the human with silence (observed on a consumer, 2026-12).
+
 ### 4.6b Comment on the issue at `boucle:review` / `boucle:approval` — worker re-run
 
 A human note on the **issue** (not the MR) while it sits at `boucle:review`
@@ -547,8 +555,10 @@ Consumer #432: both signals were silent no-ops before this branch existed.
 
 Any webhook (note/emoji/update) on a **closed issue** is a no-op
 (dispatch.sh:385-411) — EXCEPT bot assignment, which is the explicit
-"reopen and resume" signal (dispatch.sh:404-412). A local harness MUST NOT
-re-trigger a closed issue by any other means. (LESSONS.yml lesson #44.)
+"reopen and resume" signal (dispatch.sh:404-412). This covers **MR notes**
+too (§4.6): a human comment on the MR of a closed issue neither relabels it
+nor chains a role. A local harness MUST NOT re-trigger a closed issue by any
+other means. (LESSONS.yml lesson #44.)
 
 ### 4.8 Anti-loop filters (apply to ALL events)
 

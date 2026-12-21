@@ -1661,10 +1661,14 @@ run_dispatch_note_payload() {
   # worker could only have run on a labelled issue); pass "" or non-boucle
   # labels to exercise the ownership guard (#311).
   local labels="${2-boucle:working,boucle::status::bot}"
+  # Issue state at dispatch time. Default = opened; pass "closed" to
+  # exercise the closed-issue guard on the MR-note path.
+  local state="${3-opened}"
   local dir="$BATS_TEST_TMPDIR/dispatch-note"
   mkdir -p "$dir"
   printf '%s' "$json" > "$dir/payload.json"
-  rm -f "$dir/.boucle-noop" "$dir/.boucle-issue"
+  rm -f "$dir/.boucle-noop" "$dir/.boucle-issue" \
+    "$dir/mr-note.log" "$dir/issue-note.log" "$dir/labels-set.log"
   (
     cd "$dir" || return 1
     env -i \
@@ -1672,6 +1676,7 @@ run_dispatch_note_payload() {
       BOUCLE_HOME="$BOUCLE_HOME" \
       BOUCLE_FORGE=gitlab \
       MOCK_LABELS="$labels" \
+      MOCK_ISSUE_STATE="$state" \
       BOUCLE_TRIGGER_PAYLOAD="$dir/payload.json" \
       bash -c '
         set -euo pipefail
@@ -1680,8 +1685,11 @@ run_dispatch_note_payload() {
         source "$BOUCLE_HOME/lib/boucle-ci/dispatch.sh"
         boucle_mono_user() { return 0; }
         forge_issue_labels_get() { printf "%s\n" "${MOCK_LABELS:-}"; }
+        forge_issue_get() { printf "{\"state\":\"%s\"}\n" "${MOCK_ISSUE_STATE:-opened}"; }
         forge_mr_notes() { printf "[]\n"; }
-        forge_issue_labels_set() { :; }
+        forge_mr_note() { printf "MRNOTE %s\n" "$2" >> mr-note.log; }
+        forge_issue_note() { printf "ISSUENOTE %s\n" "$2" >> issue-note.log; }
+        forge_issue_labels_set() { printf "SETLABELS %s %s\n" "$1" "$2" >> labels-set.log; }
         boucle_board_upsert() { :; }
         chain_to_role() { printf "CHAIN %s %s\n" "$1" "$2"; }
         boucle_ci_dispatch
@@ -1900,6 +1908,53 @@ BOT_ASSIGNED_JSON='{"object_kind":"issue","object_attributes":{"action":"update"
   assert_success
   assert_output --partial "re-triggering worker with feedback"
   assert_output --partial "CHAIN 437 worker"
+}
+
+# ── MR-note closed-issue guard (closed issue + open MR) ──────────────────
+# A human commented "resolve the conflicts" on an open MR whose issue was
+# already closed (the work had landed via a sibling MR). The MR-note path
+# had no closed-issue guard: it relabelled the CLOSED issue to boucle:todo
+# and chained a worker that refuses to run on a closed issue — a no-op
+# pipeline, corrupted labels, and zero feedback to the human. The guard
+# must skip BEFORE any label write or role chain, and tell the human on the
+# MR why nothing happened.
+
+@test "MR note: a closed issue is not relabelled and does not summon the worker" {
+  run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"resolve the conflicts","noteable_type":"MergeRequest"},"merge_request":{"iid":522,"source_branch":"boucle/440-slug"},"user":{"username":"alice"}}' "boucle:review,boucle::status::bot" "closed"
+  assert_success
+  assert_output --partial "closed"
+  refute_output --partial "re-triggering worker with feedback"
+  refute_output --partial "CHAIN 440 worker"
+  # No label mutation on a closed issue (the bug wrote boucle:todo).
+  [ ! -f "$BATS_TEST_TMPDIR/dispatch-note/labels-set.log" ]
+  # The human gets an explanatory note ON THE MR, not silence.
+  [ -f "$BATS_TEST_TMPDIR/dispatch-note/mr-note.log" ]
+  run cat "$BATS_TEST_TMPDIR/dispatch-note/mr-note.log"
+  assert_output --partial "closed"
+  # ...and nothing is posted to the issue itself.
+  [ ! -f "$BATS_TEST_TMPDIR/dispatch-note/issue-note.log" ]
+  [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
+}
+
+@test "MR note: a closed issue at boucle:approval does not trigger the merger on 'approved'" {
+  # The closed guard must run BEFORE the merge-gate approval branch, or an
+  # 'approved' comment on a closed issue's MR would chain the merger.
+  run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"approved","noteable_type":"MergeRequest"},"merge_request":{"iid":522,"source_branch":"boucle/440-slug"},"user":{"username":"alice"}}' "boucle:approval,boucle::status::bot" "closed"
+  assert_success
+  assert_output --partial "closed"
+  refute_output --partial "triggering merger"
+  refute_output --partial "CHAIN 440 merger"
+  refute_output --partial "CHAIN 440 worker"
+  [ ! -f "$BATS_TEST_TMPDIR/dispatch-note/labels-set.log" ]
+  [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
+}
+
+@test "MR note: an OPEN loop-owned issue still re-triggers the worker (closed-guard positive control)" {
+  run run_dispatch_note_payload '{"object_kind":"note","object_attributes":{"note":"please fix","noteable_type":"MergeRequest"},"merge_request":{"iid":522,"source_branch":"boucle/440-slug"},"user":{"username":"alice"}}' "boucle:review,boucle::status::bot" "opened"
+  assert_success
+  assert_output --partial "re-triggering worker with feedback"
+  assert_output --partial "CHAIN 440 worker"
+  [ -f "$BATS_TEST_TMPDIR/dispatch-note/.boucle-noop" ]
 }
 
 # ── boucle:human without prior worker work (issue #289) ──────────────────
