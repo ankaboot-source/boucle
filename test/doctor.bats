@@ -583,6 +583,51 @@ extract_unlabeled_scan() {
   [ -n "$opt_line" ] && [ -n "$triage_line" ] && [ "$opt_line" -lt "$triage_line" ]
 }
 
+# ── Interactive housekeeping backstop (#357) ───────────────────────────
+# An unlabelled open issue whose boucle/<iid>* MR merged is an interactive
+# issue whose merge webhook was missed (or landed before the auto-close).
+# The unlabelled scan must close it with the shared evidence-gated primitive
+# BEFORE falling through to the orphaned-triage recovery, and must skip a
+# bot-assigned issue (the loop owns it).
+
+run_unlabeled_scan() {
+  local owned="$1" mr="$2" block
+  block=$(extract_unlabeled_scan)
+  run env OWNED="$owned" MR="$mr" BLOCK="$block" bash -c '
+    set +e
+    RECOVERED=0
+    source lib/boucle.sh
+    forge_issue_list_all() { printf "%s\n" "[{\"iid\":7,\"labels\":[]}]"; }
+    boucle_issue_owned_by_loop() { [ "$OWNED" = "1" ]; }
+    forge_mr_lookup_by_branch() { [ -n "$MR" ] && printf "%s\n" "$MR"; }
+    forge_mr_term() { printf "MR\n"; }
+    boucle_interactive_done() { printf "CLOSED %s %s\n" "$1" "${2:-}"; return 0; }
+    forge_issue_notes() { printf "NOTES\n" >&2; printf "[]\n"; }
+    eval "$BLOCK"
+  '
+}
+
+@test "doctor unlabeled scan: a merged MR closes the interactive issue before triage recovery" {
+  run_unlabeled_scan 0 12
+  assert_success
+  assert_output --partial "CLOSED 7 12"
+  refute_output --partial "NOTES"
+}
+
+@test "doctor unlabeled scan: no merged MR leaves the issue to the orphaned-triage scan" {
+  run_unlabeled_scan 0 ""
+  assert_success
+  refute_output --partial "CLOSED"
+  assert_output --partial "NOTES"
+}
+
+@test "doctor unlabeled scan: a bot-assigned issue is never closed by interactive housekeeping" {
+  run_unlabeled_scan 1 12
+  assert_success
+  refute_output --partial "CLOSED"
+  assert_output --partial "NOTES"
+}
+
 # ── Metrics collector wiring (#177) ─────────────────────────────────────
 # The publish path is fail-open: a collector that was never wired, or whose
 # pushes always fail, is invisible unless the doctor asks the branch. The

@@ -1212,3 +1212,11 @@
   ✅:
   - 'DO gate every entry route on dispatch_issue_owned_by_loop (a boucle: label OR the bot assigned) and skip with a stated reason otherwise; keep the closed-issue guard first so terminal issues keep their own diagnosis.'
   - 'DO test the new route with negative controls (an unowned issue must chain NOTHING), not only the owned happy path — a happy-path-only suite passes against the buggy router.'
+127:
+  title: Post-merge housekeeping cannot rely on an actor that is gone at merge time
+  ❌:
+  - 'DO NOT make the only close path for an interactive issue a command the harness runs before a human-gated merge. The harness session has ended by the time the human merges the MR, so the issue stays open forever: catchup skips unlabelled issues, the label-driven doctor sweep never sees them, and the merge webhook skips unowned issues. Observed on a consumer: an unlabelled issue with a merged boucle/<iid> MR stayed open and its review note deferred closure to the human, and older interactive issues accumulated the same way.'
+  - 'DO NOT match an issue-numbered branch with a bare startswith prefix: boucle/7 also matches boucle/70-*, so closing issue 7 can claim issue 70''s merged MR or delete its branch.'
+  ✅:
+  - 'DO run the evidence-gated close on the event that proves the work landed (the MR merge webhook), sharing one primitive with the harness command, and add a doctor backstop for missed webhooks. Keep it out of the loop chain: no reviewer, no catchup, no label change.'
+  - 'DO scope every issue-numbered branch lookup and deletion with an explicit boundary (`^boucle/<iid>(-|$)`), and test that a longer-numbered issue''s branch/MR is untouched.'
