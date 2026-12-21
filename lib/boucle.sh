@@ -2984,7 +2984,7 @@ boucle_interactive_done() {
     if [ -z "$mr_json" ]; then
       mr_json=$(forge_mr_get "$mr_iid" 2> /dev/null || true)
     fi
-    mr_branch=$(printf '%s' "$mr_json" | jq -r '.source_branch // ""' 2> /dev/null || true)
+    mr_branch=$(printf '%s' "$mr_json" | jq -r '.source_branch // .head.ref // ""' 2> /dev/null || true)
     merge_sha=$(printf '%s' "$mr_json" | jq -r '.merge_commit_sha // ""' 2> /dev/null || true)
     [ -n "$mr_branch" ] || mr_branch="boucle/$iid"
     evidence+=("$(forge_mr_ref "$mr_iid") (branch \`$mr_branch\`$([ -n "$merge_sha" ] && printf ', merge commit `%s`' "$merge_sha"))")
