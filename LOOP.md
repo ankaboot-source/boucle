@@ -1348,7 +1348,10 @@ loop reconciles a manual merge in three layers:
 3. **Doctor backstop** — scans closed issues with ANY non-terminal
    `boucle:*` label. Recovery depends on MR state: merged MR → chain to
    post-merge (e2e), open zombie MR → close + `boucle:done`, no MR →
-   `boucle:done`. Catches lost webhooks and races the immediate path misses.
+   `boucle:done`. A merged MR coexisting with an open MR on a **closed**
+   issue is a zombie duplicate (not a new iteration — the loop never runs on
+   a closed issue): close the open zombie, then still chain to post-merge.
+   Catches lost webhooks and races the immediate path misses.
 
 ## Skills
 
