@@ -173,11 +173,15 @@ boucle workflow adapted for interactive execution:
    then cascades (parent close, dependent unblock). The harness MUST NOT
    close the issue with a raw forge call, and MUST NOT leave it open
    "until an e2e runs": an issue without a `boucle:*` label is outside
-   the loop — catchup skips it and the doctor does not scan it, so
-   nothing will ever close it on the harness's behalf. Stale branches
-   and open issues whose work already shipped ARE debt the doctor cannot
-   see — the forge issue list stays truthful, or the loop re-triages
-   finished work forever.
+   the loop — catchup skips it and the doctor's label-driven recovery
+   never sees it. The engine closes it automatically when its
+   `boucle/<iid>*` MR merges (dispatch, same evidence-gated primitive,
+   no loop chain) and the doctor's unlabelled scan closes any interactive
+   issue whose merge webhook was missed. The harness still runs `done`
+   when it can observe the merge, and MUST NOT leave a known-landed issue
+   open. Stale branches and open issues whose work already shipped ARE
+   debt the doctor cannot see — the forge issue list stays truthful, or
+   the loop re-triages finished work forever.
 
 Closing the issue is also the measurement seam: the `issues: closed` dispatch
 path appends exactly one `boucle/metrics` row for it (`coverage:no-data`,
