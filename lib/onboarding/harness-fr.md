@@ -20,7 +20,7 @@ Sans boucle, une session d'assistant produit un changement dont l'historique res
 1. Ouvrez l'issue, sans label `boucle:`.
 2. Demandez à votre assistant de la réaliser. Il lit l'issue, les règles du projet et la liste des erreurs, puis travaille sur la branche `boucle/<numéro>-<nom>`.
 3. Relisez la merge request et faites-la fusionner.
-4. Fermez l'issue avec `boucle done <numéro>`. Cette commande vérifie que le changement est fusionné, publie les preuves, ferme l'issue et supprime les branches.
+4. Fermez l'issue avec `boucle done <numéro>` si la fusion a lieu pendant que votre session est encore active ; sinon le moteur la ferme automatiquement à la fusion de la merge request, et le docteur rattrape un webhook manqué. La fermeture vérifie que le changement est fusionné, publie les preuves, ferme l'issue et supprime les branches.
 
 ## Pour aller plus loin
 

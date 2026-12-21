@@ -192,16 +192,8 @@ dispatch_human_note_work_exists() {
 # normalizes both forges); assignees are read from forge_issue_get, whose
 # GitLab and GitHub shapes both carry .assignees[] with username/login and id.
 dispatch_issue_owned_by_loop() {
-  local iid="${1:-${MR_ISSUE_IID:-}}" labels
-  [ -n "$iid" ] || return 1
-  labels=$(forge_issue_labels_get "$iid" 2> /dev/null || true)
-  if printf '%s\n' "$labels" | tr ',' '\n' | grep -q '^boucle:'; then
-    return 0
-  fi
-  forge_issue_get "$iid" 2> /dev/null \
-    | jq -e --arg b "${BOUCLE_BOT_USERNAME:-}" --arg bid "${BOUCLE_BOT_ID:-}" \
-      'any(.assignees[]?; (($b != "") and ((.username // .login // "") == $b)) or (($bid != "") and ((.id | tostring) == $bid)))' \
-      > /dev/null 2>&1
+  local iid="${1:-${MR_ISSUE_IID:-}}"
+  boucle_issue_owned_by_loop "$iid"
 }
 
 # dispatch_noop
@@ -634,12 +626,25 @@ boucle_ci_dispatch() {
     # Opt-in guard (#350): the branch prefix alone must not claim an issue.
     # An interactive (harness-owned) issue carries no boucle label and no bot
     # assignee; every MR webhook for it is a legitimate no-op, exactly like
-    # the issue path's entry gate. No action is exempt: `update`/`reopen`/
-    # `unapproved` would re-review an issue the loop never owned, `close`
-    # would re-run a worker on it, and `merge` would catchup → label, audit
-    # note and e2e it. The closed-issue guard above stays first (terminal
+    # the issue path's entry gate. `update`/`reopen`/`unapproved` would
+    # re-review an issue the loop never owned, and `close` would re-run a
+    # worker on it. The closed-issue guard above stays first (terminal
     # issues are skipped for a different, stated reason).
+    #
+    # The merge action is the one exception (#357): when the human merges an
+    # interactive issue's MR, the harness session is already gone and no loop
+    # stage will ever close the issue. Perform the evidence-gated interactive
+    # housekeeping (same primitive as `bin/boucle done`) — never chain a loop
+    # role, so #350's no-reviewer/no-catchup guarantee still holds.
     if ! dispatch_issue_owned_by_loop "$MR_ISSUE_IID"; then
+      if [ "$MR_ACTION" = "merge" ]; then
+        echo "MR !${MR_IID} merged on interactive issue #$MR_ISSUE_IID — closing via interactive housekeeping (no loop chain)"
+        if boucle_interactive_done "$MR_ISSUE_IID" "$MR_IID"; then
+          dispatch_noop
+        fi
+        echo "FAIL: interactive housekeeping could not close issue #$MR_ISSUE_IID after MR !${MR_IID} merged" >&2
+        exit 1
+      fi
       boucle_skip "MR !${MR_IID} (${MR_ACTION:-unknown}) on issue #$MR_ISSUE_IID: no boucle label and no bot assignee — interactive issue, not owned by the loop"
     fi
 

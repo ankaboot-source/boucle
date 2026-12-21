@@ -596,6 +596,26 @@ setup() {
   rm -rf "$tmp"
 }
 
+@test "gitlab forge_mr_lookup_by_branch respects the branch boundary (boucle/7 never matches boucle/70-*)" {
+  # Auto-close runs the lookup for every unlabelled issue (#357); a bare
+  # startswith prefix would let issue 7 close on issue 70's merged MR.
+  run bash -c '
+    BOUCLE_PROJECT_ID="126561"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    glab() {
+      case "$*" in
+        *source_branch=*) printf "%s\n" "[]" ;;
+        *merge_requests?state=merged*) printf "%s\n" "[{\"iid\":99,\"source_branch\":\"boucle/70-other\"},{\"iid\":12,\"source_branch\":\"boucle/7-fix\"}]" ;;
+        *) printf "%s\n" "[]" ;;
+      esac
+    }
+    source bin/forge/gitlab.sh
+    forge_mr_lookup_by_branch "boucle/7" merged
+  '
+  assert_success
+  assert_output "12"
+}
+
 # ── forge_pipeline_list_active (#271) ───────────────────────────────────
 # Shared fixture: three status listings (created / pending / running) and a
 # per-pipeline variable listing. 101 carries an issue webhook payload, 102 a

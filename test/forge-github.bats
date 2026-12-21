@@ -391,3 +391,22 @@ setup() {
   assert_success
   assert_output "[]"
 }
+
+@test "github forge_mr_lookup_by_branch respects the branch boundary (boucle/7 never matches boucle/70-*)" {
+  # Auto-close runs the lookup for every unlabelled issue (#357); a bare
+  # startswith prefix would let issue 7 close on issue 70's merged PR.
+  run bash -c '
+    BOUCLE_PROJECT_ID="test/repo"
+    source bin/forge/github.sh
+    _gh_api() {
+      case "$*" in
+        *"head=test:boucle%2F7"*) printf "%s\n" "[]" ;;
+        *"pulls?state=closed"*) printf "%s\n" "[{\"number\":99,\"head\":{\"ref\":\"boucle/70-other\"},\"merged_at\":\"2026-01-01T00:00:00Z\"},{\"number\":12,\"head\":{\"ref\":\"boucle/7-fix\"},\"merged_at\":\"2026-01-01T00:00:00Z\"}]" ;;
+        *) printf "%s\n" "[]" ;;
+      esac
+    }
+    forge_mr_lookup_by_branch "boucle/7" merged
+  '
+  assert_success
+  assert_output "12"
+}

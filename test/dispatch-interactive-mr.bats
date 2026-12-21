@@ -71,6 +71,7 @@ forge_issue_get() {
 forge_issue_labels_set() { rec "labels_set $1 $2"; }
 boucle_board_upsert() { rec "board_upsert"; }
 chain_to_role() { rec "chain $1 $2"; }
+boucle_interactive_done() { rec "interactive_done $1 ${2:-}"; return 0; }
 forge_mr_lookup_by_branch() { rec "lookup $1 $2"; }
 forge_branch_list() { rec "branch_list $1"; }
 forge_issue_notes() { rec "notes $1"; printf '[]\n'; }
@@ -194,6 +195,7 @@ mr_payload() {
   assert_output --partial "skip:"
   run cat "$LOG"
   refute_output --partial "chain"
+  refute_output --partial "interactive_done"
 }
 
 @test "MR update on a loop-owned issue still chains the reviewer" {
@@ -216,13 +218,14 @@ mr_payload() {
   assert_output --partial "chain 481 reviewer"
 }
 
-@test "negative control: MR merge on an interactive issue chains no catchup" {
+@test "MR merge on an interactive issue closes it via interactive housekeeping (no catchup chain)" {
   mr_payload merge
   cd "$TMP" || return 1
   run bash "$TMP/harness.sh"
   assert_success
-  assert_output --partial "skip:"
+  assert_output --partial "closing via interactive housekeeping"
   run cat "$LOG"
+  assert_output --partial "interactive_done 481 565"
   refute_output --partial "chain"
 }
 
@@ -244,6 +247,7 @@ mr_payload() {
   assert_output --partial "skip:"
   run cat "$LOG"
   refute_output --partial "chain"
+  refute_output --partial "interactive_done"
 }
 
 @test "MR update on a tombstoned (opted-out) issue chains no reviewer" {

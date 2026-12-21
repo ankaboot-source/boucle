@@ -652,6 +652,26 @@ boucle_ci_doctor() {
 
   for IID in $UNLABELED_ISSUES; do
     echo "Checking #$IID (no boucle label) for orphaned triage..."
+
+    # Interactive housekeeping backstop (#357): an unlabelled issue whose
+    # boucle/<iid> or boucle/<iid>-<slug> MR is merged is an interactive
+    # issue whose merge webhook was missed (or landed before the auto-close).
+    # Close it with the shared evidence-gated primitive. Loop-owned issues
+    # (bot assigned without a label) are left to their e2e verdict.
+    if boucle_issue_owned_by_loop "$IID"; then
+      echo "  → #$IID: assigned to the bot — the loop owns it, skipping interactive close"
+    else
+      MERGED_MR_IID=$(forge_mr_lookup_by_branch "boucle/$IID" merged 2> /dev/null | head -1 || true)
+      if [ -n "$MERGED_MR_IID" ]; then
+        echo "  → #$IID: merged $(forge_mr_term) !$MERGED_MR_IID on boucle/$IID* — closing interactive issue"
+        if boucle_interactive_done "$IID" "$MERGED_MR_IID"; then
+          RECOVERED=$((RECOVERED + 1))
+          continue
+        fi
+        echo "  → #$IID: interactive close failed — continuing the sweep" >&2
+      fi
+    fi
+
     NOTES=$(forge_issue_notes "$IID")
 
     # Opt-out tombstone (#124): the human deliberately removed the boucle

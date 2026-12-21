@@ -19,6 +19,7 @@ forge_init() { :; }
 forge_issue_get() { cat "$FAKE/state"; }
 forge_issue_labels_get() { echo "${FAKE_LABELS:-}"; }
 forge_issue_note() { printf '%s\n' "$2" >> "$FAKE/notes"; }
+forge_issue_notes() { printf '%s\n' "${FAKE_NOTES_JSON:-[]}"; }
 forge_branch_list() { printf '%s\n' "${FAKE_BRANCHES:-}" | grep "^$1"; }
 forge_branch_delete() {
   echo "$1" >> "$FAKE/delete_calls"
@@ -30,7 +31,11 @@ forge_mr_ref() { echo "!$1"; }
 forge_mr_term() { echo "merge request"; }
 stamp_agent_marker() { printf '<!-- boucle:agent -->\n%s\n' "$1"; }
 STUB
-  cat > "${FAKE}/home/lib/boucle.sh" << 'STUB'
+  # Use the REAL lib/boucle.sh (so boucle_interactive_done and the ownership
+  # predicate under test are the production ones), then override the few
+  # helpers that must record side effects.
+  cp "${REAL_HOME}/lib/boucle.sh" "${FAKE}/home/lib/boucle.sh"
+  cat >> "${FAKE}/home/lib/boucle.sh" << 'STUB'
 close_issue() {
   echo "$1" >> "$FAKE/close_calls"
   [ "${FAKE_CLOSE_LANDS:-1}" = 1 ] && echo '{"state":"closed"}' > "$FAKE/state"
@@ -52,7 +57,8 @@ run_done() {
   BOUCLE_BIN="${REAL_HOME}/bin/boucle"
   run env -i PATH="${PATH}" HOME="${HOME}" FAKE="${FAKE}" FAKE_LABELS="${FAKE_LABELS:-}" \
     FAKE_BRANCHES="${FAKE_BRANCHES:-}" FAKE_DELETE_FAILS="${FAKE_DELETE_FAILS:-}" \
-    FAKE_CLOSE_LANDS="${FAKE_CLOSE_LANDS:-}" \
+    FAKE_CLOSE_LANDS="${FAKE_CLOSE_LANDS:-}" FAKE_NOTES_JSON="${FAKE_NOTES_JSON:-}" \
+    BOUCLE_BOT_USERNAME="${BOUCLE_BOT_USERNAME:-}" BOUCLE_BOT_ID="${BOUCLE_BOT_ID:-}" \
     BOUCLE_HOME="${FAKE}/home" BOUCLE_FORGE=gitlab BOUCLE_PROJECT_ID=1 \
     BOUCLE_PROJECT_PATH=o/r BOUCLE_FORGE_HOST=example.test \
     bash -c "cd '${FAKE}/work' && '${BOUCLE_BIN}' done \"\$@\"" bash "$@"
@@ -121,6 +127,37 @@ master"
   assert_output --partial "boucle:working"
   [ ! -e "${FAKE}/close_calls" ]
   [ ! -e "${FAKE}/notes" ]
+}
+
+@test "done: refuses an unlabelled issue assigned to the bot (loop-owned)" {
+  merged_mr
+  echo '{"state":"opened","assignees":[{"username":"up-bot","id":999}]}' > "${FAKE}/state"
+  BOUCLE_BOT_USERNAME=up-bot BOUCLE_BOT_ID=999 run_done 7
+  assert_failure
+  assert_output --partial "assigned to the bot"
+  [ ! -e "${FAKE}/close_calls" ]
+  [ ! -e "${FAKE}/notes" ]
+}
+
+@test "done: deletes only this issue's branches, not a longer-numbered issue's" {
+  merged_mr
+  FAKE_BRANCHES="boucle/7-fix
+boucle/70-other
+master"
+  run_done 7
+  assert_success
+  grep -q '^boucle/7-fix$' "${FAKE}/delete_calls"
+  ! grep -q '^boucle/70-other$' "${FAKE}/delete_calls"
+}
+
+@test "done: an existing evidence note is reused, not duplicated on retry" {
+  merged_mr
+  FAKE_NOTES_JSON='[{"body":"<!-- boucle:interactive v=1 -->"}]'
+  run_done 7
+  assert_success
+  assert_output --partial "Issue #7 closed"
+  [ ! -e "${FAKE}/notes" ]
+  [ "$(wc -l < "${FAKE}/close_calls")" -eq 1 ]
 }
 
 @test "done: fails loudly when the close request did not land" {

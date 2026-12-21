@@ -2876,6 +2876,204 @@ close_issue() {
   forge_issue_close "$iid"
 }
 
+# boucle_issue_owned_by_loop <iid> — true when the loop owns the issue.
+#
+# The two opt-ins of the issue path: a boucle: label, or the bot assigned.
+# The MR webhook path (#350) and interactive housekeeping both call this so
+# they agree on who owns an issue.
+boucle_issue_owned_by_loop() {
+  local iid="${1:-}" labels
+  [ -n "$iid" ] || return 1
+  labels=$(forge_issue_labels_get "$iid" 2> /dev/null || true)
+  if printf '%s\n' "$labels" | tr ',' '\n' | grep -q '^boucle:'; then
+    return 0
+  fi
+  forge_issue_get "$iid" 2> /dev/null \
+    | jq -e --arg b "${BOUCLE_BOT_USERNAME:-}" --arg bid "${BOUCLE_BOT_ID:-}" \
+      'any(.assignees[]?; (($b != "") and ((.username // .login // "") == $b)) or (($bid != "") and ((.id | tostring) == $bid)))' \
+      > /dev/null 2>&1
+}
+
+# boucle_default_ref — print the local ref of the forge's default branch, or
+# nothing when the local checkout knows none (the caller then relies on the
+# MR evidence alone).
+boucle_default_ref() {
+  local ref branch
+  if [ -n "${BOUCLE_DEFAULT_BRANCH:-}" ] && git rev-parse --verify -q "refs/remotes/origin/$BOUCLE_DEFAULT_BRANCH" > /dev/null 2>&1; then
+    echo "refs/remotes/origin/$BOUCLE_DEFAULT_BRANCH"
+    return 0
+  fi
+  ref=$(git symbolic-ref -q refs/remotes/origin/HEAD 2> /dev/null || true)
+  if [ -n "$ref" ] && git rev-parse --verify -q "$ref" > /dev/null 2>&1; then
+    echo "$ref"
+    return 0
+  fi
+  for branch in main master; do
+    if git rev-parse --verify -q "refs/remotes/origin/$branch" > /dev/null 2>&1; then
+      echo "refs/remotes/origin/$branch"
+      return 0
+    fi
+  done
+  return 0
+}
+
+# boucle_interactive_done <iid> [mr_iid]
+#
+# Interactive-mode housekeeping (#274, #357). An issue the harness owns
+# carries no boucle:* label and no bot assignee, so the loop skips it:
+# catchup sees "outside the loop" and the doctor scans by label. This
+# primitive closes it once the work can be shown to have landed — shared by
+# `bin/boucle done`, dispatch on MR merge (the harness session is gone when
+# the human merges), and the doctor backstop.
+#
+# Refuses loop-owned issues. Evidence of landed work (either is enough):
+#   - a merged MR on a boucle/<iid> or boucle/<iid>-<slug> branch
+#     (mr_iid may be passed by a caller that just observed the merge), or
+#   - a commit on the default branch whose subject carries (#<iid>).
+# Posts the evidence note BEFORE closing, deletes only this issue's branches
+# (best effort), reads the close back, and cascades parent/dependent unblock.
+# Returns 0 when closed (or already closed), non-zero when evidence is
+# missing or the forge refused the close.
+boucle_interactive_done() {
+  local iid="${1:?boucle_interactive_done <iid>}"
+  local mr_hint="${2:-}"
+
+  local issue_json
+  issue_json=$(forge_issue_get "$iid" 2> /dev/null || true)
+  if [ -z "$issue_json" ] || [ "$issue_json" = "null" ]; then
+    echo "ERROR: could not fetch issue #$iid from the forge." >&2
+    return 1
+  fi
+  if [ "$(printf '%s' "$issue_json" | jq -r '.state // "unknown"' 2> /dev/null || echo unknown)" = "closed" ]; then
+    echo "Issue #$iid is already closed — nothing to do."
+    return 0
+  fi
+
+  # Never touch an issue the loop owns: only its e2e verdict closes it.
+  if boucle_issue_owned_by_loop "$iid"; then
+    local label
+    label=$(forge_issue_labels_get "$iid" 2> /dev/null | tr ',' '\n' | grep '^boucle:' | grep -v '^boucle::' | head -1 | sed 's/^boucle://' || true)
+    if [ -n "$label" ]; then
+      echo "ERROR: issue #$iid carries boucle:$label — the loop owns it and only its e2e verdict closes it." >&2
+    else
+      echo "ERROR: issue #$iid is assigned to the bot — the loop owns it and only its e2e verdict closes it." >&2
+    fi
+    echo "       Hand the work back with \`boucle resume $iid\` instead." >&2
+    return 1
+  fi
+
+  # ── Evidence: what landed, and on which default branch ────────────────
+  local default_ref="" default_branch="${BOUCLE_DEFAULT_BRANCH:-main}"
+  default_ref=$(boucle_default_ref)
+  [ -n "$default_ref" ] && default_branch="${default_ref#refs/remotes/origin/}"
+
+  local -a evidence=()
+  local mr_iid="$mr_hint" mr_json="" mr_branch="" merge_sha="" mr_merged="false"
+  if [ -n "$mr_iid" ]; then
+    mr_json=$(forge_mr_get "$mr_iid" 2> /dev/null || true)
+    mr_merged=$(printf '%s' "$mr_json" | jq -r '((.state // "") == "merged") or (.merged == true) or (((.merged_at // "") != "") and ((.merged_at // "") != "null"))' 2> /dev/null || echo false)
+    if [ "$mr_merged" != "true" ]; then
+      mr_iid=""
+      mr_json=""
+    fi
+  fi
+  if [ -z "$mr_iid" ]; then
+    mr_iid=$(forge_mr_lookup_by_branch "boucle/$iid" merged 2> /dev/null || true)
+  fi
+  if [ -n "$mr_iid" ]; then
+    if [ -z "$mr_json" ]; then
+      mr_json=$(forge_mr_get "$mr_iid" 2> /dev/null || true)
+    fi
+    mr_branch=$(printf '%s' "$mr_json" | jq -r '.source_branch // ""' 2> /dev/null || true)
+    merge_sha=$(printf '%s' "$mr_json" | jq -r '.merge_commit_sha // ""' 2> /dev/null || true)
+    [ -n "$mr_branch" ] || mr_branch="boucle/$iid"
+    evidence+=("$(forge_mr_ref "$mr_iid") (branch \`$mr_branch\`$([ -n "$merge_sha" ] && printf ', merge commit `%s`' "$merge_sha"))")
+  fi
+
+  local sha
+  if [ -n "$default_ref" ]; then
+    while IFS= read -r sha; do
+      [ -n "$sha" ] && evidence+=("commit \`$sha\`")
+    done < <(git log --fixed-strings --grep="(#$iid)" -n 5 --format=%H "$default_ref" 2> /dev/null || true)
+  fi
+
+  if [ "${#evidence[@]}" -eq 0 ]; then
+    echo "ERROR: no landed work found for issue #$iid — nothing closed." >&2
+    echo "       Expected a merged $(forge_mr_term) on a boucle/$iid* branch, or a commit on $default_branch whose subject carries (#$iid)." >&2
+    return 1
+  fi
+
+  # ── Evidence note: the audit trail MUST precede the close ──────────────
+  # Idempotent on retry: a note that already carries the marker is the
+  # audit trail of an earlier attempt whose close did not land.
+  local notes=""
+  notes=$(forge_issue_notes "$iid" 2> /dev/null || true)
+  if ! printf '%s' "$notes" | grep -q 'boucle:interactive v=1'; then
+    local note line
+    note=$(printf '%s\n' "<!-- boucle:interactive v=1 -->" "" \
+      "Work landed — closed by boucle's interactive housekeeping (\`boucle done $iid\`)." "" \
+      "Evidence on \`$default_branch\`:")
+    for line in "${evidence[@]}"; do
+      note+=$(printf '\n- %s' "$line")
+    done
+    if ! forge_issue_note "$iid" "$(stamp_agent_marker "$note")"; then
+      echo "ERROR: the evidence note could not be posted on issue #$iid — not closing it (close it from the forge UI, or re-run)." >&2
+      return 1
+    fi
+  fi
+
+  # ── Branches: delete boucle/<iid> and boucle/<iid>-* only ──────────────
+  # Boundary matters: forge_branch_list matches by TEXT prefix, so
+  # "boucle/7" also returns "boucle/70-...". Best-effort (lesson #70): the
+  # commits are merged, a stale branch is harmless and MUST NOT keep the
+  # issue open.
+  local branch
+  while IFS= read -r branch; do
+    [ -z "$branch" ] && continue
+    case "$branch" in
+      "boucle/$iid" | "boucle/$iid"-*) ;;
+      *) continue ;;
+    esac
+    if ! forge_branch_delete "$branch"; then
+      echo "WARN: could not delete remote branch $branch (stale but harmless)" >&2
+    fi
+  done < <(forge_branch_list "boucle/$iid" 2> /dev/null || true)
+  while IFS= read -r branch; do
+    [ -z "$branch" ] && continue
+    case "$branch" in
+      "boucle/$iid" | "boucle/$iid"-*) ;;
+      *) continue ;;
+    esac
+    git branch -d "$branch" > /dev/null 2>&1 \
+      || echo "WARN: could not delete local branch $branch (unmerged or checked out — remove it yourself)" >&2
+  done < <(git for-each-ref --format='%(refname:short)' "refs/heads/boucle/$iid" 2> /dev/null || true)
+
+  # ── Close, and read the state back ─────────────────────────────────────
+  close_issue "$iid"
+  local state_after
+  state_after=$(forge_issue_get "$iid" 2> /dev/null | jq -r '.state // "unknown"' 2> /dev/null || echo unknown)
+  if [ "$state_after" != "closed" ]; then
+    echo "ERROR: issue #$iid is still open after the close request — the forge did not close it. Close it from the forge UI." >&2
+    return 1
+  fi
+
+  # ── Cascade, exactly like the e2e PASS path ───────────────────────────
+  maybe_close_parent "$iid" || true
+  if ! declare -F maybe_unblock_dependents > /dev/null 2>&1; then
+    if [ -n "${BOUCLE_HOME:-}" ] && [ -f "$BOUCLE_HOME/lib/boucle-ci/gates.sh" ]; then
+      # shellcheck disable=SC1091
+      source "$BOUCLE_HOME/lib/boucle-ci/gates.sh" 2> /dev/null || true
+    fi
+  fi
+  if declare -F maybe_unblock_dependents > /dev/null 2>&1; then
+    maybe_unblock_dependents "$iid" || true
+  fi
+  rm -f ".boucle-state/$iid/pre-interactive.json"
+
+  echo "✓ Issue #$iid closed by the interactive harness — $(printf '%s; ' "${evidence[@]}")"
+  return 0
+}
+
 # maybe_close_parent <child_iid>
 #
 # Parent-close cascade: if this issue is a sub-issue (has a "## Parent
