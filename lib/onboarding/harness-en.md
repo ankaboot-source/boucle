@@ -20,7 +20,7 @@ Without boucle, an assistant session produces a change whose history stays in th
 1. Open the issue, with no `boucle:` label.
 2. Ask your assistant to deliver it. It reads the issue, the project rules and the list of mistakes, then works on the branch `boucle/<number>-<name>`.
 3. Review the merge request and have it merged.
-4. Close the issue with `boucle done <number>`. That command checks the change is merged, publishes the evidence, closes the issue and deletes the branches.
+4. Close the issue with `boucle done <number>` if the merge happens while your session is still active; otherwise the engine closes it automatically when the merge request is merged, and the doctor sweeps a missed webhook. The close checks the change is merged, publishes the evidence, closes the issue and deletes the branches.
 
 ## Going further
 

@@ -323,7 +323,7 @@ forge_mr_lookup_by_branch() {
     fi
     printf '%s\n' "$listed" \
       | forge_merge_pages \
-      | jq -r --arg prefix "$branch" '[.[] | select(.source_branch | startswith($prefix))] | first | .iid // empty' 2> /dev/null || true
+      | jq -r --arg re "^${branch}(-|$)" '[.[] | select((.source_branch // "") | test($re))] | first | .iid // empty' 2> /dev/null || true
     return 0
   fi
   glab api --hostname "$BOUCLE_FORGE_HOST" \
