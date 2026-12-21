@@ -235,6 +235,16 @@ variables:
   BOUCLE_EXTERNAL_DEPLOY_WAIT: "600"
   # Diff review: max seconds to wait for PR check suites before proceeding
   BOUCLE_REVIEW_CHECKS_WAIT: "900"
+  # Deterministic gate (#344): a consumer-supplied command run BEFORE the
+  # reviewer agent. Exit 0 passes; any other exit, or a timeout, blocks — the
+  # reviewer is not invoked and the issue goes back to the worker with the
+  # output as feedback. No agent interprets the result: the exit code IS the
+  # verdict. Empty (default) = no gate, behaviour unchanged.
+  # The command runs in the workspace checked out at the MR head and MUST
+  # install its own dependencies (e.g. "npm ci && npm test").
+  BOUCLE_GATE_COMMAND: ""
+  # Max seconds for the gate command (default 900). Exceeding it is a block.
+  BOUCLE_GATE_COMMAND_TIMEOUT: "900"
   # SHA marker probe path (relative to preview/live URL root)
   BOUCLE_PREVIEW_MARKER_PATH: "__boucle_commit__.txt"
   # Check out the engine submodule in consumer repos (.boucle/). No-op when

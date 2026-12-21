@@ -2242,7 +2242,8 @@ boucle_metrics_liveness() {
 # recommended next action. Consumer-facing only — never posts upstream (#54).
 #
 # Failure classes: provider/quota, build-fail, no-changes, rebase-conflict,
-# not-mergeable, spec-ambiguity, engine-defect, infra, unknown.
+# not-mergeable, gate-failure, gate-timeout, gate-unavailable, spec-ambiguity,
+# engine-defect, infra, unknown.
 boucle_escalation_diagnostic() {
   local iid="$1" trigger="$2"
   local health_file="${BOUCLE_WORKSPACE:-.}/.boucle-state/${iid}/health.jsonl"
@@ -2260,6 +2261,13 @@ boucle_escalation_diagnostic() {
   worker_no_changes=$(grep -c '"outcome":"no-changes"' "$health_file" 2> /dev/null || echo 0)
   worker_build_fails=$(grep -c '"outcome":"build-fail"' "$health_file" 2> /dev/null || echo 0)
   reviewer_fails=$(grep -c '"outcome":"FAIL"' "$health_file" 2> /dev/null || echo 0)
+  # Gate rows are written by the reviewer stage (role "gate"): one per run of
+  # BOUCLE_GATE_COMMAND. A block is any outcome that is not a pass.
+  local gate_blocks
+  # `|| true`, not `|| echo 0`: grep -c already prints 0 on a file with no
+  # match, and a second 0 would turn the arithmetic below into a syntax error.
+  gate_blocks=$(grep -c '"role":"gate"' "$health_file" 2> /dev/null || true)
+  gate_blocks=$((${gate_blocks:-0} - $(grep -c '"role":"gate","outcome":"pass"' "$health_file" 2> /dev/null || true)))
 
   # Classify based on the trigger + the health record
   case "$trigger" in
@@ -2287,6 +2295,24 @@ boucle_escalation_diagnostic() {
       side="harness"
       evidence="$mr_term is not mergeable after rebase."
       action="Check the $mr_term conflict status. The merger already attempted a rebase. Resolve the conflict manually on the branch, or re-queue with \`boucle:todo\` for a fresh worker run."
+      ;;
+    gate-fail)
+      class="gate-failure"
+      side="model"
+      evidence="$gate_blocks blocked iteration(s): \`BOUCLE_GATE_COMMAND\` did not exit 0. No reviewer ran — a deterministic check decided."
+      action="The worker could not make \`BOUCLE_GATE_COMMAND\` pass within the iteration cap. Read the gate output in the issue notes (the \`<!-- boucle:gate -->\` notes). If the command itself is wrong, fix the consumer CI variable; otherwise fix the code on the branch and re-queue with \`boucle:todo\`."
+      ;;
+    gate-timeout)
+      class="gate-timeout"
+      side="unknown"
+      evidence="$gate_blocks blocked iteration(s): \`BOUCLE_GATE_COMMAND\` exceeded \`BOUCLE_GATE_COMMAND_TIMEOUT\` (${BOUCLE_GATE_COMMAND_TIMEOUT:-900}s). No reviewer ran."
+      action="A gate that never finishes has decided nothing. Check whether the command hangs (an open server, a waiting prompt) or is simply slower than the timeout; raise \`BOUCLE_GATE_COMMAND_TIMEOUT\` only in the second case, then re-queue with \`boucle:todo\`."
+      ;;
+    gate-unavailable)
+      class="gate-unavailable"
+      side="harness"
+      evidence="The reviewer job could not run \`BOUCLE_GATE_COMMAND\`: the MR head could not be checked out, or the command was not found (exit 127). No reviewer ran."
+      action="Check the job log — runner/repository access for the MR head, or the command's binary and dependencies. Then re-queue with \`boucle:todo\`."
       ;;
     exit-4)
       class="provider/quota"
