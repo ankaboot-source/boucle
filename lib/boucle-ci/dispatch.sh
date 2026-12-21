@@ -912,6 +912,20 @@ boucle_ci_dispatch() {
         echo "Note on MR !${MR_NOTE_IID} (issue #$MR_NOTE_ISSUE_IID) but the issue carries no boucle label — not the loop's, skipping"
         dispatch_noop
       fi
+      # Closed-issue guard (lesson #44): a human note on the MR of a CLOSED
+      # issue must not relabel it or chain a role. The worker refuses to run
+      # on a closed issue, so without this guard the dispatch mutated the
+      # closed issue's labels to boucle:todo and chained a no-op worker while
+      # the human waited for an answer (observed on a consumer, 2026-12). Skip
+      # BEFORE the approval gate and any label write, and tell the human on
+      # the MR why nothing happened (the note carries the agent marker, so it
+      # cannot re-trigger dispatch). Fail open on an unreachable issue.
+      MR_NOTE_ISSUE_STATE=$(forge_issue_get "$MR_NOTE_ISSUE_IID" | jq -r '.state // "unknown"' 2> /dev/null || echo "unknown")
+      if [ "$MR_NOTE_ISSUE_STATE" = "closed" ]; then
+        echo "boucle: issue #$MR_NOTE_ISSUE_IID is closed — skipping MR-note re-trigger (no-op on closed issue)"
+        forge_mr_note "$MR_NOTE_IID" "ℹ️ Issue #$MR_NOTE_ISSUE_IID is closed — boucle does not run on a closed issue, so this comment does not re-trigger the worker. Reopen the issue to resume work." 2> /dev/null || true
+        dispatch_noop
+      fi
       if echo "$MR_NOTE_LABELS_FOR_GATE" | grep -q "boucle:approval"; then
         MR_NOTE_BODY=$(dispatch_note_body)
         MR_NOTE_FIRST_LINE=$(printf '%s' "$MR_NOTE_BODY" | head -n 1 | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
