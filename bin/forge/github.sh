@@ -48,7 +48,7 @@ _gh_api() {
   # into jq would hand callers jq's status instead, turning an API failure
   # into a successful empty result.
   local out rc=0
-  out=$(GH_TOKEN="$BOUCLE_TOKEN" gh api --paginate "$@" 2> /dev/null) || rc=$?
+  out=$(GH_TOKEN="${BOUCLE_TOKEN:-}" gh api --paginate "$@" 2> /dev/null) || rc=$?
   [ "$rc" -eq 0 ] || return "$rc"
   printf '%s\n' "$out" | forge_merge_pages
   return 0
@@ -56,7 +56,7 @@ _gh_api() {
 
 _gh_api_silent() {
   local rc=0
-  GH_TOKEN="$BOUCLE_TOKEN" gh api "$@" > /dev/null 2>&1 || rc=$?
+  GH_TOKEN="${BOUCLE_TOKEN:-}" gh api "$@" > /dev/null 2>&1 || rc=$?
   return "$rc"
 }
 
@@ -160,7 +160,7 @@ forge_issue_create() {
   # NOTE: _gh_api adds --paginate, which gh rejects for non-GET requests
   # ("the --paginate option is not supported for non-GET requests"). Call
   # gh api directly, same pattern as forge_mr_create below.
-  GH_TOKEN="$BOUCLE_TOKEN" gh api -X POST "/repos/$BOUCLE_PROJECT_ID/issues" \
+  GH_TOKEN="${BOUCLE_TOKEN:-}" gh api -X POST "/repos/$BOUCLE_PROJECT_ID/issues" \
     --input - <<< "$body" 2> /dev/null | jq -r '.number // empty' || true
 }
 
@@ -536,7 +536,7 @@ forge_attachment_upload() {
 
   # Resolve the numeric repository ID (cached per process).
   if [ -z "$_GH_REPO_ID_CACHE" ]; then
-    _GH_REPO_ID_CACHE=$(curl -sf -H "Authorization: Bearer $BOUCLE_TOKEN" \
+    _GH_REPO_ID_CACHE=$(curl -sf -H "Authorization: Bearer ${BOUCLE_TOKEN:-}" \
       "https://api.$host/repos/$BOUCLE_PROJECT_ID" \
       2> /dev/null | jq -r '.id // empty' 2> /dev/null) || return 0
   fi
@@ -557,7 +557,7 @@ forge_attachment_upload() {
   # (no newline mangling like --data would do).
   local response
   response=$(curl -sf -X POST \
-    -H "Authorization: Bearer $BOUCLE_TOKEN" \
+    -H "Authorization: Bearer ${BOUCLE_TOKEN:-}" \
     -H "Accept: application/json" \
     -H "Content-Type: $mime" \
     --data-binary "@$file_path" \
@@ -605,7 +605,7 @@ forge_mr_notes() {
 forge_mr_create() {
   local source_branch="$1" target_branch="$2" title="$3" description="$4"
   local out number
-  out=$(GH_TOKEN="$BOUCLE_TOKEN" gh api -X POST "/repos/$BOUCLE_PROJECT_ID/pulls" \
+  out=$(GH_TOKEN="${BOUCLE_TOKEN:-}" gh api -X POST "/repos/$BOUCLE_PROJECT_ID/pulls" \
     -f head="$source_branch" -f base="$target_branch" \
     -f title="$title" -f body="$description" 2>&1) || {
     echo "ERROR: forge_mr_create failed: $(printf '%s' "$out" | jq -r '.message // empty' 2> /dev/null || printf '%s' "$out")" >&2
@@ -652,7 +652,7 @@ forge_mr_merge() {
         # as forge_issue_create (see NOTE above). Capture stderr so real
         # merge failures are diagnosable instead of silent.
         err=$(mktemp)
-        resp=$(GH_TOKEN="$BOUCLE_TOKEN" gh api -X PUT \
+        resp=$(GH_TOKEN="${BOUCLE_TOKEN:-}" gh api -X PUT \
           "/repos/$BOUCLE_PROJECT_ID/pulls/$mr_iid/merge" \
           -f merge_method=squash 2> "$err") || true
         sha=$(printf '%s' "$resp" | jq -r '.sha // empty' 2> /dev/null)
@@ -705,7 +705,7 @@ forge_mr_merge() {
   # rejects for non-GET requests. See the NOTE in the clean branch
   # above and at forge_issue_create.
   err=$(mktemp)
-  resp=$(GH_TOKEN="$BOUCLE_TOKEN" gh api -X PUT \
+  resp=$(GH_TOKEN="${BOUCLE_TOKEN:-}" gh api -X PUT \
     "/repos/$BOUCLE_PROJECT_ID/pulls/$mr_iid/merge" \
     -f merge_method=squash 2> "$err") || true
   sha=$(printf '%s' "$resp" | jq -r '.sha // empty' 2> /dev/null)
@@ -738,7 +738,7 @@ forge_mr_rebase() {
 
 forge_mr_diff() {
   local mr_iid="$1"
-  GH_TOKEN="$BOUCLE_TOKEN" gh pr diff "$mr_iid" \
+  GH_TOKEN="${BOUCLE_TOKEN:-}" gh pr diff "$mr_iid" \
     --repo "$BOUCLE_PROJECT_ID" 2> /dev/null || true
 }
 
@@ -832,7 +832,7 @@ forge_attachment_download() {
   # GitHub attachment URLs are publicly accessible (no auth needed for
   # public repos), but we pass the token for private repos.
   curl -sL -o "$dest" \
-    -H "Authorization: Bearer $BOUCLE_TOKEN" \
+    -H "Authorization: Bearer ${BOUCLE_TOKEN:-}" \
     -H "Accept: application/octet-stream" \
     "$url" 2> /dev/null || true
 }
@@ -925,7 +925,7 @@ forge_resolve_user_id() {
 forge_current_user_login() {
   # No --paginate: /user is a single object, and gh api --paginate on a
   # non-array response is a no-op but adds a round trip.
-  GH_TOKEN="$BOUCLE_TOKEN" gh api /user 2> /dev/null | jq -r '.login // empty' 2> /dev/null || true
+  GH_TOKEN="${BOUCLE_TOKEN:-}" gh api /user 2> /dev/null | jq -r '.login // empty' 2> /dev/null || true
 }
 
 # ── Webhook payload parsing ──────────────────────────────────────────────
@@ -988,7 +988,7 @@ forge_branch_protect() {
   # push_level/merge_level are GitLab-specific; on GitHub we map to:
   # - require PR reviews (merge_level >= 30 → require at least 1 review)
   # - restrict direct push (push_level >= 30 → no direct push)
-  GH_TOKEN="$BOUCLE_TOKEN" gh api -X PUT "/repos/$BOUCLE_PROJECT_ID/branches/$branch/protection" \
+  GH_TOKEN="${BOUCLE_TOKEN:-}" gh api -X PUT "/repos/$BOUCLE_PROJECT_ID/branches/$branch/protection" \
     -f required_pull_request_reviews='{"required_approving_review_count":1,"dismiss_stale_reviews":true}' \
     -f allow_force_pushes=false \
     -f required_status_checks=null \
