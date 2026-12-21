@@ -410,3 +410,16 @@ setup() {
   assert_success
   assert_output "12"
 }
+
+@test "github _gh_api survives an unset BOUCLE_TOKEN under set -u (local gh auth)" {
+  run bash -c '
+    set -u
+    unset BOUCLE_TOKEN
+    BOUCLE_PROJECT_ID="test/repo"
+    gh() { printf "%s\n" "[]"; }
+    source bin/forge/github.sh
+    _gh_api "/repos/test/repo/issues/1"
+  '
+  assert_success
+  assert_output "[]"
+}

@@ -188,6 +188,15 @@ master"
   [ "$(wc -l < "${FAKE}/close_calls")" -eq 1 ]
 }
 
+@test "done: GitHub-shaped MR evidence names head.ref, not boucle/<iid>" {
+  echo "12" > "${FAKE}/merged_mr_iid"
+  echo '{"number":12,"merged":true,"head":{"ref":"boucle/7-fix"},"merge_commit_sha":"deadbeef"}' > "${FAKE}/mr"
+  run_done 7
+  assert_success
+  grep -q 'boucle/7-fix' "${FAKE}/notes"
+  ! grep -q 'branch `boucle/7`' "${FAKE}/notes"
+}
+
 @test "done: help lists the command" {
   run env -i PATH="${PATH}" HOME="${HOME}" bash "${REAL_HOME}/bin/boucle" help
   assert_success
