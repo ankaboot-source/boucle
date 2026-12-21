@@ -170,6 +170,175 @@ boucle_reviewer_set_transition_label() {
   set_boucle_label "$BOUCLE_ISSUE" "$new" "$gross"
 }
 
+# ── Deterministic gate (BOUCLE_GATE_COMMAND) ───────────────────────────
+# A consumer-supplied command run by CI BEFORE the reviewer agent. Unlike
+# BOUCLE_REVIEW_COMMAND, no agent reads its output: the exit code IS the
+# verdict. 0 passes; anything else, and a timeout, blocks — the reviewer is
+# not invoked and the issue goes back to the worker with the log tail.
+# Empty variable = no gate, behaviour strictly unchanged.
+#
+# The reviewer workspace is checked out on the default branch, so the gate
+# first moves it to the MR head: a command that tests anything must see the
+# code under review, not master.
+#
+# boucle_gate_checkout_head <mr_iid> <mr_head>
+#   Exit 0 with the workspace at <mr_head>, non-zero otherwise.
+boucle_gate_checkout_head() {
+  local mr_iid="$1" head="$2" ref
+  local dir="${CI_PROJECT_DIR:-$(pwd)}"
+  case "${BOUCLE_FORGE:-gitlab}" in
+    github) ref="refs/pull/${mr_iid}/head" ;;
+    *) ref="refs/merge-requests/${mr_iid}/head" ;;
+  esac
+  git -C "$dir" fetch -q --depth 1 origin "$ref" 2> /dev/null || return 1
+  git -C "$dir" checkout -q --detach FETCH_HEAD 2> /dev/null || return 1
+  [ "$(git -C "$dir" rev-parse HEAD)" = "$head" ] || return 1
+}
+
+# boucle_gate_run
+#   Run BOUCLE_GATE_COMMAND in the project directory. Sets the globals
+#   GATE_STATUS (PASS | FAIL | TIMEOUT), GATE_EXIT and GATE_TAIL (last 4000
+#   bytes of output, ANSI escapes stripped). Always returns 0: the decision
+#   belongs to the caller.
+boucle_gate_run() {
+  local gate_log gate_timeout
+  gate_timeout="${BOUCLE_GATE_COMMAND_TIMEOUT:-900}"
+  gate_timeout=$(echo "$gate_timeout" | tr -cd '0-9')
+  [ -z "$gate_timeout" ] && gate_timeout=900
+  gate_log=$(mktemp)
+  set +e
+  (
+    cd "${CI_PROJECT_DIR:-$(pwd)}" \
+      && BOUCLE_HOME="$BOUCLE_HOME" BOUCLE_ISSUE="${BOUCLE_ISSUE:-}" \
+        BOUCLE_GATE_COMMAND_TIMEOUT="$gate_timeout" \
+        timeout --kill-after=30s --signal=TERM "$gate_timeout" \
+        bash -c "$BOUCLE_GATE_COMMAND"
+  ) > "$gate_log" 2>&1
+  GATE_EXIT=$?
+  set -e
+  case "$GATE_EXIT" in
+    0) GATE_STATUS="PASS" ;;
+    124) GATE_STATUS="TIMEOUT" ;;
+    *) GATE_STATUS="FAIL" ;;
+  esac
+  GATE_TAIL=$(tail -c 4000 "$gate_log" 2> /dev/null | sed 's/\x1b\[[0-9;]*m//g' || true)
+  rm -f "$gate_log"
+}
+
+# boucle_gate_blocked_count <notes_json>
+#   Number of blocked gate notes (fail or timeout) in a forge_issue_notes
+#   array. Prints 0 on an unparsable input.
+boucle_gate_blocked_count() {
+  local n
+  n=$(echo "${1:-[]}" \
+    | jq -r '[.[] | select((.body // "") | test("<!-- boucle:gate v=1 status=(fail|timeout)"))] | length' 2> /dev/null || echo 0)
+  printf '%s' "${n:-0}"
+}
+
+# boucle_gate_feedback <notes_json>
+#   The body of the LATEST gate note when it is a block, else empty. The
+#   worker prompt carries it (BOUCLE_GATE_FEEDBACK). Notes are newest-first
+#   (forge contract), so `first` is the latest run; a latest note that passed
+#   means there is nothing left to fix. The note is the channel — not the
+#   state cache — because the cache dies with an ephemeral runner.
+boucle_gate_feedback() {
+  echo "${1:-[]}" \
+    | jq -r '([.[] | select((.body // "") | contains("<!-- boucle:gate v=1"))] | first) as $n
+             | if (($n.body // "") | test("status=(fail|timeout)")) then $n.body else empty end' 2> /dev/null || echo ""
+}
+
+# boucle_review_gate <mr_iid> <mr_head>
+#   Run the gate for this MR head and act on it. Returns 0 when the review
+#   may proceed (gate disabled, or gate PASS — BOUCLE_GATE_EVIDENCE is then
+#   exported for the reviewer prompt). Returns 1 after re-routing the issue
+#   when the gate blocks: worker re-trigger under the iteration cap,
+#   boucle:human at the cap. A head checkout failure escalates to a human:
+#   the gate cannot judge a tree it cannot reach, and that is never a pass.
+boucle_review_gate() {
+  local mr_iid="$1" mr_head="$2"
+  export BOUCLE_GATE_EVIDENCE=""
+  [ -n "${BOUCLE_GATE_COMMAND:-}" ] || return 0
+
+  if ! boucle_gate_checkout_head "$mr_iid" "$mr_head"; then
+    echo "[boucle] GATE: could not check out MR head ${mr_head:0:7} — escalating (a gate that cannot run is never a pass)." >&2
+    boucle_health_outcome "$BOUCLE_ISSUE" "gate" "unavailable" "head ${mr_head:0:7}: checkout failed" || true
+    boucle_gate_escalate "$mr_iid" "gate-unavailable"
+    return 1
+  fi
+
+  echo "[boucle] Running BOUCLE_GATE_COMMAND on ${mr_head:0:7} (timeout ${BOUCLE_GATE_COMMAND_TIMEOUT:-900}s)..." >&2
+  boucle_gate_run
+  echo "[boucle] GATE: $GATE_STATUS (exit $GATE_EXIT)" >&2
+  boucle_health_outcome "$BOUCLE_ISSUE" "gate" "$(printf '%s' "$GATE_STATUS" | tr '[:upper:]' '[:lower:]')" \
+    "iteration ${BOUCLE_ITERATION:-1} sha=${mr_head:0:7} exit $GATE_EXIT" || true
+
+  # The outcome is a SHA-anchored machine note on the issue: the worker's next
+  # prompt is built from it (BOUCLE_GATE_FEEDBACK), and the human and the retro
+  # can read it. Newest-first note order is the forge contract, so "the latest
+  # gate note" is unambiguous.
+  local marker note_body
+  marker="<!-- boucle:gate v=1 status=$(printf '%s' "$GATE_STATUS" | tr '[:upper:]' '[:lower:]') exit=$GATE_EXIT sha=${mr_head:0:7} -->"
+  if [ "$GATE_STATUS" = "PASS" ]; then
+    note_body=$(printf '%s\n🧪 **Gate: PASS** on `%s` (`BOUCLE_GATE_COMMAND` exited 0). The deterministic check passed; the reviewer covers what it cannot check.%s' "$marker" "${mr_head:0:7}" "$(job_link)")
+    forge_issue_note "$BOUCLE_ISSUE" "$note_body" || true
+    export BOUCLE_GATE_EVIDENCE="PASS (exit 0) on ${mr_head:0:7}"
+    return 0
+  fi
+
+  note_body=$(printf '%s\n🧪 **Gate: %s** on `%s` (`BOUCLE_GATE_COMMAND` exited %s). The reviewer did not run: a deterministic check decides before any agent does.\n\n<details><summary>Output (last 4 KB)</summary>\n\n```\n%s\n```\n\n</details>' \
+    "$marker" "$GATE_STATUS" "${mr_head:0:7}" "$GATE_EXIT" "$GATE_TAIL")
+  if [ "$GATE_EXIT" -eq 127 ]; then
+    note_body=$(printf '%s\n\nExit 127 = command not found. `BOUCLE_GATE_COMMAND` names a binary the runner does not have, or its dependencies were never installed: an environment problem, not a code bug.' "$note_body")
+  fi
+  forge_issue_note "$BOUCLE_ISSUE" "$note_body" || true
+
+  # A missing binary is an environment problem, not a code bug: the worker
+  # cannot fix it and would fail identically on every iteration. Escalate
+  # immediately as harness-side, like an unreachable head.
+  if [ "$GATE_STATUS" = "FAIL" ] && [ "$GATE_EXIT" -eq 127 ]; then
+    echo "[boucle] GATE: command not found (exit 127) — escalating as gate-unavailable." >&2
+    boucle_gate_escalate "$mr_iid" "gate-unavailable"
+    return 1
+  fi
+
+  # Same closed-issue guard as the reviewer FAIL branch: a worker re-triggered
+  # on a closed issue creates zombie MRs.
+  local issue_state
+  issue_state=$(forge_issue_get "$BOUCLE_ISSUE" 2> /dev/null | jq -r '.state // "unknown"' 2> /dev/null || echo "unknown")
+  if [ "$issue_state" = "closed" ]; then
+    echo "[boucle] GATE: issue #$BOUCLE_ISSUE is closed — not re-triggering the worker." >&2
+    return 1
+  fi
+  local iteration="${BOUCLE_ITERATION:-1}" max_iter="${BOUCLE_MAX_ITERATIONS:-5}"
+  if [ "$iteration" -lt "$max_iter" ]; then
+    set_boucle_label "$BOUCLE_ISSUE" "boucle:todo" "boucle::status::bot"
+    boucle_board_upsert || true
+    forge_issue_note "$BOUCLE_ISSUE" "🔄 Re-running the worker with the gate output in the feedback channel (iteration $((iteration + 1))/$max_iter).$(job_link)" || true
+    chain_to_role "$BOUCLE_ISSUE" "worker" "BOUCLE_ITERATION=$((iteration + 1))"
+    return 1
+  fi
+  boucle_gate_escalate "$mr_iid" "gate-$GATE_STATUS"
+  return 1
+}
+
+# boucle_gate_escalate <mr_iid> <trigger>
+#   Post the structured diagnostic and move the issue to boucle:human. Note
+#   BEFORE the label — never a muted boucle:human (lesson #59).
+boucle_gate_escalate() {
+  local mr_iid="$1" trigger="$2" author_id
+  trigger=$(printf '%s' "$trigger" | tr '[:upper:]' '[:lower:]')
+  if ! forge_issue_note "$BOUCLE_ISSUE" "$(boucle_escalation_diagnostic "$BOUCLE_ISSUE" "$trigger")$(job_link)"; then
+    echo "FAIL: gate escalation note could not be posted on issue #$BOUCLE_ISSUE — NOT escalating to boucle:human (retry instead of muting)." >&2
+    return 1
+  fi
+  set_boucle_label "$BOUCLE_ISSUE" "boucle:human" "boucle::status::human"
+  boucle_board_upsert || true
+  author_id=$(resolve_reporter_id "$BOUCLE_ISSUE")
+  if [ -n "$author_id" ] && [ "$author_id" != "null" ] && [ -n "$mr_iid" ]; then
+    forge_mr_assign "$mr_iid" "$author_id" || true
+  fi
+}
+
 boucle_ci_reviewer() {
   # Disable pipefail: grep in $(...) exits 1 on no-match, killing the script
   # under set -eo pipefail. Without pipefail, the var is just empty (which
@@ -389,6 +558,11 @@ boucle_ci_reviewer() {
     fi
     exit 1
   fi
+
+  # ── Deterministic gate (BOUCLE_GATE_COMMAND) ─────────────────────
+  # Before any paid work (vision descriptions, the agent): a blocked gate
+  # sends the issue back to the worker and the reviewer never runs.
+  boucle_review_gate "$MR_IID" "$MR_HEAD" || exit 1
 
   # Download attachments uploaded to the issue (images, PDFs, archives).
   "$BOUCLE_HOME"/bin/fetch-issue-attachments || echo "[boucle] WARN: attachment fetch failed — continuing without attachments"
