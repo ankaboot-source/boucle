@@ -211,9 +211,10 @@ retro_post_pr() {
 #
 # Assemble the window digest the retro agent reads: one JSON line per issue
 # (bounded), window aggregates, closed-issue titles, recent lesson titles and
-# the open upstream proposals (dedup/enrichment candidates). The file is
-# scrubbed with retro_scrub as it is written — unsanitized consumer identity
-# MUST NOT reach the disk, let alone the model.
+# the open upstream proposals (dedup/enrichment candidates) plus one aggregate
+# line on the proposal lane's shape (open count, oldest age, new in window).
+# The file is scrubbed with retro_scrub as it is written — unsanitized consumer
+# identity MUST NOT reach the disk, let alone the model.
 #
 # The data source is the metrics branch, fetched through the working repo's
 # own remote (same credential reason as boucle_metrics_git_append): raw
@@ -229,6 +230,14 @@ retro_post_pr() {
 # the persisted publish events and the branch's liveness signal (unwired |
 # wired-mid-window | wired-failing | wired-ok, rows lost) instead of offering a
 # disjunction — see _retro_blackout_cause.
+#
+# The mirror case is a ZERO-DELIVERY window — no delivery issue closed and no
+# issue row written — which is a CLASSIFIED idle window, never a blackout:
+# nothing was dispatched, so no coverage row can exist by construction. It
+# carries a quieter `NOTE: metrics zero-delivery` line and the
+# `metrics_window=zero-delivery` machine class on stdout; the stage logs it and
+# does not escalate. Absence is still never read as "no activity" — the
+# classification, not the empty aggregate, is the statement.
 #
 # Heartbeats are counted, never conflated with rows: `event=heartbeat` lines
 # prove the push path works and MUST NOT make a window with zero issue rows
@@ -346,6 +355,10 @@ _retro_publish_hook_defined() {
 
 _retro_build_digest() {
   local out="$1" since="$2"
+  # Published to the caller in the PARENT shell: the idle classification is a
+  # routing decision (log, never escalate), not a digest line the agent may
+  # paraphrase. Reset first so a stale value from an earlier call cannot leak.
+  _RETRO_WINDOW_CLASS=""
   local tmp
   tmp=$(mktemp -d 2> /dev/null) || return 1
   local until
@@ -770,25 +783,79 @@ _retro_build_digest() {
     ' "$lessons_file" 2> /dev/null | tail -n "$_RETRO_MAX_LESSONS" || echo "")
   fi
 
-  # ── Open upstream proposals (enrichment candidates) ──────────────────
-  local upstream_block=""
+  # ── Open upstream proposals (enrichment candidates + lane shape) ─────
+  # The list is fetched once. `created_at` already rides the same response, so
+  # the aggregate line below costs no extra call — and a lane whose open count
+  # grows while created-in-window stays 0 is a backlog the next retro must not
+  # spend its budget re-triaging. Fetch failure is NOT zero: `unavailable` is
+  # its own statement, because "none are open" and "cannot see" have different
+  # fixes (the same distinction the metrics layer draws).
+  local upstream_block="" upstream_fetch=no
   if retro_upstream_ready; then
-    local upstream_token
+    local upstream_token upstream_rc=0
     upstream_token=$(retro_upstream_token 2> /dev/null || echo "")
     upstream_block=$(forge_issue_list_in \
       "${BOUCLE_UPSTREAM_REPO:-ankaboot-source/boucle}" "$upstream_token" \
-      "boucle:report" 2> /dev/null || echo "")
+      "boucle:report" 2> /dev/null) || upstream_rc=$?
+    # An `if`, not `test && assign`: a failing test as the last command of the
+    # line aborts the whole digest under the caller's `set -e`.
+    if [ "$upstream_rc" -eq 0 ]; then
+      upstream_fetch=yes
+    fi
   fi
+  local open_proposals_line=""
+  if [ "$upstream_fetch" = yes ]; then
+    # One line, no per-proposal detail: the digest already lists them below.
+    # `try … catch` keeps one malformed created_at from voiding the aggregate;
+    # an unparseable date degrades to "unknown" age, never to 0 days.
+    open_proposals_line=$(printf '%s\n' "$upstream_block" \
+      | jq -Rn -r --arg since "$since" --arg now "$until" '
+          [inputs | select(length > 0) | split("\t") | {created: (.[2] // "")}]
+          | . as $p
+          | ($p | length) as $n
+          | ([$p[] | .created | select(. != "")] | min // "") as $oldest
+          | ([$p[] | .created | select(. != "" and . >= $since)] | length) as $new
+          | (try ($oldest | fromdateiso8601) catch null) as $oldest_epoch
+          | (try ($now | fromdateiso8601) catch null) as $now_epoch
+          | (if $oldest_epoch == null or $now_epoch == null then null
+             elif $now_epoch > $oldest_epoch
+             then (($now_epoch - $oldest_epoch) / 86400 | floor)
+             else 0 end) as $age
+          | "open_proposals: \($n) (oldest: "
+            + (if $n == 0 then "none"
+               elif $age == null then "unknown"
+               else "\($age) days" end)
+            + ", created-in-window: \($new))"' 2> /dev/null || echo "")
+  fi
+  [ -n "$open_proposals_line" ] \
+    || open_proposals_line="open_proposals: unavailable (the upstream proposal list could not be read — never read it as zero)"
 
   # ── Assemble + scrub ──────────────────────────────────────────────────
   # A blackout is `delivery issues in the window` with `0 metrics rows in the
-  # same window`. Bookkeeping-only windows stay silent: the retro's own report
-  # issues have no row by construction, so they are NOT evidence the collector
-  # is blind (#175). Genuinely inactive consumers stay silent too: both sides
-  # zero is not a blackout, it is a quiet window.
+  # same window`. Bookkeeping-only windows never enter it: the retro's own
+  # report issues have no row by construction, so they are NOT evidence the
+  # collector is blind (#175).
   local blackout=no
   if [ "$delivery_count" -gt 0 ] && [ "$metrics_window_rows" -eq 0 ]; then
     blackout=yes
+  fi
+  # The mirror image of a blackout, and the reason the taxonomy needed a third
+  # state: NOTHING was delivered and NOTHING was measured. No delivery issue
+  # closed, so no terminal transition ran, so no coverage row can exist — the
+  # window is idle by construction, not blind. Without this class the empty
+  # aggregates are indistinguishable from a collector failure, and a consumer
+  # with nothing to do is reported through the same path as one that lost its
+  # evidence. Requiring a READABLE branch keeps the claim honest: an
+  # unreadable branch cannot say whether rows exist, and says so on the data
+  # source line instead of claiming idle.
+  local zero_delivery=no
+  if [ "$blackout" != yes ] && [ "$metrics_fetch" = yes ] \
+    && [ "$delivery_count" -eq 0 ] && [ "$metrics_window_rows" -eq 0 ]; then
+    zero_delivery=yes
+  fi
+  if [ "$zero_delivery" = yes ]; then
+    _RETRO_WINDOW_CLASS="zero-delivery"
+    echo "metrics_window=zero-delivery"
   fi
   # Classify once: the banner and the machine marker MUST agree, and the class
   # decides whether the stage escalates or only watches.
@@ -863,6 +930,14 @@ _retro_build_digest() {
     echo "Data source: $BOUCLE_METRICS_BRANCH ($fetch_label; metrics rows: $metrics_window_rows in window, $metrics_rows on branch; heartbeats: $metrics_heartbeats on branch; issue rows: $digest_rows, bounded to $_RETRO_MAX_ISSUES; list: $list_label; last metrics row: $last_label; last issue row: $last_issue_label)"
     echo "$coverage_line"
     echo "$bookkeeping_line"
+    echo "$open_proposals_line"
+    # A classified idle window: quieter wording on purpose (never the banner
+    # prefix, never the banner's word), because there is no defect to page a
+    # human about. The classification IS the statement — the empty aggregates
+    # below are not allowed to read as "no activity" on their own.
+    if [ "$zero_delivery" = yes ]; then
+      echo "NOTE: metrics zero-delivery — 0 delivery issue(s) closed in the window and 0 metrics issue rows in it: no terminal transition ran, so no coverage row can exist. This window is classified idle, not a missing evidence layer."
+    fi
     if [ "$blackout" = yes ]; then
       echo "WARNING: metrics blackout — 0 metrics rows for $delivery_count closed issue(s) in window; the retro evidence layer is missing: ${blackout_cause}."
     fi
@@ -879,6 +954,8 @@ _retro_build_digest() {
       cat "$tmp/rows.out.jsonl"
     elif [ "$blackout" = yes ]; then
       echo "(none — metrics blackout: no metrics rows for this window; the WARNING above is the finding)"
+    elif [ "$zero_delivery" = yes ]; then
+      echo "(none — zero-delivery window: no delivery issue closed and no issue row was written, so there is nothing to measure)"
     else
       echo "(none — no metrics data in this window)"
     fi
@@ -919,6 +996,8 @@ _retro_build_digest() {
     echo "- coverage_warning: when some delivery issues lack a usable row, this line names how many (with their per-window renumbered ids) and how many of those are shell rows. It is the partial-coverage finding; the total-evidence banner is the only line carrying the machine banner prefix."
     echo "- tokens / cost_usd: null when no run reported a number — never a fake zero; gaps names which fields are missing and why."
     echo "- issue numbers are renumbered per window (#1..#N in order of first appearance); branch prefixes are anonymized by the scrub."
+    echo "- zero-delivery: a window with no delivery issue closed and no metrics issue row in it. A line beginning with the \`NOTE: metrics\` prefix and carrying \`zero-delivery\` classifies it as idle — the loop had nothing to measure, so the empty aggregates are a classification, not a finding. The stage prints metrics_window=zero-delivery on stdout for it and does NOT escalate. A window that DID close delivery issues and still has no row keeps the total-evidence banner instead; the two are never conflated."
+    echo "- open_proposals: the open upstream boucle:report proposals this digest enumerated. 'oldest' is the age of the oldest still-open one; 'created-in-window' counts the ones opened since the previous run. A lane whose count stays high while created-in-window is 0 is a backlog, not a new signal: enrich or re-scope before creating anything. 'unavailable' means the list could not be read — never read it as zero."
     echo "- data source: metrics rows are the collector's per-ISSUE rows in the window; on branch = all of them. heartbeats are liveness rows with no issue data — they prove the push path works and never count as evidence. The last metrics row is the newest row of any kind; the last issue row is the newest measurement. A line beginning 'WARNING: metrics' means the window has closed issues but no metrics evidence — cite it verbatim; never read the empty aggregates as 'no activity'. When the evidence layer is missing, the stage ALSO emits a machine-readable classification on stdout; that is the signal CI acts on, not this file. \`wired-mid-window\` is a grace state — the hook landed after this window's terminals — so the stage watches the next window instead of failing; every other class escalates."
   } | retro_scrub > "$out" 2> /dev/null || return 1
   [ -s "$out" ] || return 1
@@ -1254,6 +1333,17 @@ boucle_ci_retro() {
   # fixed defect wastes the runner and teaches them to ignore the alarm. Watch
   # instead; the run record carries the class, so the NEXT window with zero
   # rows escalates as wired-failing.
+  #
+  # `zero-delivery` is the opposite exception: the window closed nothing to
+  # measure, so the empty evidence layer is a fact about the consumer's load,
+  # not about the collector. It is logged (the job log is the durable signal)
+  # and never annotated, never escalated. It is also NOT written to the run
+  # record's `blackout` field: that field feeds the doctor's wired-mid-window
+  # watch, which any non-null class expires — an idle window must not spend a
+  # grace it never used.
+  if [ "${_RETRO_WINDOW_CLASS:-}" = zero-delivery ]; then
+    echo "[retro] zero-delivery: 0 delivery issues and 0 metrics issue rows in the window — no loop work to measure, so this run logs the idle classification and escalates nothing."
+  fi
   case "${_RETRO_METRICS_BLACKOUT:-}" in
     "") ;;
     wired-mid-window)

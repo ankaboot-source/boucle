@@ -391,8 +391,15 @@ review applies.
 The window digest cross-checks its own completeness. A window that closes
 issues with zero issue rows raises `WARNING: metrics blackout`; when the
 branch has never carried an issue row, the stage also prints
-`metrics_blackout=<cause>` and exits non-zero after its bookkeeping. The one
-exception is `wired-mid-window`: the terminal hook is present at the synced
+`metrics_blackout=<cause>` and exits non-zero after its bookkeeping. A window
+with **nothing to measure** — no delivery issue closed and no issue row — is a
+third state, not a blackout: nothing was dispatched, so no coverage row can
+exist. It is classified `zero-delivery` (a `NOTE: metrics` line in the digest,
+`metrics_window=zero-delivery` on stdout) and the stage logs it, records the
+run with `blackout: null` and exits 0. A window that did close delivery issues
+with no row keeps the banner and the escalation; the classifier never trades
+one finding for the other. The one exception to the escalation itself is
+`wired-mid-window`: the terminal hook is present at the synced
 engine tip but landed after every terminal transition in the window, so the
 stage watches one more window and exits 0 rather than paging a human for a
 defect already fixed in code. That red exit is the one deliberate exception in
@@ -405,7 +412,10 @@ while the terminal hook is present at the engine tip. The armed grace itself
 remains a warning until that window is observed, so the next terminal
 transition still gets its chance. Content convergence ends the grace; a
 heartbeat does not, because it proves the push path, not the terminal
-publisher.
+publisher. The digest also states the proposal lane's shape in one line —
+`open_proposals: N (oldest: <age> days, created-in-window: M)` — from the same
+list request it already makes, so a retro can see that a large backlog stopped
+receiving new proposals instead of re-triaging it as new.
 
 The consumer-visible trace is one local report issue per run (label
 `boucle:retro`, never dispatched, mirror of `boucle:board`); the next retro

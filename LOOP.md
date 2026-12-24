@@ -1151,8 +1151,9 @@ flowchart TD
 The retro agent reads ONE pre-built digest (`_retro_build_digest`), never the
 raw window: per-issue rows (runs, iterations, terminal state, verdicts,
 escalations, models, tokens/cost), window aggregates, closed-issue titles,
-recent lesson titles and the open upstream proposals. The digest **cross-checks
-its own completeness** before it renders:
+recent lesson titles, the open upstream proposals and one aggregate line on the
+proposal lane's shape. The digest **cross-checks its own completeness** before
+it renders:
 
 - the data-source line carries the fetch status in **three** states —
   `fetched: yes`, `fetched: yes, 0 issue rows on the branch`, `fetch failed —
@@ -1236,8 +1237,29 @@ its own completeness** before it renders:
   a terminal transition gets its chance to fire the hook. A deliberate
   `BOUCLE_METRICS_ENABLED=false` never escalates: the blackout is the
   operator's documented choice, not a defect;
-- a genuinely quiet window (no delivery issues, no metrics rows) stays silent —
-  inactivity and bookkeeping-only windows are NOT a blackout.
+- a **zero-delivery** window — no delivery issue closed and no issue row in it —
+  is classified idle, not blind: with nothing dispatched, no coverage row can
+  exist by construction, so the empty aggregate is the state, not a finding.
+  The digest states it on a `NOTE: metrics` line carrying `zero-delivery` (a
+  quieter prefix; it never borrows the banner's prefix or its word), and the
+  stage prints the separate **machine-readable** class
+  `metrics_window=zero-delivery`, records the run with `blackout: null` and
+  exits 0. It uses its own key, not `metrics_blackout=`: that key is the
+  escalation channel, and a class that MUST NOT page a human MUST NOT be
+  written to it. The run record keeps `blackout: null` because the doctor's
+  bounded `wired-mid-window` watch expires on any non-null class — an idle
+  window MUST NOT spend a grace it never used. A window that DID close delivery
+  issues and still has no row keeps the full banner and its escalation; the two
+  states are never conflated. A branch that could not be fetched is NOT
+  classified idle: `0 rows` would be a claim the digest cannot support, so the
+  data-source line says the fetch failed instead;
+- the proposal lane carries one aggregate line,
+  `open_proposals: N (oldest: <age> days, created-in-window: M)`, computed from
+  the SAME list request the digest already makes (`created_at` rides the
+  response — no second fetch). A high `N` with `created-in-window: 0` is the
+  stagnation signal: the retro enriches or re-scopes that backlog instead of
+  re-triaging it as new. `unavailable` means the list could not be read and
+  MUST NOT be read as an empty lane.
 
 The banner is a finding, not a rendering detail: the retro MUST cite it in the
 local report instead of reading the empty aggregates as "no activity".

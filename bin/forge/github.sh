@@ -1175,9 +1175,12 @@ forge_issue_note_in() {
 }
 
 # forge_issue_list_in <repo> <token> [labels_csv]
-# Print one "<number>\t<title>" line per open issue, PRs excluded (the issues
-# endpoint returns both). Used to find a similar upstream proposal to enrich
-# instead of duplicating.
+# Print one "<number>\t<title>\t<created_at>" line per open issue, PRs excluded
+# (the issues endpoint returns both). Used to find a similar upstream proposal
+# to enrich instead of duplicating, and — because created_at rides the SAME
+# response — to report the proposal lane's shape (open count, oldest age, new
+# in the window) without a second fetch. created_at is empty when the backend
+# does not expose it; the caller must treat that as unknown, never as age 0.
 forge_issue_list_in() {
   local repo="$1" token="$2" labels="${3:-}"
   [ -n "$repo" ] && [ -n "$token" ] || return 1
@@ -1186,7 +1189,8 @@ forge_issue_list_in() {
   local resp
   resp=$(GH_TOKEN="$token" gh api --paginate "$path" 2> /dev/null) || return 1
   printf '%s\n' "$resp" | forge_merge_pages \
-    | jq -r '.[] | select(.pull_request == null) | [.number, .title] | @tsv' 2> /dev/null || return 1
+    | jq -r '.[] | select(.pull_request == null)
+             | [.number, .title, (.created_at // "")] | @tsv' 2> /dev/null || return 1
 }
 
 # forge_pr_create_in <repo> <token> <title> <head> <base> <body>

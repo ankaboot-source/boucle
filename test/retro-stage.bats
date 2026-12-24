@@ -673,14 +673,23 @@ digest_run() {
   assert_output --partial "last metrics row: 2026-10-02T10:00:00Z"
 }
 
-@test "digest: a genuinely quiet window stays silent — no closed issues, no metrics rows" {
+@test "digest: a genuinely quiet window is classified zero-delivery — never the evidence banner" {
+  # Nothing closed and nothing was measured. Rendered as nothing at all, that
+  # state used to be indistinguishable from a collector failure to a reader and
+  # to a grep. It still MUST NOT page a human; it MUST say which state it is in.
   WORK="$TMP/quiet-work"
   : > "$TMP/empty-metrics.jsonl"
   digest_work "$WORK" "$TMP/empty-metrics.jsonl"
 
   run digest_run "$WORK" "$TMP/quiet.md" '[{"id":7,"title":"Long closed","closed_at":"2026-01-01T00:00:00Z"}]'
   assert_success
+  # The machine-readable routing signal carries the idle class …
+  assert_output --partial "metrics_window=zero-delivery"
+  refute_output --partial "metrics_blackout="
   run cat "$TMP/quiet.md"
+  # … and the digest states it in words, without borrowing the banner.
+  assert_output --partial "NOTE: metrics zero-delivery"
+  assert_output --partial "classified idle, not a missing evidence layer"
   refute_output --partial "WARNING: metrics blackout"
   refute_output --partial "blackout"
   assert_output --partial "fetched: yes, 0 issue rows on the branch"
@@ -915,6 +924,26 @@ digest_run() {
   assert_output --partial "result:"
 }
 
+@test "stage: a zero-delivery window is logged and stays green — the idle class never pages a human" {
+  # A consumer with nothing to do MUST NOT be reported through the
+  # collector-failure path. The class is logged on stdout, the run is recorded
+  # with blackout=null (so it cannot expire the doctor's wired-mid-window
+  # watch), and the job exits 0.
+  run stage "export GITHUB_ACTIONS=true
+    _retro_build_digest() { printf '# digest\n' > \"\$1\"; _RETRO_WINDOW_CLASS=zero-delivery; echo 'metrics_window=zero-delivery'; }"
+  assert_success
+  assert_output --partial "metrics_window=zero-delivery"
+  assert_output --partial "no loop work to measure"
+  refute_output --partial "::warning::"
+  refute_output --partial "a human MUST fix the collector"
+  run cat "$TMP/capture"
+  assert_output --partial "JC-ROLE:retro"
+  assert_output --partial "RECORD:"
+  # The class is NOT written to the run record's blackout field: the doctor's
+  # watch expires on any non-null class, and an idle window used no grace.
+  assert_output --partial '"blackout":null'
+}
+
 # ── Doctor advisory: the engine's self-targeting token ──────────────────
 
 @test "doctor --audit: the engine's self-targeting token suppresses the retro advisory" {
@@ -1015,13 +1044,36 @@ digest_run() {
   # A bookkeeping-only window is quiet, not blind: the terminal banner and its
   # machine marker MUST stay absent.
   refute_output --partial "metrics_blackout="
+  # It is ZERO-DELIVERY, though: the empty denominator is classified and logged
+  # as idle instead of being left as an unexplained silence.
+  assert_output --partial "metrics_window=zero-delivery"
   run cat "$TMP/bookkeeping.md"
   assert_output --partial "metrics_coverage: 0/0"
   assert_output --partial "bookkeeping: 1 of 1 closed issue(s) excluded from coverage"
+  assert_output --partial "NOTE: metrics zero-delivery"
   refute_output --partial "WARNING: metrics blackout"
   refute_output --partial "blackout"
   # The raw consumer IID is never printed — renumbered, even when excluded (S3).
   refute_output --partial "501"
+}
+
+@test "digest: one delivery issue is enough to keep the evidence banner — never zero-delivery" {
+  # The idle class is scoped to windows with NOTHING to measure. One delivery
+  # issue with zero rows is the opposite finding and MUST keep escalating: a
+  # classifier that swallowed it would turn the whole signal into noise.
+  WORK="$TMP/one-delivery-work"
+  : > "$TMP/one-delivery-metrics.jsonl"
+  digest_work "$WORK" "$TMP/one-delivery-metrics.jsonl"
+
+  run digest_run "$WORK" "$TMP/one-delivery.md" \
+    '[{"iid":502,"title":"Retro report","closed_at":"2026-10-04T00:00:00Z","labels":["boucle:retro"]},{"iid":503,"title":"Delivered","closed_at":"2026-10-03T00:00:00Z","labels":[]}]'
+  assert_success
+  assert_output --partial "metrics_blackout=never-populated"
+  refute_output --partial "metrics_window=zero-delivery"
+  run cat "$TMP/one-delivery.md"
+  assert_output --partial "WARNING: metrics blackout — 0 metrics rows for 1 closed issue(s) in window"
+  assert_output --partial "bookkeeping: 1 of 2 closed issue(s) excluded from coverage"
+  refute_output --partial "NOTE: metrics zero-delivery"
 }
 
 @test "digest: a shell row is not usable coverage and a partial window warns (#224/#251/#253)" {
@@ -1088,4 +1140,50 @@ digest_run() {
   refute_output --partial "WARNING: metrics blackout"
   refute_output --partial "1001"
   refute_output --partial "1002"
+}
+
+# ── Digest: the proposal lane's shape (stagnation is a signal) ──────────
+# The retro spends a bounded budget on a lane that can hold dozens of open
+# proposals. One aggregate line says whether the lane is still receiving new
+# ones, so a run can enrich or re-scope instead of re-triaging the backlog.
+
+@test "digest: open_proposals reports the count, the oldest age and what arrived in the window" {
+  WORK="$TMP/proposals-work"
+  : > "$TMP/proposals-metrics.jsonl"
+  digest_work "$WORK" "$TMP/proposals-metrics.jsonl"
+
+  run digest_run "$WORK" "$TMP/proposals.md" '[{"id":7,"title":"Long closed","closed_at":"2026-01-01T00:00:00Z"}]' \
+    "retro_upstream_ready() { return 0; }
+     retro_upstream_token() { echo tok; }
+     forge_issue_list_in() { printf '369\\tOld proposal\\t2026-08-01T00:00:00Z\\n370\\tNew proposal\\t2026-09-20T00:00:00Z\\n'; }"
+  assert_success
+  run cat "$TMP/proposals.md"
+  # The age is relative to the run clock, so only its shape is pinned; the
+  # in-window count is exact (the fixture window starts 2026-09-15).
+  assert_output --regexp "open_proposals: 2 \\(oldest: [1-9][0-9]* days, created-in-window: 1\\)"
+  # The list itself is still printed below, now with the creation date.
+  assert_output --partial "Old proposal"
+}
+
+@test "digest: an unreadable proposal lane says unavailable — never zero" {
+  WORK="$TMP/proposals-unavailable-work"
+  : > "$TMP/proposals-unavailable-metrics.jsonl"
+  digest_work "$WORK" "$TMP/proposals-unavailable-metrics.jsonl"
+
+  # No upstream token: the list is not fetched at all.
+  run digest_run "$WORK" "$TMP/proposals-unavailable.md" '[{"id":7,"title":"Long closed","closed_at":"2026-01-01T00:00:00Z"}]'
+  assert_success
+  run cat "$TMP/proposals-unavailable.md"
+  assert_output --partial "open_proposals: unavailable"
+  refute_output --regexp "^open_proposals: 0"
+
+  # A failed list request is also unavailable, not an empty lane.
+  run digest_run "$WORK" "$TMP/proposals-failed.md" '[{"id":7,"title":"Long closed","closed_at":"2026-01-01T00:00:00Z"}]' \
+    "retro_upstream_ready() { return 0; }
+     retro_upstream_token() { echo tok; }
+     forge_issue_list_in() { return 1; }"
+  assert_success
+  run cat "$TMP/proposals-failed.md"
+  assert_output --partial "open_proposals: unavailable"
+  refute_output --regexp "^open_proposals: 0"
 }
