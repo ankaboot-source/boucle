@@ -573,17 +573,19 @@ clear_llm_env() {
 
 # ── upstream forge helpers ─────────────────────────────────────────────
 
-@test "github: forge_issue_list_in prints number-tab-title lines and excludes PRs" {
+@test "github: forge_issue_list_in prints number-tab-title-tab-created lines and excludes PRs" {
   run bash -c '
     gh() {
       [ "$1" = "api" ] || return 0
-      printf "[{\"number\":7,\"title\":\"First\",\"pull_request\":null},{\"number\":8,\"title\":\"A PR\",\"pull_request\":{}}]\n"
+      printf "[{\"number\":7,\"title\":\"First\",\"created_at\":\"2026-09-01T00:00:00Z\",\"pull_request\":null},{\"number\":8,\"title\":\"A PR\",\"created_at\":\"2026-09-02T00:00:00Z\",\"pull_request\":{}}]\n"
     }
     source "$1/bin/forge/github.sh"
     forge_issue_list_in "owner/repo" "tok" "boucle:report"
   ' _ "$REPO"
   assert_success
-  assert_output $'7\tFirst'
+  # created_at rides the SAME response: the retro digest reports the proposal
+  # lane's age from it without a second fetch.
+  assert_output $'7\tFirst\t2026-09-01T00:00:00Z'
 }
 
 @test "github: the upstream helpers return non-zero on API error (never a silent success)" {
