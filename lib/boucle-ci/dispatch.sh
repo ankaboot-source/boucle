@@ -19,6 +19,37 @@
 # The before_script bootstrap (tool install, BOUCLE_BOT_ID resolution,
 # BOUCLE_HOME detection) is NOT part of this function.
 
+# Skip reasons — a closed vocabulary, one per line (#372). dispatch_noop
+# prints `[boucle] skip: <code>`; test/dispatch-skip-reasons.bats fails when a
+# call site passes no code, when a code is not listed here, or when a listed
+# code is unused.
+#
+#   ack-reaction               the loop's own pickup award on an issue
+#   active-state               the bot was assigned on an issue the loop is already running, or has finished
+#   agent-marker               a note the loop itself posted
+#   allow-list                 the issue author is not in BOUCLE_ALLOWED_USERS
+#   already-triggered          the job that caused this event already requested the work
+#   board                       the status board, the loop's own artefact
+#   bot-actor                  a write of the loop itself came back as an event
+#   chained                    the event led to a role pipeline, which carries the work
+#   closed-issue               the issue is closed
+#   command                    a /boucle command, run or refused
+#   deferred                   a gate held the issue back: dependency, sibling, file impact
+#   empty-note                 a note event with no body
+#   entry-opt-in               a new issue without a boucle label, in opt-in entry mode
+#   escalated                  an MR closed while awaiting approval: the issue goes to a human
+#   interactive-housekeeping  an interactive issue closed after its MR merged
+#   no-action                  the event matches no route for this issue's state
+#   no-iid                     the payload names no issue
+#   not-owned                  no boucle label and no bot assignee: an interactive issue
+#   opt-out                    a human removed the boucle labels
+#   retro-artifact             a retro report or an upstream proposal
+#   split                      a parent issue waiting for its sub-issues
+#   state-mismatch             the event only has meaning in another issue state
+#   system-note                a note the forge wrote: assignment, label change...
+#   terminal                   the issue is done, or parked on a human
+#   unhandled                  an MR action that needs nothing from the router
+#
 # dispatch_note_body
 #
 # The comment body from the trigger payload, or empty when the event is not
@@ -196,7 +227,7 @@ dispatch_issue_owned_by_loop() {
   boucle_issue_owned_by_loop "$iid"
 }
 
-# dispatch_noop
+# dispatch_noop [reason]
 #
 # Exit 0 for a LEGITIMATE dispatch no-op (closed-issue guard, bot-event
 # filter, chain_to_role paths, unhandled event classes). Writes a
@@ -205,7 +236,14 @@ dispatch_issue_owned_by_loop() {
 # Every no-op path MUST call this instead of a bare `exit 0` — otherwise a
 # webhook storm on a closed issue produces dozens of failed trigger
 # pipelines that saturate the runners and block real work.
+#
+# Prints the machine-readable marker `[boucle] skip: <reason>` before
+# exiting: a skip the loop cannot see is a skip it cannot count (#372).
+# <reason> is a code from the vocabulary listed in this file's header.
+# Callers in this file pass one; a missing reason reads "unspecified"
+# and fails test/dispatch-skip-reasons.bats.
 dispatch_noop() {
+  printf '[boucle] skip: %s\n' "${1:-unspecified}"
   touch .boucle-noop
   exit 0
 }
@@ -525,7 +563,7 @@ boucle_ci_dispatch() {
   NOTE_BODY=$(dispatch_note_body)
   if [ -n "$NOTE_BODY" ] && has_agent_marker "$NOTE_BODY"; then
     echo "dispatch: comment carries the boucle:agent marker — boucle's own write, skipping"
-    dispatch_noop
+    dispatch_noop "agent-marker"
   fi
 
   # ── Anti-loop: the pickup acknowledgement (👀) ────────────────────
@@ -547,7 +585,7 @@ boucle_ci_dispatch() {
     if [ "$EMOJI_AWARDABLE" = "Issue" ] \
       && [ "$(forge_reaction_canonical "$EMOJI_AWARDED")" = "${BOUCLE_ACK_EMOJI:-eyes}" ]; then
       echo "dispatch: ${BOUCLE_ACK_EMOJI:-eyes} award on an issue — boucle's pickup acknowledgement, skipping"
-      dispatch_noop
+      dispatch_noop "ack-reaction"
     fi
   fi
 
@@ -566,7 +604,7 @@ boucle_ci_dispatch() {
   # merger's e2e close path can fail, leaving no fallback).
   if ! boucle_mono_user; then
     if [ "$ACTOR" = "${BOUCLE_BOT_USERNAME:-}" ] && [ "$MR_ACTION" != "merge" ]; then
-      dispatch_noop
+      dispatch_noop "bot-actor"
     fi
   fi
 
@@ -619,7 +657,7 @@ boucle_ci_dispatch() {
       ISSUE_STATE=$(forge_issue_get "$MR_ISSUE_IID" | jq -r '.state // empty' 2> /dev/null || true)
       if [ "$ISSUE_STATE" = "closed" ] && [ "$MR_ACTION" != "merge" ]; then
         echo "boucle: issue #$MR_ISSUE_IID is closed — skipping $MR_ACTION webhook (no-op)"
-        dispatch_noop
+        dispatch_noop "closed-issue"
       fi
     fi
 
@@ -640,7 +678,7 @@ boucle_ci_dispatch() {
       if [ "$MR_ACTION" = "merge" ]; then
         echo "MR !${MR_IID} merged on interactive issue #$MR_ISSUE_IID — closing via interactive housekeeping (no loop chain)"
         if boucle_interactive_done "$MR_ISSUE_IID" "$MR_IID"; then
-          dispatch_noop
+          dispatch_noop "interactive-housekeeping"
         fi
         echo "FAIL: interactive housekeeping could not close issue #$MR_ISSUE_IID after MR !${MR_IID} merged" >&2
         exit 1
@@ -659,7 +697,7 @@ boucle_ci_dispatch() {
         MR_LABELS=$(forge_issue_labels_get "$MR_ISSUE_IID")
         if ! echo "$MR_LABELS" | grep -qE "boucle:(approval|human)"; then
           echo "Issue #$MR_ISSUE_IID not at boucle:approval or boucle:human (labels: $MR_LABELS) — ignoring MR approval, skipping"
-          dispatch_noop
+          dispatch_noop "state-mismatch"
         fi
         if echo "$MR_LABELS" | grep -q "boucle:human"; then
           echo "MR !${MR_IID} approved (native GitLab approval) for issue #$MR_ISSUE_IID — human override of reviewer verdict, triggering merger"
@@ -667,7 +705,7 @@ boucle_ci_dispatch() {
           echo "MR !${MR_IID} approved (native GitLab approval) for issue #$MR_ISSUE_IID — triggering merger"
         fi
         chain_to_role "$MR_ISSUE_IID" "merger"
-        dispatch_noop
+        dispatch_noop "chained"
         ;;
       update)
         # MR branch updated (new commits pushed by a human). Re-trigger
@@ -690,7 +728,7 @@ boucle_ci_dispatch() {
         fi
         echo "MR !${MR_IID} updated — re-triggering reviewer for issue #$MR_ISSUE_IID"
         chain_to_role "$MR_ISSUE_IID" "reviewer"
-        dispatch_noop
+        dispatch_noop "chained"
         ;;
       close)
         # MR closed (not merged). The semantics depend on the issue's
@@ -708,7 +746,7 @@ boucle_ci_dispatch() {
         case "$CURRENT_BOUCLE" in
           boucle:done | boucle:human)
             echo "boucle: issue #$MR_ISSUE_IID is already at $CURRENT_BOUCLE (terminal) — close webhook ignored"
-            dispatch_noop
+            dispatch_noop "terminal"
             ;;
           boucle:approval)
             # User closed the MR without merging while it was awaiting
@@ -732,7 +770,7 @@ boucle_ci_dispatch() {
               echo "FAIL: escalation note could not be posted on issue #$MR_ISSUE_IID — issue already at human labels, flagging loudly (note missing)." >&2
               exit 1
             fi
-            dispatch_noop
+            dispatch_noop "escalated"
             ;;
         esac
         # Legitimate rejection: revert the issue to boucle:todo so the
@@ -749,13 +787,13 @@ boucle_ci_dispatch() {
           boucle_board_upsert || true
         fi
         chain_to_role "$MR_ISSUE_IID" "worker"
-        dispatch_noop
+        dispatch_noop "chained"
         ;;
       reopen)
         # MR reopened — re-trigger the reviewer to re-review it.
         echo "MR !${MR_IID} reopened — re-triggering reviewer for issue #$MR_ISSUE_IID"
         chain_to_role "$MR_ISSUE_IID" "reviewer"
-        dispatch_noop
+        dispatch_noop "chained"
         ;;
       unapproved)
         # Author revoked approval — revert to boucle:review and re-trigger
@@ -772,7 +810,7 @@ boucle_ci_dispatch() {
           boucle_board_upsert || true
         fi
         chain_to_role "$MR_ISSUE_IID" "reviewer"
-        dispatch_noop
+        dispatch_noop "chained"
         ;;
       merge)
         # A boucle/<iid> MR was merged directly (human clicked Merge in the
@@ -785,17 +823,17 @@ boucle_ci_dispatch() {
         # non-boucle branches already exited at line 174-176.
         echo "MR !${MR_IID} merged directly (action=merge) for issue #$MR_ISSUE_IID — triggering catchup"
         chain_to_role "$MR_ISSUE_IID" "catchup"
-        dispatch_noop
+        dispatch_noop "chained"
         ;;
       open)
         # open: the worker creates the MR and chains to reviewer itself —
         # no dispatch action needed.
         echo "MR !${MR_IID} action=$MR_ACTION — handled by worker, skipping"
-        dispatch_noop
+        dispatch_noop "unhandled"
         ;;
       *)
         echo "MR !${MR_IID} action=$MR_ACTION — not handled, skipping"
-        dispatch_noop
+        dispatch_noop "unhandled"
         ;;
     esac
   fi
@@ -819,7 +857,7 @@ boucle_ci_dispatch() {
       NOTE_SYSTEM=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.object_attributes.system' "false")
       if [ "$NOTE_SYSTEM" = "true" ]; then
         echo "System note (non-human) — skipping"
-        dispatch_noop
+        dispatch_noop "system-note"
       fi
     fi
     # ── Empty-body note (deleted/absent payload) ───────────────────────
@@ -830,7 +868,7 @@ boucle_ci_dispatch() {
     # a pipeline for nothing. Treat it like a system note: a no-op.
     if [ "$OBJECT_KIND" = "note" ] && [ -z "$NOTE_BODY" ]; then
       echo "Note with empty body (deleted/absent payload) — skipping"
-      dispatch_noop
+      dispatch_noop "empty-note"
     fi
     # ── /boucle command parser (issue comments only, #61) ─────────────
     # After the system-note filter, only genuine human notes reach here.
@@ -853,10 +891,10 @@ boucle_ci_dispatch() {
           if [ -n "$CMD_IID" ]; then
             if boucle_command_authorize "$CMD_IID" "$ACTOR" "$CMD_VERB"; then
               boucle_command_run "$CMD_IID" "$CMD_VERB" "$CMD_ARGS"
-              dispatch_noop
+              dispatch_noop "command"
             else
               forge_issue_note "$CMD_IID" "🔒 @$ACTOR — \`/boucle $CMD_VERB\` is limited to the issue author. Use \`/boucle help\` to see what's available." 2> /dev/null || true
-              dispatch_noop
+              dispatch_noop "command"
             fi
           fi
         fi
@@ -910,7 +948,7 @@ boucle_ci_dispatch() {
       # this already-fetched list is the ownership proof — no extra call.
       if ! printf '%s\n' "$MR_NOTE_LABELS_FOR_GATE" | tr ',' '\n' | grep -qE '^boucle:{1,2}[a-z]'; then
         echo "Note on MR !${MR_NOTE_IID} (issue #$MR_NOTE_ISSUE_IID) but the issue carries no boucle label — not the loop's, skipping"
-        dispatch_noop
+        dispatch_noop "not-owned"
       fi
       # Closed-issue guard (lesson #44): a human note on the MR of a CLOSED
       # issue must not relabel it or chain a role. The worker refuses to run
@@ -924,7 +962,7 @@ boucle_ci_dispatch() {
       if [ "$MR_NOTE_ISSUE_STATE" = "closed" ]; then
         echo "boucle: issue #$MR_NOTE_ISSUE_IID is closed — skipping MR-note re-trigger (no-op on closed issue)"
         forge_mr_note "$MR_NOTE_IID" "ℹ️ Issue #$MR_NOTE_ISSUE_IID is closed — boucle does not run on a closed issue, so this comment does not re-trigger the worker. Reopen the issue to resume work." 2> /dev/null || true
-        dispatch_noop
+        dispatch_noop "closed-issue"
       fi
       if echo "$MR_NOTE_LABELS_FOR_GATE" | grep -q "boucle:approval"; then
         MR_NOTE_BODY=$(dispatch_note_body)
@@ -935,7 +973,7 @@ boucle_ci_dispatch() {
           # while the merger is in flight. Preserve non-boucle labels.
           set_boucle_label "$MR_NOTE_ISSUE_IID" "boucle:merging" "boucle::status::bot" 2> /dev/null || true
           forge_trigger_role "$MR_NOTE_ISSUE_IID" "merger"
-          dispatch_noop
+          dispatch_noop "chained"
         fi
       fi
       echo "Note on MR !${MR_NOTE_IID} (issue #$MR_NOTE_ISSUE_IID) — re-triggering worker with feedback"
@@ -961,7 +999,7 @@ boucle_ci_dispatch() {
         boucle_board_upsert || true
       fi
       chain_to_role "$MR_NOTE_ISSUE_IID" "worker" "BOUCLE_ITERATION=$MR_NOTE_ITERATION"
-      dispatch_noop
+      dispatch_noop "chained"
     fi
     IID=$(require_json_field "$BOUCLE_TRIGGER_PAYLOAD" '.issue.iid // .work_item.iid // .epic.iid // .issue.number') || IID=""
   else
@@ -975,7 +1013,7 @@ boucle_ci_dispatch() {
       IID="$BOUCLE_ISSUE"
     else
       echo "No issue IID in payload, skipping"
-      dispatch_noop
+      dispatch_noop "no-iid"
     fi
   fi
 
@@ -1014,7 +1052,7 @@ boucle_ci_dispatch() {
           dispatch_metrics_close_reconcile "$IID" || true
         fi
         echo "boucle: issue #$IID is closed — skipping $OBJECT_KIND webhook (no-op on closed issue)"
-        dispatch_noop
+        dispatch_noop "closed-issue"
       fi
       echo "boucle: issue #$IID is closed but bot was just assigned — letting through (human re-trigger)"
     fi
@@ -1031,7 +1069,7 @@ boucle_ci_dispatch() {
   # MR-note events already exited above.
   if ! check_allow_list_gate "$IID"; then
     echo "dispatch: issue #$IID rejected by the allow list — skipping"
-    dispatch_noop
+    dispatch_noop "allow-list"
   fi
 
   # Label helper: preserve non-boucle labels when writing a boucle label.
@@ -1125,7 +1163,7 @@ boucle_ci_dispatch() {
   # label, but a label edit, a comment or a re-add can land it on any route.
   if dispatch_retro_artifact "$LABELS"; then
     echo "Issue #$IID carries boucle:retro or boucle:report — boucle's own retro artefact, never dispatched."
-    dispatch_noop
+    dispatch_noop "retro-artifact"
   fi
 
   # Resolve: issue opened, body edited in triage/needs-info/todo, or author reply on needs-info
@@ -1135,7 +1173,7 @@ boucle_ci_dispatch() {
   # Do not re-triage or re-work; the doctor closes it when sub-issues complete.
   if echo "$LABELS" | grep -q "boucle:split"; then
     echo "Issue #$IID has boucle:split — waiting for sub-issues, skipping"
-    dispatch_noop
+    dispatch_noop "split"
   fi
 
   # Emoji reactions that count as spec approval — canonical set only.
@@ -1179,7 +1217,7 @@ boucle_ci_dispatch() {
   if [ "$BOT_JUST_ASSIGNED" = "true" ]; then
     if echo "$LABELS" | grep -qE 'boucle:(working|review|merging|done)'; then
       echo "Issue #$IID: bot assigned but issue is at an active/terminal boucle state ($LABELS) — skipping"
-      dispatch_noop
+      dispatch_noop "active-state"
     fi
     if ! echo "$LABELS" | grep -qE 'boucle:approval'; then
       echo "Issue #$IID: bot assigned by human — triggering triage"
@@ -1189,7 +1227,7 @@ boucle_ci_dispatch() {
       fi
       # Skip the label-based routing below — triage is already requested.
       forge_triage_handoff "$IID"
-      dispatch_noop
+      dispatch_noop "chained"
     fi
     echo "Issue #$IID: bot assigned at boucle:approval — routing to the worker on the existing branch/MR"
   fi
@@ -1201,7 +1239,7 @@ boucle_ci_dispatch() {
   # would triage the board and the loop would start working on itself.
   if echo "$LABELS" | tr ',' '\n' | grep -qx "boucle:board"; then
     echo "Issue #$IID is the boucle status board — never dispatched."
-    dispatch_noop
+    dispatch_noop "board"
   fi
 
   # ── Human opt-out tombstone (#124) ──────────────────────────────────
@@ -1247,7 +1285,7 @@ boucle_ci_dispatch() {
 
 <!-- boucle:opt-out v=1 -->" 2> /dev/null || true
     fi
-    dispatch_noop
+    dispatch_noop "opt-out"
   fi
 
   if echo "$LABELS" | grep -q "boucle:triage"; then
@@ -1298,7 +1336,7 @@ boucle_ci_dispatch() {
       SHOULD_WORK=true
     else
       echo "boucle:todo just added (likely by triage) — worker already triggered, skipping"
-      dispatch_noop
+      dispatch_noop "already-triggered"
     fi
   elif echo "$LABELS" | grep -q "boucle:spec-review"; then
     # Spec-gate approval contract (A2, LESSONS.yml lesson #83): the spec is
@@ -1483,7 +1521,7 @@ boucle_ci_dispatch() {
       SHOULD_TRIAGE=true
     else
       echo "dispatch: #$IID opened with no boucle: label and BOUCLE_ENTRY_MODE=${BOUCLE_ENTRY_MODE:-label} (opt-in) — not entering the loop. Add boucle:triage or assign @${BOUCLE_BOT_USERNAME:-the bot} to hand it over."
-      dispatch_noop
+      dispatch_noop "entry-opt-in"
     fi
   fi
 
@@ -1524,9 +1562,9 @@ boucle_ci_dispatch() {
         fi
       fi
     fi
-    dispatch_noop
+    dispatch_noop "deferred"
   else
     echo "No action needed for issue #$IID (labels: $LABELS)"
-    dispatch_noop
+    dispatch_noop "no-action"
   fi
 }
