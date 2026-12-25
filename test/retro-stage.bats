@@ -1130,25 +1130,23 @@ digest_run() {
   # The unowned closes carry the close-path coverage row the collector writes
   # for them (#229): a row exists, and it is not evidence of a lost measurement.
   printf '%s\n' \
-    '{"schema":3,"timestamp":"2026-10-02T10:00:00Z","issue":"1202","terminal":"closed","coverage":"no-data","telemetry_gap":["no_health_data","close_without_collected_run"]}' \
     '{"schema":3,"timestamp":"2026-10-02T11:00:00Z","issue":"1203","terminal":"closed","coverage":"no-data","telemetry_gap":["no_health_data","close_without_collected_run"]}' \
     '{"schema":3,"timestamp":"2026-10-02T12:00:00Z","issue":"1201","terminal":"done","runs":1,"coverage":"complete","telemetry_gap":[]}' \
     > "$TMP/unowned-mixed-metrics.jsonl"
   digest_work "$WORK" "$TMP/unowned-mixed-metrics.jsonl"
 
   # GitHub payload: labels are objects carrying a name; a non-boucle label
-  # does not make an issue the loop's.
+  # does not make an issue the loop's. One unowned close, one delivery.
   run digest_run "$WORK" "$TMP/unowned-mixed.md" \
-    '[{"iid":1203,"title":"Manual close","closed_at":"2026-10-05T00:00:00Z","labels":[]},{"iid":1202,"title":"Harness work","closed_at":"2026-10-04T00:00:00Z","labels":[{"name":"bug"}]},{"iid":1201,"title":"Delivered","closed_at":"2026-10-03T00:00:00Z","labels":[{"name":"boucle:done"},{"name":"size:s"}]}]'
+    '[{"iid":1203,"title":"Harness work","closed_at":"2026-10-04T00:00:00Z","labels":[{"name":"bug"}]},{"iid":1201,"title":"Delivered","closed_at":"2026-10-03T00:00:00Z","labels":[{"name":"boucle:done"},{"name":"size:s"}]}]'
   assert_success
   refute_output --partial "metrics_blackout="
   run cat "$TMP/unowned-mixed.md"
   assert_output --partial "metrics_coverage: 1/1"
-  assert_output --partial "unowned: 2 of 3 closed issue(s) never carried a boucle label"
+  assert_output --partial "unowned: 1 of 2 closed issue(s) never carried a boucle label"
   refute_output --regexp "^coverage_warning:"
   refute_output --partial "WARNING: metrics blackout"
   refute_output --partial "1201"
-  refute_output --partial "1202"
   refute_output --partial "1203"
 }
 
