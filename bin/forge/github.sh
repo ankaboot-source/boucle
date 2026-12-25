@@ -888,6 +888,13 @@ forge_triage_handoff() {
   return 0
 }
 
+# forge_intake_counts <since_iso>
+# Prints nothing: this backend has no cheap listing of the loop's jobs, so
+# the count is unknown and the callers say so (#372).
+forge_intake_counts() {
+  return 0
+}
+
 forge_pipeline_list_active() {
   local issue_iid="$1"
   # "Active" is queued + pending + in_progress: a run waiting for a runner
