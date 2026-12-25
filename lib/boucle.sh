@@ -1724,6 +1724,10 @@ boucle_metrics_issue_has_row() {
 # shadow the real one — the later terminal publish is idempotent and would
 # skip. The doctor backstop collects the issue if that terminal never lands.
 # Bookkeeping issues (`boucle:report`/`retro`/`board`) are never deliveries.
+# An EMPTY label list is not decided here: the close webhook leaves it to
+# the doctor backstop (#375, see dispatch_metrics_close_reconcile), and this
+# predicate keeps answering "collectable" for the backstop, which reads it
+# on a full label list.
 boucle_metrics_close_collectable() {
   local labels="${1:-}"
   if printf '%s\n' "$labels" | tr ',' '\n' | grep -qxE 'boucle:(report|retro|board)'; then
@@ -2698,7 +2702,25 @@ set_boucle_label() {
   else
     merged="${preserved:+$preserved,}$new,$gross"
   fi
-  forge_issue_labels_set "$iid" "$merged"
+  # Who the issue moves to. Resolved BEFORE the label write so the backend
+  # can send labels and assignee in one request (#375): the second request
+  # used to be a second issue update, hence a second webhook for the router
+  # to discard.
+  local assign_target=""
+  if ! boucle_mono_user; then
+    if [ "$gross" = "boucle::status::bot" ] && [ -n "${BOUCLE_BOT_ID:-}" ]; then
+      assign_target="$BOUCLE_BOT_ID"
+    elif [ "$gross" = "boucle::status::human" ]; then
+      # The human reporter (the parent chain is walked, so a bot-authored
+      # sub-issue is assigned to its parent's author).
+      local human_id
+      human_id=$(resolve_reporter_id "$iid" 2> /dev/null)
+      if [ -n "$human_id" ] && [ "$human_id" != "null" ] && [ "$human_id" != "${BOUCLE_BOT_ID:-}" ]; then
+        assign_target="$human_id"
+      fi
+    fi
+  fi
+  forge_issue_labels_set "$iid" "$merged" "$assign_target"
   # Notify on the TRANSITION, never on the state. The doctor sweep re-applies
   # labels that are already set (CONTEXT.md §8: the forge records an event on
   # every PUT), so notifying on presence would re-fire on every sweep and get
@@ -2724,29 +2746,6 @@ set_boucle_label() {
       boucle:done) boucle_metrics_publish "$iid" "done" || true ;;
       boucle:human) boucle_metrics_publish "$iid" "human" || true ;;
     esac
-  fi
-  # Both reassignments are no-ops in mono-user mode: the issue already
-  # belongs to the only human, and forges emit nothing when the assignee
-  # set does not actually change. Skipping them avoids two pointless API
-  # calls per transition, and avoids feeding the assignment-based trigger
-  # in dispatch with self-assignment events.
-  if boucle_mono_user; then
-    return 0
-  fi
-  # When the issue moves to the bot side, assign it to the bot user so
-  # the board reflects who owns the next action. Best-effort: skip
-  # silently if BOUCLE_BOT_ID is unset (backward compat).
-  if [ "$gross" = "boucle::status::bot" ] && [ -n "${BOUCLE_BOT_ID:-}" ]; then
-    forge_issue_assign "$iid" "$BOUCLE_BOT_ID"
-  elif [ "$gross" = "boucle::status::human" ]; then
-    # Reassign the issue to the human reporter (walks up parent chain to
-    # skip bot-authored sub-issues). Best-effort: skip silently if
-    # resolve fails.
-    local human_id
-    human_id=$(resolve_reporter_id "$iid" 2> /dev/null)
-    if [ -n "$human_id" ] && [ "$human_id" != "null" ] && [ "$human_id" != "${BOUCLE_BOT_ID:-}" ]; then
-      forge_issue_assign "$iid" "$human_id"
-    fi
   fi
 }
 
