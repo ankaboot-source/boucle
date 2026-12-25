@@ -832,6 +832,66 @@ publish_engine_sync() {
 
 # ── Main ──────────────────────────────────────────────────────────────
 
+# update_check_is_limited [now_epoch]
+#
+# True when a CI job asks for a self-update check sooner than
+# BOUCLE_UPDATE_MIN_INTERVAL seconds (default 3600; 0 removes the limit)
+# after the previous one. The last check time is the forge variable
+# BOUCLE_UPDATE_LAST_CHECK, so the limit survives an ephemeral runner. A
+# manual, local run — no CI job — is never limited (#374).
+# shellcheck disable=SC2120 # the time argument is optional: main() uses the current time, test/update-cadence.bats passes one
+update_check_is_limited() {
+  local now="${1:-$(date +%s)}" interval="${BOUCLE_UPDATE_MIN_INTERVAL:-3600}" last
+  case "$interval" in '' | *[!0-9]*) interval=3600 ;; esac
+  [ "$interval" -gt 0 ] || return 1
+  [ -z "${BOUCLE_JOB_ID:-${CI_JOB_ID:-}}" ] && return 1
+  last=$(forge_ci_var_get BOUCLE_UPDATE_LAST_CHECK 2> /dev/null | tr -dc '0-9' || true)
+  [ -n "$last" ] || return 1
+  [ $((now - last)) -lt "$interval" ]
+}
+
+# update_stamp_check [now_epoch] — record a check in BOUCLE_UPDATE_LAST_CHECK.
+# Written BEFORE the check: two jobs starting together must not both run it.
+# shellcheck disable=SC2120 # the time argument is optional: main() uses the current time, test/update-cadence.bats passes one
+update_stamp_check() {
+  forge_ci_var_set BOUCLE_UPDATE_LAST_CHECK "${1:-$(date +%s)}" false false > /dev/null 2>&1 || true
+}
+
+# commit_is_settled <iso8601> <now_epoch> <settle_seconds>
+#
+# True when the commit date is at least <settle_seconds> old. An unreadable
+# date counts as settled: the delay must never be the reason an update never
+# lands.
+commit_is_settled() {
+  local date="$1" now="$2" settle="$3" epoch
+  case "$settle" in '' | *[!0-9]*) settle=1800 ;; esac
+  [ "$settle" -gt 0 ] || return 0
+  epoch=$(date -u -d "$date" +%s 2> /dev/null \
+    || date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "$date" +%s 2> /dev/null || echo "")
+  [ -n "$epoch" ] || return 0
+  [ $((now - epoch)) -ge "$settle" ]
+}
+
+# get_upstream_commit_date <sha> — committer date (ISO 8601) of an upstream
+# commit, or empty when it cannot be read.
+get_upstream_commit_date() {
+  curl_with_auth "$UPSTREAM_API/commits/$1" 2> /dev/null \
+    | jq -r '.commit.committer.date // empty' 2> /dev/null || echo ""
+}
+
+# update_tip_has_settled <sha>
+#
+# Dev mode follows a moving branch: a tip pushed seconds ago may be
+# superseded within the hour. Apply it only once it is
+# BOUCLE_UPDATE_SETTLE seconds old (default 1800; 0 applies at once).
+# Release mode is not subject to it — a tag is a deliberate publication.
+update_tip_has_settled() {
+  local date
+  date=$(get_upstream_commit_date "$1")
+  [ -n "$date" ] || return 0
+  commit_is_settled "$date" "$(date +%s)" "${BOUCLE_UPDATE_SETTLE:-1800}"
+}
+
 main() {
   local dry_run=false mode current upstream add_paths
 
@@ -856,6 +916,20 @@ main() {
   fi
 
   [ "${1:-}" = "--dry-run" ] && dry_run=true
+
+  # One check per interval (#374): the engine used to ask upstream from
+  # every job of every non-push pipeline, and the first job to see a new tip
+  # pushed it at once — up to four engine-sync pushes in 41 minutes on a
+  # consumer, each starting a full push pipeline of the consumer's own.
+  local interval last_check
+  if update_check_is_limited; then
+    interval="${BOUCLE_UPDATE_MIN_INTERVAL:-3600}"
+    case "$interval" in '' | *[!0-9]*) interval=3600 ;; esac
+    last_check=$(forge_ci_var_get BOUCLE_UPDATE_LAST_CHECK 2> /dev/null | tr -dc '0-9' || true)
+    echo "[boucle] self-update check skipped: the last one was $(($(date +%s) - last_check))s ago, the interval is ${interval}s (BOUCLE_UPDATE_MIN_INTERVAL)"
+    return 0
+  fi
+  [ "$dry_run" = "true" ] || update_stamp_check
 
   mode=$(get_mode)
   # Validate mode
@@ -912,6 +986,11 @@ main() {
     if [ "$ENGINE_DIR" != "." ] && [ "$dry_run" = "false" ]; then
       heal_consumer_root "$current"
     fi
+    return 0
+  fi
+
+  if [ "$mode" = "dev" ] && ! update_tip_has_settled "$upstream"; then
+    echo "[boucle] upstream tip $upstream is younger than BOUCLE_UPDATE_SETTLE=${BOUCLE_UPDATE_SETTLE:-1800}s — not applying it yet"
     return 0
   fi
 
