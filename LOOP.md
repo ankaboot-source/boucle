@@ -19,7 +19,12 @@ human in the loop at decision points (spec validation, MR approval).
 ## Cadence
 
 - **Trigger:** webhook (primary); jobs chain to the next role via the trigger
-  token.
+  token. A webhook pipeline on GitLab is intake only: it holds the `dispatch`
+  job and nothing else. When `dispatch` routes an issue to triage, it
+  requests a `triage` role pipeline (`forge_triage_handoff`, #371), so an
+  event that produces no work costs one job. On GitHub the workflow runs
+  `triage` in the same run as `dispatch` and skips it when `dispatch` found
+  nothing to triage.
 
 ## Human gates
 

@@ -174,7 +174,7 @@ flowchart LR
 |---|---|---|---|---|
 | `check` | push / MR to default branch, `boucle/*` branches | — | **engine repo:** `bin/check-shell` (bash -n, shellcheck at info severity, trap-handler ordering, case exhaustiveness), shfmt, bats, doc-sync lint. **consumer repo:** `check-boucle-sync` only — the engine's gate is not the consumer's, and running `make check` against their Makefile turned their pipeline red on every push | `lib/boucle-ci/check.sh` |
 | `dispatch` | webhook (no `BOUCLE_ROLE`) | `boucle-dispatch` | webhook router: parse payload, route to role | `lib/boucle-ci/dispatch.sh` |
-| `triage` | webhook (no `BOUCLE_ROLE`) | — (no `BOUCLE_ISSUE` at eval) | analyse issue, draft spec | `lib/boucle-ci/triage.sh` |
+| `triage` | GitLab: trigger `BOUCLE_ROLE=triage`, requested by `dispatch` through `forge_triage_handoff`; GitHub: the `dispatch` job's `issue-iid` output, or a `workflow_dispatch` | — | analyse issue, draft spec | `lib/boucle-ci/triage.sh` |
 | `worker` | trigger `BOUCLE_ROLE=worker` | `boucle-issue-$BOUCLE_ISSUE` | implement on `boucle/<iid>-<slug>`, deploy preview | `lib/boucle-ci/worker.sh` |
 | `reviewer` | trigger `BOUCLE_ROLE=reviewer` | `boucle-issue-$BOUCLE_ISSUE` | adversarial review of MR diff / preview | `lib/boucle-ci/reviewer.sh` |
 | `merger` | trigger `BOUCLE_ROLE=merger` | `boucle-merge` (serial) | rebase + merge after approval | `lib/boucle-ci/merger.sh` |
@@ -190,9 +190,12 @@ flowchart LR
 `forge_trigger_role`, which triggers a new pipeline with `BOUCLE_ISSUE` +
 `BOUCLE_ROLE` variables. The `resource_group` serializes per-issue work
 (`boucle-issue-$BOUCLE_ISSUE`) and all merges (`boucle-merge`, I10). The
-`dispatch` job writes the issue IID to `.boucle-issue` for the downstream
-`triage` job (`needs: [dispatch]`, optional); its EXIT trap fails if no work
-was produced (anti-accumulation, lesson #6).
+`dispatch` job writes the issue IID to `.boucle-issue`, the work marker its
+EXIT trap checks (anti-accumulation, lesson #6). A webhook pipeline holds
+`dispatch` alone: on GitLab, `dispatch` hands an issue to
+`forge_triage_handoff`, which triggers the `triage` role pipeline (#371); on
+GitHub, the workflow's `triage` job reads the marker through the `dispatch`
+step's `issue-iid` output.
 
 **Serial merge.** The merger rebases the MR onto the default branch serially
 (`resource_group: boucle-merge`), so each rebase is against a `master` that
@@ -365,9 +368,11 @@ adds no run to the Actions tab and no job to the pipeline — one more step in
 a job already booted, with the forge context already loaded.
 
 On GitLab the `dispatch` script captures the stage's exit code, sweeps, then
-re-exits with it: `triage` declares `needs: [dispatch]` without `optional`,
-so dispatch's hard failure is the signal that skips triage, and swallowing it
-would run triage on every no-op webhook.
+re-exits with it, so a hard `dispatch` failure still fails the pipeline
+instead of being swallowed by the best-effort sweep. The exit code used to
+gate a second job: `triage` declared `needs: [dispatch]` without
+`optional` and therefore followed every successful dispatch. Since #371
+`triage` is a role pipeline and a webhook pipeline holds `dispatch` alone.
 
 ### Self-improvement (retro)
 
