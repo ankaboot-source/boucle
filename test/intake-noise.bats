@@ -48,6 +48,18 @@ job() { printf '{"name":"%s","created_at":"%s"}' "$1" "$2"; }
   assert_output "1"
 }
 
+@test "forge_intake_counts (gitlab): the acceptance listing of the issue gives 10, 3 and 13" {
+  jobs=""
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    jobs="${jobs:+$jobs,}$(job dispatch "2026-12-25T10:00:0$((i % 10))Z")"
+  done
+  jobs="$jobs,$(job worker 2026-12-25T09:00:00Z),$(job reviewer 2026-12-25T08:00:00Z),$(job e2e 2026-12-25T07:00:00Z)"
+  jobs="$jobs,$(job check 2026-12-20T00:00:00Z)"
+  run_intake_counts_gitlab MOCK_PAGE_1="[$jobs]"
+  assert_success
+  assert_output "webhook=10 role=3 total=13 complete=1"
+}
+
 @test "forge_intake_counts (gitlab): follows pages until a page reaches before the window" {
   run_intake_counts_gitlab \
     MOCK_PAGE_1="[$(job dispatch 2026-12-25T10:00:00Z),$(job dispatch 2026-12-25T09:00:00Z)]" \
