@@ -557,7 +557,9 @@ the engine's CI footprint pollutes pipelines it does not own:
       10 minutes (144×/day). A consumer job gated on a bare
       `$CI_PIPELINE_SOURCE == "schedule"` would run on every one of those
       firings — gate each such job on its own variable
-      (`$MY_JOB == "true"`), never on the bare source (LESSONS #107/#125).
+      (`$MY_JOB == "true"`), never on the bare source (LESSONS #107/#125). The reverse also
+      holds: without `BOUCLE_DOCTOR_STRICT_SCHEDULE=true` the doctor job runs
+      in each of those schedules too.
 - [ ] **Disable the engine self-update.** `BOUCLE_UPDATE_DISABLE=true` stops
       `bin/update` from running on every non-push pipeline of the default
       branch, so no `chore(boucle):` bot commit can land on a protected infra
@@ -649,14 +651,26 @@ comment warns about this; a confirmed infra profile SHOULD run
 
 #### Doctor cron (`BOUCLE_DOCTOR_CRON`)
 
-The doctor runs on a forge **schedule**, not in this YAML — create it in
-Settings → CI/CD → Schedules (GitLab) or `on.schedule` (GitHub). The default
-cadence is `*/10 * * * *` (every 10 minutes). On a schedule-noise-sensitive
-repo set a slower cron; `BOUCLE_DOCTOR_CRON` (default `*/10 * * * *`) is the
-value `bin/setup --profile infra` prints and the operator MUST recreate in the
-schedule — the engine cannot read a schedule's cron expression. A consumer
-that already runs an operational schedule MAY reuse it: the doctor is
-fingerprint-optimized and skips a sweep when the board has not moved.
+The doctor runs on a forge **schedule**, not in this YAML. On GitLab,
+`bin/setup` creates that schedule (description `boucle doctor — orphan
+recovery`, cron `--doctor-cron`, default `BOUCLE_DOCTOR_CRON` = `*/10 * * * *`,
+UTC) and marks it with the pipeline variable `BOUCLE_DOCTOR_SCHEDULE=true`;
+re-running it adopts an existing schedule with that description instead of
+creating a second one. On GitHub the operator creates the `on.schedule`
+trigger. On a schedule-noise-sensitive repo set a slower cron — the engine
+cannot read a schedule's cron expression. A consumer that already runs an
+operational schedule MAY reuse it: the doctor is fingerprint-optimized and
+skips a sweep when the board has not moved.
+
+**By default the doctor job runs in every `schedule` pipeline of the
+project**, including the consumer's own schedules: a consumer with 15
+unrelated schedules spent 31 % of its doctor runs on them. To reserve the
+doctor to its own schedule, set the project variable
+`BOUCLE_DOCTOR_STRICT_SCHEDULE=true`: a schedule pipeline then runs the doctor
+only when it carries `BOUCLE_DOCTOR_SCHEDULE=true`. The strict mode is never
+turned on by the engine — `bin/doctor` reports a strict mode with no marked
+schedule (the doctor would never run) and, while the mode is off, the other
+active schedules that also run the doctor.
 
 **The doctor does not depend on your stage layout.** Its declaration carries
 `needs: []`, so it is a DAG root and MUST start as soon as a schedule pipeline
@@ -730,6 +744,8 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_DOCTOR_ON_DISPATCH` | `auto` | Run the doctor sweep at the end of `dispatch`, so recovery rides the webhooks that arrive instead of a schedule that mostly does not. `auto` = on for GitHub, off for GitLab; `true`/`false` force. Measured on the engine's own GitHub workflow over 20 days: `*/10 * * * *` asks for 144 firings a day and GitHub delivers 9.3 (6.5%), median gap 54 min, p90 4.5 h, worst 5.7 days — and the delivered minutes are flat across all six `/10` buckets, so the firings are dropped, not delayed. `auto` stays off on GitLab because there is no equivalent measurement in hand. The schedule remains as the backstop. |
 | `BOUCLE_DOCTOR_ON_DISPATCH_INTERVAL` | `600` | Minimum seconds between two opportunistic sweeps. Stamped in the `BOUCLE_DOCTOR_LAST_SWEEP` forge variable rather than `$BOUCLE_STATE_CACHE`, which is `$HOME` on a GitHub-hosted runner and therefore ephemeral — a rate limit that never persists is not a rate limit. A non-numeric value falls back to the default rather than disabling the limit. |
 | `BOUCLE_DOCTOR_CRON` | `*/10 * * * *` | Recommended doctor-schedule cadence. The doctor runs on a forge schedule (GitLab Schedules / GitHub `on.schedule`), not in this YAML, so the engine cannot read this value at runtime — it is the cadence `bin/setup --profile infra` prints and the operator recreates in the schedule. Use a slower cron on schedule-noise-sensitive infra repos (the sweep is fingerprint-optimized). See §Non-site consumer (infra). |
+| `BOUCLE_DOCTOR_STRICT_SCHEDULE` | *(unset)* | When `true`, the `doctor` job runs only in schedule pipelines that carry `BOUCLE_DOCTOR_SCHEDULE=true`. Unset: every schedule pipeline runs the doctor. Opt-in; `bin/setup` never sets it. See §Doctor cron (`BOUCLE_DOCTOR_CRON`). |
+| `BOUCLE_DOCTOR_SCHEDULE` | *(schedule variable)* | Pipeline variable of the doctor's own schedule on GitLab, set to `true` by `bin/setup`. Read by the strict mode above; it is not a project variable. |
 | `BOUCLE_INTAKE_REFRESH` | `3600` | Minimum seconds between two computations of the 24 h intake summary (webhook events and role pipelines). Stored in `BOUCLE_INTAKE_SUMMARY`; shown on the status board. A non-numeric value falls back to the default. See §Intake noise. |
 | `BOUCLE_INTAKE_SUMMARY` | *(auto-managed)* | `<epoch>\|webhook=<n> role=<m> total=<k> complete=<0\|1>`, written by the doctor and read by the status board. Do not set by hand. |
 | `BOUCLE_INTAKE_MAX_PAGES` | `20` | Upper bound on the pages of 100 jobs the GitLab intake count reads. Past it the summary reports lower bounds (`complete=0`). |
