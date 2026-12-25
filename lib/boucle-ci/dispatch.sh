@@ -307,6 +307,14 @@ dispatch_metrics_close_reconcile() {
   [ -n "$iid" ] || return 0
   type boucle_metrics_publish > /dev/null 2>&1 || return 0
   labels=$(forge_issue_labels_get "$iid" 2> /dev/null || echo "")
+  # An issue with no boucle label never entered the loop — an interactive
+  # issue, closed by a human or by the harness. The close webhook writes
+  # nothing for it (#375): each row is a git push, and the doctor's backstop
+  # (doctor_metrics_reconcile_closed) collects the close in a later sweep.
+  if [ -z "$labels" ]; then
+    echo "boucle: issue #$iid carries no boucle label — outside the loop, no metrics row from the close webhook (the doctor's backstop collects it)"
+    return 0
+  fi
   if ! boucle_metrics_close_collectable "$labels"; then
     echo "boucle: issue #$iid is bookkeeping or still owned by an in-flight boucle state — no synthesized metrics row"
     return 0

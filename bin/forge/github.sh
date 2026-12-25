@@ -112,7 +112,7 @@ forge_issue_labels_get() {
 }
 
 forge_issue_labels_set() {
-  local iid="$1" labels="$2"
+  local iid="$1" labels="$2" assignee="${3:-}"
   # GitHub PUT /issues/{n}/labels replaces all labels.
   # Idempotence: GitHub does NOT record a "labeled" event on every PUT
   # if the label set is unchanged (unlike GitLab Resource Label Events).
@@ -123,16 +123,20 @@ forge_issue_labels_set() {
   local sorted_current sorted_labels
   sorted_current=$(echo "$current" | tr ',' '\n' | sort | tr '\n' ',')
   sorted_labels=$(echo "$labels" | tr ',' '\n' | sort | tr '\n' ',')
-  [ "$sorted_current" = "$sorted_labels" ] && return 0
-  # Build JSON array for GitHub API — the comma-separated list MUST be
-  # sent as a real array body. -F "labels[]=$labels" sent the whole CSV
-  # as ONE label name (HTTP 422 invalid) — the array was computed but
-  # never used. Fail-open like the GitLab backend: a label API hiccup
-  # must not kill the calling pipeline under set -e.
-  local json_labels
-  json_labels=$(echo "$labels" | tr ',' '\n' | jq -R . | jq -s .)
-  _gh_api_silent -X PUT "/repos/$BOUCLE_PROJECT_ID/issues/$iid/labels" \
-    --input - <<< "$(jq -nc --argjson l "$json_labels" '{labels: $l}')" || true
+  if [ "$sorted_current" != "$sorted_labels" ]; then
+    # Build JSON array for GitHub API — the comma-separated list MUST be
+    # sent as a real array body. -F "labels[]=$labels" sent the whole CSV
+    # as ONE label name (HTTP 422 invalid) — the array was computed but
+    # never used. Fail-open like the GitLab backend: a label API hiccup
+    # must not kill the calling pipeline under set -e.
+    local json_labels
+    json_labels=$(echo "$labels" | tr ',' '\n' | jq -R . | jq -s .)
+    _gh_api_silent -X PUT "/repos/$BOUCLE_PROJECT_ID/issues/$iid/labels" \
+      --input - <<< "$(jq -nc --argjson l "$json_labels" '{labels: $l}')" || true
+  fi
+  # GitHub's label endpoint cannot carry an assignee: it takes a second
+  # request, issued even when the labels did not change (#375).
+  [ -n "$assignee" ] && forge_issue_assign "$iid" "$assignee"
 }
 
 forge_issue_assign() {
