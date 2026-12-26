@@ -1033,14 +1033,71 @@ YAML
 12:
   title: Honor the concurrency cap
 YAML
+  # e12 is carried AND violated (the intersection); e2 is carried but never
+  # violated; e99 is violated but never carried. Only e12 belongs in the
+  # carried-and-violated table.
   printf '%s\n' \
-    '{"schema":4,"issue":"1","terminal":"human","lessons":["e12"],"lessons_n":1,"violations":["e12"],"violations_n":1,"runs_violations_declared":1,"runs_pass_with_violations":0}' \
-    '{"schema":4,"issue":"2","terminal":"human","lessons":["e12"],"lessons_n":1,"runs_violations_declared":1}' \
+    '{"schema":4,"issue":"1","terminal":"human","lessons":["e12"],"lessons_n":1,"violations":["e12","e99"],"violations_n":2,"runs_violations_declared":1,"runs_pass_with_violations":0}' \
+    '{"schema":4,"issue":"2","terminal":"human","lessons":["e12","e2"],"lessons_n":2,"runs_violations_declared":1}' \
     '{"schema":4,"issue":"3","terminal":"human","lessons":[],"lessons_n":0}' \
     > "$TMP/m.jsonl"
   BOUCLE_HOME="$TMP/home" run "$REPO/bin/skills-stats" --file "$TMP/m.jsonl" --per-lesson
   assert_success
   assert_line --regexp '^  e12 +2 +1 +Honor the concurrency cap$'
+  # e2 is counted in the per-lesson table with VIOLATED 0, and e99 (never
+  # carried) has no per-lesson row.
+  assert_line --regexp '^  e2 +1 +0 +n/a +0$'
+  refute_line --regexp '^  e99'
+
+  # Scope the intersection-exclusion assertions to the carried-and-violated
+  # table section: e2 (carried only) and e99 (violated only) must be absent
+  # there, while e12 stays.
+  run bash -c "BOUCLE_HOME='$TMP/home' '$REPO/bin/skills-stats' --file '$TMP/m.jsonl' --per-lesson \
+    | sed -n '/^Carried and violated/,\$p'"
+  assert_success
+  assert_line --regexp '^  e12 +2 +1 +Honor the concurrency cap$'
+  refute_line --regexp '^  e2( |$)'
+  refute_line --regexp '^  e99( |$)'
+}
+
+@test "stats: --per-lesson resolves an l<N> lesson title from the repository LESSONS.yml" {
+  mkdir -p "$TMP/home" "$TMP/ws"
+  cat > "$TMP/home/LESSONS.yml" <<'YAML'
+12:
+  title: Honor the concurrency cap
+YAML
+  cat > "$TMP/ws/LESSONS.yml" <<'YAML'
+3:
+  title: Repo lesson three
+YAML
+  printf '%s\n' \
+    '{"schema":4,"issue":"1","terminal":"human","lessons":["l3"],"lessons_n":1,"violations":["l3"],"violations_n":1,"runs_violations_declared":1,"runs_pass_with_violations":0}' \
+    > "$TMP/m.jsonl"
+  BOUCLE_HOME="$TMP/home" BOUCLE_WORKSPACE="$TMP/ws" run "$REPO/bin/skills-stats" --file "$TMP/m.jsonl" --per-lesson
+  assert_success
+  assert_line --regexp '^  l3 +1 +1 +Repo lesson three$'
+}
+
+@test "stats: --per-lesson leaves an l<N> lesson id alone when the repository file is the engine file" {
+  mkdir -p "$TMP/home" "$TMP/ws"
+  cat > "$TMP/home/LESSONS.yml" <<'YAML'
+3:
+  title: Engine lesson three
+YAML
+  ln -s "$TMP/home/LESSONS.yml" "$TMP/ws/LESSONS.yml"
+  printf '%s\n' \
+    '{"schema":4,"issue":"1","terminal":"human","lessons":["l3"],"lessons_n":1,"violations":["l3"],"violations_n":1,"runs_violations_declared":1,"runs_pass_with_violations":0}' \
+    > "$TMP/m.jsonl"
+  # A workspace LESSONS.yml that is the engine file (here a symlink) must not
+  # resolve l<N> against the engine's entry of the same number.
+  BOUCLE_HOME="$TMP/home" BOUCLE_WORKSPACE="$TMP/ws" run "$REPO/bin/skills-stats" --file "$TMP/m.jsonl" --per-lesson
+  assert_success
+  assert_line --regexp '^  l3 +1 +1 +l3$'
+
+  # With no workspace at all, the id is printed alone too.
+  run env -u BOUCLE_WORKSPACE BOUCLE_HOME="$TMP/home" "$REPO/bin/skills-stats" --file "$TMP/m.jsonl" --per-lesson
+  assert_success
+  assert_line --regexp '^  l3 +1 +1 +l3$'
 }
 
 @test "stats: --per-lesson prints no carried-and-violated table on old rows" {
