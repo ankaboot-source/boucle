@@ -871,6 +871,110 @@ seed_engine_fixture() {
   unset -f git
 }
 
+@test "configure_git_push drops an extraheader inherited through an included global config (#384)" {
+  # A GitHub-hosted runner does not keep the checkout credential in the clone's
+  # local config: actions/checkout writes it to a file reached through
+  # `include.path` in the global config. A local-only purge never sees that
+  # key, the push goes out under the job token, and GitHub rejects every
+  # workflow-file sync. Real git files here: where the key lives is the point.
+  local home
+  home="$BATS_TEST_TMPDIR/inherited"
+  mkdir -p "$home/repo"
+  export HOME="$home" GIT_CONFIG_GLOBAL="$home/gitconfig" GIT_CONFIG_NOSYSTEM=1
+  git init -q "$home/repo"
+  cd "$home/repo"
+  git remote add origin https://github.com/acme/site.git
+  git config --file "$home/cred.config" http.https://github.com/.extraheader "AUTHORIZATION: basic stub"
+  git config --global include.path "$home/cred.config"
+  # Precondition: the header is effective, and it is not in the local config.
+  run git config --get http.https://github.com/.extraheader
+  assert_output --partial "AUTHORIZATION: basic stub"
+  run git config --local --get http.https://github.com/.extraheader
+  assert_failure
+
+  BOUCLE_TOKEN="pat-secret"
+  BOUCLE_FORGE_HOST="github.com"
+  BOUCLE_PROJECT_PATH="acme/site"
+  run configure_git_push
+  assert_success
+
+  # What git would send to github.com is gone, wherever the key was defined.
+  run git config --get http.https://github.com/.extraheader
+  assert_failure
+  assert_output ""
+  run git_extraheader_keys
+  assert_success
+  assert_output ""
+  # The PAT is what the push authenticates with.
+  run git remote get-url origin
+  assert_output "https://up-bot:pat-secret@github.com/acme/site.git"
+}
+
+@test "assert_push_credential fails on a surviving extraheader that is not in the local config (#384)" {
+  # The assertion guards the purge. Judging the local config alone, it passed
+  # while the header git would send was still in place.
+  local home
+  home="$BATS_TEST_TMPDIR/surviving"
+  mkdir -p "$home/repo"
+  export HOME="$home" GIT_CONFIG_GLOBAL="$home/gitconfig" GIT_CONFIG_NOSYSTEM=1
+  git init -q "$home/repo"
+  cd "$home/repo"
+  git config --file "$home/cred.config" http.https://github.com/.extraheader "AUTHORIZATION: basic stub"
+  git config --global include.path "$home/cred.config"
+
+  BOUCLE_TOKEN="pat-secret"
+  # The PAT scope check calls the GitHub API; it is not under test here.
+  unset BOUCLE_FORGE
+  run assert_push_credential
+  assert_failure
+  assert_output --partial "inherited git extraheader"
+  assert_output --partial "http.https://github.com/.extraheader"
+  assert_output --partial "cred.config"
+}
+
+@test "push_update refuses to push when the purge could not remove an inherited extraheader (#384)" {
+  # A purge that cannot edit the file the key lives in (read-only here) is
+  # not a partial success: the assertion still sees the effective header and
+  # no push is attempted. The header's value is never printed.
+  local home
+  home="$BATS_TEST_TMPDIR/readonly"
+  mkdir -p "$home/cred.d" "$home/repo"
+  export HOME="$home" GIT_CONFIG_GLOBAL="$home/gitconfig" GIT_CONFIG_NOSYSTEM=1
+  git init -q "$home/repo"
+  cd "$home/repo"
+  # git config --file writes a lock file beside its target and renames it
+  # into place, so a read-only FILE can still be rewritten. The purge fails
+  # only when the DIRECTORY cannot hold the lock file.
+  git config --file "$home/cred.d/cred.config" http.https://github.com/.extraheader "AUTHORIZATION: basic stub"
+  chmod a-w "$home/cred.d"
+  git config --global include.path "$home/cred.d/cred.config"
+
+  BOUCLE_TOKEN="pat-secret"
+  BOUCLE_FORGE_HOST="github.com"
+  BOUCLE_PROJECT_PATH="acme/site"
+  run configure_git_push
+  assert_success
+
+  # Real git for the configuration reads; a push attempt is what is under test.
+  git() {
+    case "$*" in
+      *" push"*) echo "PUSH ATTEMPTED" ;;
+      *) command git "$@" ;;
+    esac
+  }
+  export -f git
+  unset BOUCLE_FORGE
+  run push_update
+  assert_failure
+  assert_output --partial "inherited git extraheader"
+  assert_output --partial "http.https://github.com/.extraheader"
+  assert_output --partial "cred.config"
+  refute_output --partial "PUSH ATTEMPTED"
+  refute_output --partial "basic stub"
+  unset -f git
+  chmod u+w "$home/cred.d"
+}
+
 # ── push_update ───────────────────────────────────────────────────────
 
 @test "ci: .gitlab-ci.yml never re-declares BOUCLE_VERSION as a job variable" {
