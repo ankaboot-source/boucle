@@ -1009,6 +1009,52 @@ YAML
   refute_output --partial "e2"
 }
 
+@test "stats: --per-lesson counts the issues where a lesson was declared violated" {
+  mkdir -p "$TMP/home"
+  cat > "$TMP/home/LESSONS.yml" <<'YAML'
+12:
+  title: Honor the concurrency cap
+YAML
+  printf '%s\n' \
+    '{"schema":4,"issue":"1","terminal":"human","lessons":["e12"],"lessons_n":1,"violations":["e12"],"violations_n":1,"runs_violations_declared":1,"runs_pass_with_violations":0}' \
+    '{"schema":4,"issue":"2","terminal":"human","lessons":["e12"],"lessons_n":1,"runs_violations_declared":1}' \
+    '{"schema":4,"issue":"3","terminal":"human","lessons":[],"lessons_n":0}' \
+    > "$TMP/m.jsonl"
+  BOUCLE_HOME="$TMP/home" run "$REPO/bin/skills-stats" --file "$TMP/m.jsonl" --per-lesson
+  assert_success
+  assert_line --regexp '^  e12 +2 +0 +n/a +1$'
+  assert_line --partial '3 issues counted, 1 unmeasured'
+  assert_line --partial '0 verdicts passed while naming a violation'
+}
+
+@test "stats: --per-lesson lists the lessons carried and violated" {
+  mkdir -p "$TMP/home"
+  cat > "$TMP/home/LESSONS.yml" <<'YAML'
+12:
+  title: Honor the concurrency cap
+YAML
+  printf '%s\n' \
+    '{"schema":4,"issue":"1","terminal":"human","lessons":["e12"],"lessons_n":1,"violations":["e12"],"violations_n":1,"runs_violations_declared":1,"runs_pass_with_violations":0}' \
+    '{"schema":4,"issue":"2","terminal":"human","lessons":["e12"],"lessons_n":1,"runs_violations_declared":1}' \
+    '{"schema":4,"issue":"3","terminal":"human","lessons":[],"lessons_n":0}' \
+    > "$TMP/m.jsonl"
+  BOUCLE_HOME="$TMP/home" run "$REPO/bin/skills-stats" --file "$TMP/m.jsonl" --per-lesson
+  assert_success
+  assert_line --regexp '^  e12 +2 +1 +Honor the concurrency cap$'
+}
+
+@test "stats: --per-lesson prints no carried-and-violated table on old rows" {
+  printf '%s\n' \
+    '{"schema":2,"issue":"1","terminal":"done","lessons":["e4"],"lessons_n":1}' \
+    '{"schema":2,"issue":"2","terminal":"done","lessons":["e4"],"lessons_n":1}' \
+    > "$TMP/m.jsonl"
+  run "$REPO/bin/skills-stats" --file "$TMP/m.jsonl" --per-lesson
+  assert_success
+  assert_line --partial '2 issues counted, 2 unmeasured'
+  assert_output --partial "Carried and violated (lessons a prompt carried and a reviewer declared violated):"
+  assert_line --regexp '^  \(none\)$'
+}
+
 @test "stats: an empty group prints n/a, never a fabricated 0.00" {
   # A lesson or skill seen only on escalated issues has no uncensored
   # iteration count. printf rejected the 'n/a' the aggregation emits, which
