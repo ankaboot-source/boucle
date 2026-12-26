@@ -1,0 +1,258 @@
+#!/usr/bin/env bash
+# bin/related-issues — find past issues related to a new one for the triage spec.
+#
+# Called from the triage job before the agent runs, and on demand by the
+# agent. Three modes:
+#   bin/related-issues <iid> [--state <file>]   automatic selection for an issue
+#   bin/related-issues show <iid> [<iid>…]      digest of named issues (--full)
+#   bin/related-issues search "<words>"         digests of the similar issues
+#
+# Variables (defaults):
+#   BOUCLE_RELATED_ENABLED=true      set false to skip automatic selection
+#   BOUCLE_RELATED_MAX=3             at most this many similar issues
+#   BOUCLE_RELATED_MIN_SCORE=0.25    floor for a similar issue's score
+#
+# Fixed limits: window of 100 recently closed issues; at most 5 issues in the
+# injected block (cited first); a similar issue is kept while its score is
+# >= max(min score, 0.5 x best score); digest capped at 1500 characters.
+#
+# This file only defines functions when sourced; ri_main runs only when the
+# script is executed directly.
+set -euo pipefail
+
+# ri_rank — score corpus lines against the query line.
+#
+# Input (standard input), tab-separated, one line per issue:
+#   <Q|D>\t<iid>\t<title>\t<body>
+# One Q line (the new issue) followed by D lines (the corpus).
+# Output: <score>\t<iid> lines, three decimals, descending, ties by ascending
+# IID, score above 0 only.
+#
+# Tokenize: lowercase, collapse every run outside [a-z0-9] to one space, keep
+# tokens that start with a letter and are at least 4 characters long.
+# df[t] counts lines (Q included) whose title or body has t; N counts all
+# lines. w[t] = log(1 + N / df[t]); a query token weighs 3 in the query title,
+# 1 in the query body, and a match weighs 2 in a document title, 1 in its
+# body. score = matched weight / total query weight.
+ri_rank() {
+  LC_ALL=C awk -F '\t' -v OFS='\t' '
+    function add_tokens(text, set,    s, parts, n, i, tok) {
+      s = tolower(text)
+      gsub(/[^a-z0-9]+/, " ", s)
+      gsub(/^ +| +$/, "", s)
+      if (s == "") return
+      n = split(s, parts, " ")
+      for (i = 1; i <= n; i++) {
+        tok = parts[i]
+        if (tok ~ /^[a-z]/ && length(tok) >= 4) set[tok] = 1
+      }
+    }
+    function clear(a,    k) {
+      for (k in a) delete a[k]
+    }
+    $0 == "" { next }
+    {
+      nlines++
+      kind[nlines] = $1
+      iid[nlines] = $2
+      title[nlines] = $3
+      body[nlines] = $4
+      clear(line_tokens)
+      add_tokens(title[nlines], line_tokens)
+      add_tokens(body[nlines], line_tokens)
+      for (t in line_tokens) df[t]++
+    }
+    END {
+      qi = 0
+      for (i = 1; i <= nlines; i++) {
+        if (kind[i] == "Q") qi = i
+      }
+      if (qi == 0) exit 0
+
+      clear(q_title)
+      clear(q_body)
+      add_tokens(title[qi], q_title)
+      add_tokens(body[qi], q_body)
+      for (t in q_title) q_weight[t] = log(1 + nlines / df[t]) * 3
+      for (t in q_body) {
+        if (!(t in q_title)) q_weight[t] = log(1 + nlines / df[t])
+      }
+      total = 0
+      for (t in q_weight) total += q_weight[t]
+
+      for (i = 1; i <= nlines; i++) {
+        if (kind[i] != "D") continue
+        clear(d_title)
+        clear(d_body)
+        clear(d_all)
+        add_tokens(title[i], d_title)
+        add_tokens(body[i], d_body)
+        for (t in d_title) d_all[t] = 1
+        for (t in d_body) d_all[t] = 1
+        num = 0
+        for (t in d_all) {
+          if (!(t in q_weight)) continue
+          if (t in d_title) num += q_weight[t] * 2
+          else num += q_weight[t]
+        }
+        score = (total > 0) ? num / total : 0
+        out = sprintf("%.3f", score)
+        if (out != "0.000") printf "%s\t%s\n", out, iid[i]
+      }
+    }
+  ' | LC_ALL=C sort -t $'\t' -k1,1nr -k2,2n
+}
+
+# ri_select <max> <min_score> — keep the best similar issues.
+#
+# Input (standard input): <score>\t<iid> lines from ri_rank.
+# Output: the kept lines, in order, while score >= max(min_score, 0.5 x best)
+# and fewer than <max> lines were printed.
+ri_select() {
+  local max="${1:?ri_select: max is required}"
+  local min_score="${2:?ri_select: min_score is required}"
+  LC_ALL=C awk -F '\t' -v max="$max" -v min_score="$min_score" '
+    BEGIN { best = -1 }
+    NF >= 2 {
+      n++
+      score[n] = $1 + 0
+      raw[n] = $0
+      if (score[n] > best) best = score[n]
+    }
+    END {
+      floor = min_score + 0
+      half = 0.5 * best
+      if (half > floor) floor = half
+      kept = 0
+      for (i = 1; i <= n; i++) {
+        if (kept >= max + 0) break
+        if (score[i] >= floor) {
+          print raw[i]
+          kept++
+        }
+      }
+    }
+  '
+}
+
+# ri_cited_refs — issue references cited in free text.
+#
+# Input (standard input): free text (an issue body or notes).
+# Output: one IID per line, unique, in order of first appearance.
+#
+# Fenced code blocks and inline code spans are dropped first. A reference is
+# #<digits> whose first digit is 1-9, not preceded by a letter, digit, _, &,
+# / or #, and not followed by a letter, digit or _.
+ri_cited_refs() {
+  LC_ALL=C awk '
+    function strip_inline_code(s,    n, i, k, j, run, endpos, out) {
+      n = length(s)
+      out = ""
+      i = 1
+      while (i <= n) {
+        if (substr(s, i, 1) != "`") {
+          out = out substr(s, i, 1)
+          i++
+          continue
+        }
+        k = 0
+        while (i + k <= n && substr(s, i + k, 1) == "`") k++
+        j = i + k
+        endpos = 0
+        while (j <= n) {
+          if (substr(s, j, 1) != "`") {
+            j++
+            continue
+          }
+          run = 0
+          while (j + run <= n && substr(s, j + run, 1) == "`") run++
+          if (run == k) {
+            endpos = j
+            break
+          }
+          j += run
+        }
+        if (endpos > 0) {
+          out = out " "
+          i = endpos + k
+        } else {
+          out = out substr(s, i, k)
+          i += k
+        }
+      }
+      return out
+    }
+    BEGIN {
+      fence_char = ""
+      fence_len = 0
+      before_reject = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_&/#"
+      after_reject = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
+    }
+    {
+      line = $0
+      trimmed = line
+      sub(/^[[:space:]]+/, "", trimmed)
+      fc = substr(trimmed, 1, 1)
+      if (fc == "`" || fc == "~") {
+        fl = 0
+        while (substr(trimmed, fl + 1, 1) == fc) fl++
+        rest = substr(trimmed, fl + 1)
+        if (fence_char == "") {
+          if (fl >= 3) {
+            fence_char = fc
+            fence_len = fl
+            next
+          }
+        } else if (fc == fence_char && fl >= fence_len && rest ~ /^[[:space:]]*$/) {
+          fence_char = ""
+          fence_len = 0
+          next
+        }
+      }
+      if (fence_char != "") next
+
+      s = strip_inline_code(line)
+      n = length(s)
+      i = 1
+      while (i <= n) {
+        if (substr(s, i, 1) != "#") {
+          i++
+          continue
+        }
+        before = (i > 1) ? substr(s, i - 1, 1) : ""
+        if (before != "" && index(before_reject, before) > 0) {
+          i++
+          continue
+        }
+        d1 = substr(s, i + 1, 1)
+        if (d1 == "" || index("123456789", d1) == 0) {
+          i++
+          continue
+        }
+        j = i + 1
+        while (j <= n && index("0123456789", substr(s, j, 1)) > 0) j++
+        after = (j <= n) ? substr(s, j, 1) : ""
+        if (after != "" && index(after_reject, after) > 0) {
+          i++
+          continue
+        }
+        ref = substr(s, i + 1, j - i - 1)
+        if (!(ref in seen)) {
+          seen[ref] = 1
+          print ref
+        }
+        i = j
+      }
+    }
+  '
+}
+
+# ri_main — command-line entry point (filled in by the CLI task).
+ri_main() {
+  echo "usage: related-issues <iid> [--state <file>] | show <iid>… | search <words>" >&2
+  return 2
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  ri_main "$@"
+fi
