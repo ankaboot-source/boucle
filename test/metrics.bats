@@ -929,6 +929,43 @@ FIX
   assert_output '[0,1]'
 }
 
+@test "row: violations are the union of the declared reviewer rows" {
+  lib
+  cat > "$TMP/.boucle-state/7/health.jsonl" <<'FIX'
+{"timestamp":"2026-08-24T10:00:00Z","role":"worker","iteration":1,"exit_code":0,"prompt_chars":100,"skills":[],"arm":"full","setup_fail":"","lessons":["e12"],"lessons_source":"matched"}
+{"timestamp":"2026-08-24T10:05:00Z","role":"reviewer","outcome":"FAIL","detail":"iteration 1","violated":["e12","e3"],"violations_declared":true}
+{"timestamp":"2026-08-24T10:15:00Z","role":"reviewer","outcome":"UNCERTAIN","detail":"iteration 2","violated":[],"violations_declared":true}
+FIX
+  run bash -c "cd '$REPO' && . lib/boucle.sh 2>/dev/null;
+    forge_issue_notes() { echo '[]'; }; forge_mr_lookup_by_branch() { echo ''; }; forge_mr_notes() { echo '[]'; };
+    BOUCLE_WORKSPACE='$TMP' boucle_metrics_row 7 done | jq -c '[.violations, .violations_n, .runs_violations_declared, .runs_pass_with_violations, .schema]'"
+  assert_output '[["e12","e3"],2,2,0,4]'
+}
+
+@test "row: a PASS that names a violation is counted, not overridden" {
+  lib
+  cat > "$TMP/.boucle-state/7/health.jsonl" <<'FIX'
+{"timestamp":"2026-08-24T10:05:00Z","role":"reviewer","outcome":"PASS","detail":"iteration 1","violated":["e12"],"violations_declared":true}
+{"timestamp":"2026-08-24T10:15:00Z","role":"reviewer","outcome":"FAIL","detail":"iteration 2","violated":["e12"],"violations_declared":true}
+FIX
+  run bash -c "cd '$REPO' && . lib/boucle.sh 2>/dev/null;
+    forge_issue_notes() { echo '[]'; }; forge_mr_lookup_by_branch() { echo ''; }; forge_mr_notes() { echo '[]'; };
+    BOUCLE_WORKSPACE='$TMP' boucle_metrics_row 7 done | jq -c '[.runs_violations_declared, .runs_pass_with_violations, .violations_n]'"
+  assert_output '[2,1,1]'
+}
+
+@test "row: reviewer rows without the declaration keys count as nothing" {
+  lib
+  cat > "$TMP/.boucle-state/7/health.jsonl" <<'FIX'
+{"timestamp":"2026-08-24T10:05:00Z","role":"reviewer","outcome":"PASS","detail":"iteration 1"}
+{"timestamp":"2026-08-24T10:15:00Z","role":"reviewer","outcome":"FAIL","detail":"iteration 2"}
+FIX
+  run bash -c "cd '$REPO' && . lib/boucle.sh 2>/dev/null;
+    forge_issue_notes() { echo '[]'; }; forge_mr_lookup_by_branch() { echo ''; }; forge_mr_notes() { echo '[]'; };
+    BOUCLE_WORKSPACE='$TMP' boucle_metrics_row 7 done | jq -c '[.violations, .violations_n, .runs_violations_declared, .runs_pass_with_violations]'"
+  assert_output '[[],0,0,0]'
+}
+
 @test "stats: --per-lesson counts the issues each lesson reached" {
   printf '%s\n' \
     '{"schema":2,"issue":"1","terminal":"done","arm":"full","iterations":2,"skills":[],"skills_n":0,"lessons":["e4","e7"],"lessons_n":2,"setup_failures":0,"human_spec":0,"human_delivery":0}' \
@@ -1060,9 +1097,9 @@ FIX
   # in it is a fabricated zero.
   lib
   run bash -c "cd '$REPO' && . lib/boucle.sh 2>/dev/null;
-    boucle_metrics_gap_row 42 done no_health_data | jq -c '{issue, terminal, coverage, gap: .telemetry_gap, iterations, runs, tokens, cost_usd}'"
+    boucle_metrics_gap_row 42 done no_health_data | jq -c '{issue, terminal, coverage, gap: .telemetry_gap, iterations, runs, tokens, cost_usd, schema, violations, violations_n, runs_violations_declared, runs_pass_with_violations}'"
   assert_success
-  assert_output '{"issue":"42","terminal":"done","coverage":"no-data","gap":["no_health_data"],"iterations":null,"runs":null,"tokens":null,"cost_usd":null}'
+  assert_output '{"issue":"42","terminal":"done","coverage":"no-data","gap":["no_health_data"],"iterations":null,"runs":null,"tokens":null,"cost_usd":null,"schema":4,"violations":[],"violations_n":0,"runs_violations_declared":0,"runs_pass_with_violations":0}'
 }
 
 @test "publish: no health log publishes a coverage row instead of nothing" {
