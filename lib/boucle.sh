@@ -3321,6 +3321,11 @@ test/** tests/** spec/** e2e/** cypress/** playwright/** __tests__/** coverage/*
 test-results/** playwright-report/** **/*.test.* **/*.spec.* **/*.stories/**
 **/*.bats **/__snapshots__/** **/__mocks__/**'
 
+# BOUCLE_FRONT_IMPACT_NONE_MARKER — ends the `Preview: none` line the worker
+# and the harness write. The reviewer reads it: in screenshot mode nothing
+# else tells a capture the worker skipped on purpose from a missing one.
+BOUCLE_FRONT_IMPACT_NONE_MARKER='<!-- boucle:front-impact v=1 result=none -->'
+
 # boucle_glob_regex <glob>
 #   Print the bash extended regex a front-path glob stands for. Every
 #   character outside `*`, `**` and `?` is literal.
@@ -3542,12 +3547,33 @@ boucle_front_impact() {
 boucle_front_impact_preview_line() {
   local files
   [ "${BOUCLE_FRONT_IMPACT:-}" = none ] || return 0
+  local cause files
   if [ "${BOUCLE_FRONT_IMPACT_REASON:-}" = profile ]; then
-    printf 'Preview: none — no front-end impact: this repository publishes no site (BOUCLE_PROFILE=infra). Reviewed via diff.'
-    return 0
+    cause="this repository publishes no site (BOUCLE_PROFILE=infra)"
+    files=""
+  else
+    cause="every changed file is outside the front surface"
+    files=" (${BOUCLE_FRONT_IMPACT_FILES:-no file listed})"
   fi
-  files="${BOUCLE_FRONT_IMPACT_FILES:-no file listed}"
-  printf 'Preview: none — no front-end impact: every changed file is outside the front surface (%s). Reviewed via diff.' "$files"
+  printf 'Preview: none — no front-end impact: %s%s. Reviewed via diff. %s' "$cause" "$files" "$BOUCLE_FRONT_IMPACT_NONE_MARKER"
+}
+
+# boucle_review_is_diff <preview_url> <mr_description>
+#   Return 0 when the reviewer grades the MR diff instead of a deployed
+#   site: the diff review mode is configured, or the MR carries no preview
+#   URL and there are no screenshots to grade — screenshot mode is off, or
+#   the worker skipped it because the change has no front impact
+#   (BOUCLE_FRONT_IMPACT_NONE_MARKER in the MR description).
+boucle_review_is_diff() {
+  boucle_is_diff_review && return 0
+  [ -z "$1" ] || return 1
+  if boucle_is_screenshot_review_effective; then
+    case "$2" in
+      *"$BOUCLE_FRONT_IMPACT_NONE_MARKER"*) return 0 ;;
+    esac
+    return 1
+  fi
+  return 0
 }
 
 # ── Deploy / review mode helpers ─────────────────────────────────────────

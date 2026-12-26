@@ -333,7 +333,7 @@ gate() {
   gate
   run boucle_front_impact_preview_line
   assert_success
-  assert_output "Preview: none — no front-end impact: every changed file is outside the front surface (README.md, test/old.bats). Reviewed via diff."
+  assert_output "Preview: none — no front-end impact: every changed file is outside the front surface (README.md, test/old.bats). Reviewed via diff. <!-- boucle:front-impact v=1 result=none -->"
 }
 
 @test "boucle_front_impact_preview_line: bounds a long file list" {
@@ -355,7 +355,7 @@ gate() {
   gate
   run boucle_front_impact_preview_line
   assert_success
-  assert_output "Preview: none — no front-end impact: this repository publishes no site (BOUCLE_PROFILE=infra). Reviewed via diff."
+  assert_output "Preview: none — no front-end impact: this repository publishes no site (BOUCLE_PROFILE=infra). Reviewed via diff. <!-- boucle:front-impact v=1 result=none -->"
 }
 
 @test "boucle_front_impact_preview_line: empty for any verdict other than none" {
@@ -364,4 +364,188 @@ gate() {
   run boucle_front_impact_preview_line
   assert_success
   assert_output ""
+}
+
+# ── Worker wiring (#386) ─────────────────────────────────────────────────
+#
+# The worker reads the verdict through two predicates and computes it once,
+# after the rebase and before the build gate, so the deploy, the marker, the
+# screenshots and the MR description all follow the same answer.
+
+source_worker() {
+  # shellcheck disable=SC1091
+  source "$ROOT/lib/boucle-ci/worker.sh"
+}
+
+@test "worker_deploys_preview: none skips a deploy the modes ask for" {
+  source_worker
+  if BOUCLE_DEPLOY_MODE=self BOUCLE_REVIEW_MODE=preview BOUCLE_DEPLOY_CMD=true \
+    BOUCLE_DEPLOY_PROVIDER= BOUCLE_FRONT_IMPACT=none worker_deploys_preview; then
+    fail "the deploy ran although the change has no front impact"
+  fi
+}
+
+@test "worker_deploys_preview: yes, undetermined and an unset verdict keep the deploy" {
+  source_worker
+  for verdict in yes undetermined ""; do
+    BOUCLE_DEPLOY_MODE=self BOUCLE_REVIEW_MODE=preview BOUCLE_DEPLOY_CMD=true \
+      BOUCLE_DEPLOY_PROVIDER= BOUCLE_FRONT_IMPACT=$verdict worker_deploys_preview
+  done
+}
+
+@test "worker_deploys_preview: the deploy modes still decide first" {
+  source_worker
+  if BOUCLE_DEPLOY_MODE=external BOUCLE_REVIEW_MODE=preview BOUCLE_DEPLOY_CMD=true \
+    BOUCLE_DEPLOY_PROVIDER= BOUCLE_FRONT_IMPACT=yes worker_deploys_preview; then
+    fail "external mode deployed a preview"
+  fi
+}
+
+@test "worker_captures_screenshots: none skips the capture in screenshot mode" {
+  source_worker
+  for mode_provider in "preview github-pages" "preview gitlab-pages" "screenshot ''"; do
+    read -r mode provider <<< "$mode_provider"
+    if BOUCLE_DEPLOY_MODE=self BOUCLE_REVIEW_MODE=$mode BOUCLE_DEPLOY_PROVIDER=$provider \
+      BOUCLE_FRONT_IMPACT=none worker_captures_screenshots; then
+      fail "screenshots captured although the change has no front impact ($mode / $provider)"
+    fi
+  done
+}
+
+@test "worker_captures_screenshots: yes, undetermined and an unset verdict keep the capture" {
+  source_worker
+  for verdict in yes undetermined ""; do
+    BOUCLE_DEPLOY_MODE=self BOUCLE_REVIEW_MODE=preview BOUCLE_DEPLOY_PROVIDER=github-pages \
+      BOUCLE_FRONT_IMPACT=$verdict worker_captures_screenshots
+  done
+}
+
+@test "worker_captures_screenshots: a provider with a per-branch preview never captures" {
+  source_worker
+  if BOUCLE_DEPLOY_MODE=self BOUCLE_REVIEW_MODE=preview BOUCLE_DEPLOY_PROVIDER=cloudflare \
+    BOUCLE_FRONT_IMPACT=yes worker_captures_screenshots; then
+    fail "screenshots captured where a per-branch preview exists"
+  fi
+}
+
+@test "worker_set_preview_line: none gives the no-front-impact line" {
+  source_worker
+  commit_change README.md
+  gate
+  BOUCLE_FRONT_IMPACT=none BOUCLE_FRONT_IMPACT_FILES="README.md" worker_set_preview_line "" ""
+  [ "$preview_line" = "Preview: none — no front-end impact: every changed file is outside the front surface (README.md). Reviewed via diff. <!-- boucle:front-impact v=1 result=none -->" ]
+}
+
+@test "worker_set_preview_line: a preview URL keeps its line" {
+  source_worker
+  BOUCLE_FRONT_IMPACT=yes worker_set_preview_line "https://abc.pages.dev" ""
+  [ "$preview_line" = "Preview: https://abc.pages.dev" ]
+}
+
+@test "worker_set_preview_line: screenshots keep their block, images inline" {
+  source_worker
+  BOUCLE_FRONT_IMPACT=undetermined worker_set_preview_line "" "**Desktop**
+
+ ![Screenshot 1440x900](/uploads/a.png)
+
+"
+  [ "$preview_line" = "### Screenshots (screenshot review mode)
+
+**Desktop**
+
+ ![Screenshot 1440x900](/uploads/a.png)
+
+" ]
+}
+
+@test "worker_set_preview_line: a declarative Pages site keeps the site line" {
+  source_worker
+  BOUCLE_DEPLOY_PROVIDER=gitlab-pages boucle_site_url="https://up.pages.example.org"
+  BOUCLE_FRONT_IMPACT=undetermined worker_set_preview_line "" ""
+  [ "$preview_line" = "Site (gitlab-pages): https://up.pages.example.org — no per-branch preview; reviewed via diff" ]
+}
+
+@test "worker_set_preview_line: an undetermined verdict with nothing to show keeps the diff-review line" {
+  source_worker
+  BOUCLE_FRONT_IMPACT=undetermined worker_set_preview_line "" ""
+  [ "$preview_line" = "Diff review (no preview deploy — BOUCLE_DEPLOY_CMD empty)" ]
+}
+
+@test "worker_front_impact_gate: keeps the verdict and the reason of boucle_front_impact" {
+  source_worker
+  boucle_front_impact() {
+    BOUCLE_FRONT_IMPACT=none
+    BOUCLE_FRONT_IMPACT_REASON="every changed path is non-front"
+    return 1
+  }
+  # Not `run` and not $(…): both run the gate in a subshell, and the verdict
+  # is set in the calling shell.
+  worker_front_impact_gate > "$BATS_TEST_TMPDIR/gate.log"
+  [ "$BOUCLE_FRONT_IMPACT" = none ]
+  [ "$BOUCLE_FRONT_IMPACT_REASON" = "every changed path is non-front" ]
+  run cat "$BATS_TEST_TMPDIR/gate.log"
+  assert_output --partial "[boucle] front-impact: none — every changed path is non-front; no preview deploy and no screenshot"
+}
+
+@test "worker: the verdict is computed once, after the rebase and before the build gate" {
+  run awk '/# ── Rebase before build/ { r = NR } /^  worker_front_impact_gate$/ { g = NR } /# ── Build gate \(#53\)/ { b = NR } END { print r, g, b }' "$ROOT/lib/boucle-ci/worker.sh"
+  read -r r g b <<< "$output"
+  [ "$r" -gt 0 ] && [ "$g" -gt "$r" ] && [ "$b" -gt "$g" ]
+}
+
+@test "worker: the deploy and the screenshots go through the two predicates only" {
+  run grep -cE 'boucle_worker_should_deploy|boucle_is_screenshot_review_effective' "$ROOT/lib/boucle-ci/worker.sh"
+  # one call each, inside the predicate definitions
+  [ "$output" = 2 ]
+}
+
+# ── Reviewer: what the reviewer grades ───────────────────────────────────
+
+@test "boucle_review_is_diff: the diff review mode is configured" {
+  BOUCLE_REVIEW_MODE=diff
+  boucle_review_is_diff "https://abc.pages.dev" "Preview: https://abc.pages.dev"
+}
+
+@test "boucle_review_is_diff: no preview URL and no screenshot mode" {
+  BOUCLE_REVIEW_MODE=preview BOUCLE_DEPLOY_PROVIDER=
+  boucle_review_is_diff "" ""
+}
+
+@test "boucle_review_is_diff: a preview URL is graded against the site" {
+  BOUCLE_REVIEW_MODE=preview BOUCLE_DEPLOY_PROVIDER=
+  ! boucle_review_is_diff "https://abc.pages.dev" "Preview: https://abc.pages.dev"
+}
+
+@test "boucle_review_is_diff: screenshot mode without the marker is graded against the screenshots" {
+  BOUCLE_REVIEW_MODE=preview BOUCLE_DEPLOY_PROVIDER=gitlab-pages
+  ! boucle_review_is_diff "" "### Screenshots (screenshot review mode)"
+}
+
+@test "boucle_review_is_diff: the marker the worker writes turns screenshot mode into a diff review" {
+  for mode in preview screenshot; do
+    for provider in github-pages gitlab-pages ""; do
+      BOUCLE_REVIEW_MODE=$mode BOUCLE_DEPLOY_PROVIDER=$provider \
+        boucle_review_is_diff "" "Preview: none — … Reviewed via diff. <!-- boucle:front-impact v=1 result=none -->"
+    done
+  done
+}
+
+@test "boucle_review_is_diff: a marker of another result or version is not the worker's none" {
+  BOUCLE_REVIEW_MODE=preview BOUCLE_DEPLOY_PROVIDER=gitlab-pages
+  ! boucle_review_is_diff "" "<!-- boucle:front-impact v=1 result=yes -->"
+  ! boucle_review_is_diff "" "<!-- boucle:front-impact v=2 result=none -->"
+}
+
+@test "reviewer stage: the review mode follows boucle_review_is_diff over the preview URL and the MR description" {
+  run grep -cF 'if boucle_review_is_diff "$PREVIEW_URL" "$MR_DESCRIPTION"; then' "$ROOT/lib/boucle-ci/reviewer.sh"
+  [ "$output" = 1 ]
+  run grep -cF '[ -z "$PREVIEW_URL" ] && ! boucle_is_screenshot_review_effective' "$ROOT/lib/boucle-ci/reviewer.sh"
+  [ "$output" = 0 ]
+}
+
+@test "reviewer stage: the MR description is read once and exported as the flag the prompt builder reads" {
+  run grep -cE "MR_DESCRIPTION=.*jq -r '\.description // empty'" "$ROOT/lib/boucle-ci/reviewer.sh"
+  [ "$output" = 1 ]
+  run grep -cF 'export BOUCLE_FRONT_IMPACT_NONE=1' "$ROOT/lib/boucle-ci/reviewer.sh"
+  [ "$output" = 1 ]
 }

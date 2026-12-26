@@ -494,7 +494,8 @@ boucle_ci_reviewer() {
   fi
 
   MR_DATA=$(forge_mr_get "$MR_IID")
-  PREVIEW_URL=$(echo "$MR_DATA" | jq -r '.description' | grep -oE "$BOUCLE_DEPLOY_URL_REGEX" | head -1)
+  MR_DESCRIPTION=$(echo "$MR_DATA" | jq -r '.description // empty')
+  PREVIEW_URL=$(printf '%s\n' "$MR_DESCRIPTION" | grep -oE "$BOUCLE_DEPLOY_URL_REGEX" | head -1)
   MR_URL=$(echo "$MR_DATA" | jq -r '.web_url // .html_url // empty')
 
   # ── Feedback channel: inject human MR comments into the reviewer ──
@@ -600,6 +601,19 @@ boucle_ci_reviewer() {
 
   export BOUCLE_PREVIEW_URL="$PREVIEW_URL"
 
+  # The worker publishes no preview when the change has no front impact
+  # (#386): it ends the MR's `Preview: none` line with the marker. In
+  # screenshot mode only that marker tells a capture skipped on purpose
+  # from a missing one, so pass it on: the prompt builder (bin/jc) then
+  # asks for a diff review.
+  case "$MR_DESCRIPTION" in
+    *"$BOUCLE_FRONT_IMPACT_NONE_MARKER"*)
+      export BOUCLE_FRONT_IMPACT_NONE=1
+      echo "[boucle] No preview for this MR — the change has no front impact (boucle:front-impact marker): diff review"
+      ;;
+    *) unset BOUCLE_FRONT_IMPACT_NONE ;;
+  esac
+
   # ── Functional navigation checks (BOUCLE_REVIEW_COMMAND) ─────────
   # The reviewer-side analog of BOUCLE_E2E_COMMAND: a consumer-supplied
   # command run against the preview BEFORE the agent, whose output is
@@ -626,11 +640,13 @@ boucle_ci_reviewer() {
 
   # ── Diff review mode ─────────────────────────────────────────────
   # When BOUCLE_REVIEW_MODE=diff (or no preview URL could be extracted
-  # and we're not in screenshot mode), run code-review mode: review the
-  # PR diff, wait for check suites. Screenshot mode has its own path below.
+  # and there are no screenshots to grade — screenshot mode is off, or the
+  # worker skipped it because the change has no front impact, #386), run
+  # code-review mode: review the PR diff, wait for check suites. Screenshot
+  # mode has its own path below.
   export BOUCLE_MR_DIFF=""
   export BOUCLE_MR_CHECKS=""
-  if boucle_is_diff_review || { [ -z "$PREVIEW_URL" ] && ! boucle_is_screenshot_review_effective; }; then
+  if boucle_review_is_diff "$PREVIEW_URL" "$MR_DESCRIPTION"; then
     echo "[boucle] Diff review mode — gathering PR diff and check suites..."
     # Fetch the MR diff
     BOUCLE_MR_DIFF=$(forge_mr_diff "$MR_IID" | head -c 5000 || echo "")
