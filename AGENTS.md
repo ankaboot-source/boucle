@@ -375,13 +375,18 @@ Lessons live in **two** files and both are injected into every prompt
 
 ### When a lesson is proposed
 
-Two triggers, and **silence is the expected outcome of both**:
+Three triggers, and **a new prompt lesson is the exception, not the rule**:
 
 - **At escalation** — the reviewer emits a candidate on the final iteration;
   the worker validates and commits it.
 - **On recovery** — the worker is asked for one when it is fixing a failed
   iteration (iteration ≥ 2), where the delta between what failed and what
   worked is visible in `iterations.md` and `state.md`'s *Tried and rejected*.
+- **On a declared violation** — the reviewer's `Violated lessons:` line names
+  a lesson that was in the worker's prompt although the work reproduced its
+  `❌`: a text rule did not prevent the mistake. The worker walks the admission
+  path from step 2 — a check, not another text rule ([LOOP.md](LOOP.md)
+  § Which lessons a prompt carried).
 
 A **first-pass success proposes nothing**. Distilling from a run that simply
 worked fills the file with restatements of the charter, and distilling only

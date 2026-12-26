@@ -1577,12 +1577,13 @@ document the consumer does not own.
 Boucle used to distil a lesson **only at escalation**, so everything it had
 ever learned came from runs that failed — a pool measured as producing
 artifacts worse than no artifact at all
-([docs/skills-audit.md](docs/skills-audit.md) §1). Two triggers now exist:
+([docs/skills-audit.md](docs/skills-audit.md) §1). Three triggers now exist:
 
 | Trigger | Who | When |
 | --- | --- | --- |
 | Escalation | Reviewer → worker | The final iteration, before `boucle:human`. Unchanged |
 | **Recovery** | Worker | **Iteration ≥ 2** — a previous attempt did not land and this one is fixing it |
+| **Declared violation** | Worker | The reviewer's `Violated lessons:` line names a lesson that was in the previous prompt — a text rule did not prevent the mistake; walk the admission path from step 2 (§ Which lessons a prompt carried) |
 
 A **first-pass success proposes nothing**: it did the obvious thing and it
 worked, and asking for a lesson there would fill the file with restatements
