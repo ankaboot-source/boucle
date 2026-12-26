@@ -492,6 +492,14 @@ run_config_audit() {
 
   echo ""
   echo "Readiness: ${score}/100  (${AUDIT_BLOCKERS} blocker(s), ${AUDIT_DEGRADED} degraded, ${AUDIT_ADVISORIES} advisory)"
+  # The readiness score reads configuration only. The checks that need the
+  # forge — labels, CI variables, branch protection, which schedules run
+  # the doctor job (#373) — are in the checklist `bin/doctor` prints
+  # without --audit; say so, or a reader takes the score for the whole
+  # audit.
+  if [ "${FORGE:-${BOUCLE_FORGE:-gitlab}}" = "gitlab" ]; then
+    echo "Forge checks (labels, CI variables, branch protection, the doctor schedule) need a reachable project: run bin/doctor without --audit."
+  fi
   if [ "$AUDIT_BLOCKERS" -gt 0 ]; then
     echo "The loop cannot complete in this configuration." >&2
     return 1

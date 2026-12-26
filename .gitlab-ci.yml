@@ -4,8 +4,9 @@
 # bin/setup). The "boucle engine" marker lets bin/setup detect a repo that
 # already runs this file directly (dogfood) and skip shim generation.
 # Spec: issue #1 (boucle MVP spec)
-# Five jobs: triage, worker, reviewer, deploy, e2e
-# Dispatcher: single entry, parses webhook payload, routes to triage
+# Jobs: check, dispatch, triage, worker, reviewer, merger, deploy, e2e, doctor…
+# Dispatcher: single entry, parses the webhook payload and hands the issue
+# to a role (#371); a webhook pipeline holds dispatch alone
 # Runner: shared shell executor — before_script bootstraps tools
 
 # ── Auto-cancel stale pipelines ─────────────────────────────────────────
@@ -886,9 +887,9 @@ dispatch:
   # shared runner caches $HOME/.local/bin across runs.
   script:
     # The sweep must run whatever dispatch decided, and dispatch's exit code
-    # must survive it untouched: `triage` declares `needs: [dispatch]`
-    # WITHOUT `optional`, so a hard failure here is the signal that skips
-    # triage (anti-accumulation). Capture, sweep, re-exit.
+    # must survive it untouched: a hard failure here must still fail the job
+    # (anti-accumulation) instead of being swallowed by the best-effort
+    # sweep. Capture, sweep, re-exit.
     #
     # No-op on GitLab unless BOUCLE_DOCTOR_ON_DISPATCH says otherwise — the
     # delivery-rate measurement behind this is GitHub's, not GitLab's.

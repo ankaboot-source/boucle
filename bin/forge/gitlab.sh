@@ -72,7 +72,7 @@ forge_issue_labels_get() {
 }
 
 forge_issue_labels_set() {
-  local iid="$1" labels="$2"
+  local iid="$1" labels="$2" assignee="${3:-}"
   # Idempotence: skip if all labels already present
   local current_all
   current_all=$(forge_issue_labels_get "$iid")
@@ -84,7 +84,27 @@ forge_issue_labels_set() {
       break
     }
   done
-  [ "$all_present" = true ] && return 0
+  if [ "$all_present" = true ]; then
+    # The short-circuit is about the labels only: a requested assignee still
+    # lands (#375).
+    [ -n "$assignee" ] && forge_issue_assign "$iid" "$assignee"
+    return 0
+  fi
+  if [ -n "$assignee" ]; then
+    # Labels and assignee ride ONE request (#375). Each issue update is a
+    # webhook the router then has to process, and almost every one of them
+    # is a no-op: two requests here were two pipelines for nothing.
+    #
+    # Sent with curl, like forge_issue_assign. `glab api` has no
+    # --data-urlencode and rejects the flag before sending anything; the
+    # fail-open `|| true` would swallow that rejection, and every transition
+    # would silently write nothing.
+    curl -s -o /dev/null -X PUT "https://$BOUCLE_FORGE_HOST/api/v4/projects/$BOUCLE_PROJECT_ID/issues/$iid" \
+      --header "PRIVATE-TOKEN: $BOUCLE_TOKEN" \
+      --data-urlencode "labels=$labels" \
+      --data-urlencode "assignee_ids[]=$assignee" 2> /dev/null || true
+    return 0
+  fi
   glab api --hostname "$BOUCLE_FORGE_HOST" -X PUT "/projects/$BOUCLE_PROJECT_ID/issues/$iid" \
     -f labels="$labels" > /dev/null 2>&1 || true
 }

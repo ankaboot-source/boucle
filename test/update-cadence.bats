@@ -24,6 +24,7 @@ setup() {
 @test "update: a CI run checks when no previous check was recorded" {
   CI_JOB_ID=101 MOCK_LAST_CHECK="" run update_check_is_limited 1700000000
   assert_failure
+  assert_output ""
 }
 
 @test "update: a CI run that checked 10 minutes ago does not check again" {
@@ -34,12 +35,14 @@ setup() {
 @test "update: a CI run that checked two hours ago checks again" {
   CI_JOB_ID=101 MOCK_LAST_CHECK=$((1700000000 - 7200)) run update_check_is_limited 1700000000
   assert_failure
+  assert_output ""
 }
 
 @test "update: a manual local run is never rate-limited" {
   unset CI_JOB_ID BOUCLE_JOB_ID
   MOCK_LAST_CHECK=$((1700000000 - 10)) run update_check_is_limited 1700000000
   assert_failure
+  assert_output ""
 }
 
 @test "update: a non-numeric interval falls back to one hour" {
@@ -50,6 +53,7 @@ setup() {
 @test "update: an interval of 0 disables the limit" {
   CI_JOB_ID=101 BOUCLE_UPDATE_MIN_INTERVAL=0 MOCK_LAST_CHECK=$((1700000000 - 10)) run update_check_is_limited 1700000000
   assert_failure
+  assert_output ""
 }
 
 @test "update: the check is recorded in BOUCLE_UPDATE_LAST_CHECK" {
@@ -70,6 +74,7 @@ setup() {
 @test "update: a dev tip 5 minutes old has not settled" {
   run commit_is_settled "2026-12-25T10:05:00Z" "$(date -u -d '2026-12-25T10:10:00Z' +%s)" 1800
   assert_failure
+  assert_output ""
 }
 
 @test "update: a dev tip 2 hours old has settled" {
