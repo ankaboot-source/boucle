@@ -1009,6 +1009,32 @@ YAML
   refute_output --partial "e2"
 }
 
+@test "stats: --per-lesson lists a live lesson whose body mentions enforced_by:" {
+  # The skip matches the key line only: a lesson whose ✅ text names
+  # enforced_by: is still live and belongs in the never-selected list.
+  mkdir -p "$TMP/home"
+  cat > "$TMP/home/LESSONS.yml" <<'YAML'
+1:
+  title: Carried by prompts
+  ❌: DO NOT x
+  ✅: DO y
+2:
+  title: Enforced by a check
+  enforced_by: bin/check-foo
+  reason: a check decides it
+3:
+  title: Promote through the admission path
+  ❌: DO NOT add a text rule when a check can decide it
+  ✅: DO promote the lesson to an enforced_by: entry instead of adding text
+YAML
+  printf '%s\n' '{"issue":"1","terminal":"done","lessons":["e1"],"lessons_n":1}' > "$TMP/m.jsonl"
+  BOUCLE_HOME="$TMP/home" run "$REPO/bin/skills-stats" --file "$TMP/m.jsonl" --per-lesson
+  assert_success
+  assert_output --partial "Never selected"
+  assert_line --regexp '^  e3$'
+  refute_output --partial "e2"
+}
+
 @test "stats: --per-lesson counts the issues where a lesson was declared violated" {
   mkdir -p "$TMP/home"
   cat > "$TMP/home/LESSONS.yml" <<'YAML'
