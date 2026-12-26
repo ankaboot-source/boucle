@@ -1231,7 +1231,7 @@ digest_liveness_run() {
     source '$REPO/lib/boucle.sh' 2> /dev/null || true
     source '$REPO/lib/boucle-ci/retro.sh' 2> /dev/null || true
     cd '$work'
-    forge_issue_list_all() { echo '[{\"iid\":4242,\"title\":\"Closed\",\"closed_at\":\"2026-10-03T00:00:00Z\"}]'; }
+    forge_issue_list_all() { echo '[{\"iid\":4242,\"title\":\"Closed\",\"closed_at\":\"2026-10-03T00:00:00Z\",\"labels\":[\"boucle:done\"]}]'; }
     retro_upstream_ready() { return 1; }
     _retro_build_digest '$out' '2026-09-15T00:00:00Z'
   "
@@ -1361,7 +1361,7 @@ digest_liveness_run() {
     source '$REPO/lib/boucle-ci/retro.sh' 2> /dev/null || true
     cd '$TMP/work'
     forge_ci_var_get() { printf '%s' '{\"timestamp\":\"2026-10-02T10:00:00Z\",\"event\":\"metrics_publish\",\"iid\":\"7\",\"ok\":false,\"reason\":\"git_append_failed\"}'; }
-    forge_issue_list_all() { echo '[{\"iid\":7,\"title\":\"Closed\",\"closed_at\":\"2026-10-03T00:00:00Z\"}]'; }
+    forge_issue_list_all() { echo '[{\"iid\":7,\"title\":\"Closed\",\"closed_at\":\"2026-10-03T00:00:00Z\",\"labels\":[\"boucle:done\"]}]'; }
     retro_upstream_ready() { return 1; }
     _retro_build_digest '$TMP/push-failed.md' '2026-09-15T00:00:00Z'
   "

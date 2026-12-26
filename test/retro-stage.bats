@@ -629,7 +629,7 @@ digest_run() {
   digest_work "$WORK" "$TMP/empty-metrics.jsonl"
 
   run digest_run "$WORK" "$TMP/blackout.md" \
-    '[{"id":11,"title":"One","closed_at":"2026-10-03T00:00:00Z"},{"id":12,"title":"Two","closed_at":"2026-10-04T00:00:00Z"},{"id":13,"title":"Old","closed_at":"2026-08-01T00:00:00Z"}]'
+    '[{"id":11,"title":"One","closed_at":"2026-10-03T00:00:00Z","labels":["boucle:done"]},{"id":12,"title":"Two","closed_at":"2026-10-04T00:00:00Z","labels":["boucle:done"]},{"id":13,"title":"Old","closed_at":"2026-08-01T00:00:00Z"}]'
   assert_success
   # The machine-readable escalation is printed on stdout, beside the digest:
   # a warning that lives only in a file the agent reads is not actionable by CI.
@@ -691,7 +691,7 @@ digest_run() {
   digest_work "$WORK"
 
   run digest_run "$WORK" "$TMP/nofetch.md" \
-    '[{"id":9,"title":"Closed","closed_at":"2026-10-03T00:00:00Z"}]'
+    '[{"id":9,"title":"Closed","closed_at":"2026-10-03T00:00:00Z","labels":["boucle:done"]}]'
   assert_success
   # A failed fetch is not the same claim as a fetched-but-empty branch: the
   # machine marker says `unreachable`, never `never-populated`.
@@ -717,7 +717,7 @@ digest_run() {
   digest_work "$WORK" "$TMP/wired-mid-metrics.jsonl"
 
   run digest_run "$WORK" "$TMP/wired-mid.md" \
-    '[{"id":21,"title":"Closed","closed_at":"2026-10-03T00:00:00Z"}]'
+    '[{"id":21,"title":"Closed","closed_at":"2026-10-03T00:00:00Z","labels":["boucle:done"]}]'
   assert_success
   assert_output --partial "metrics_blackout=wired-mid-window"
   refute_output --partial "metrics_blackout=never-populated"
@@ -734,7 +734,7 @@ digest_run() {
   digest_work "$WORK" "$TMP/old-heartbeat-metrics.jsonl"
 
   run digest_run "$WORK" "$TMP/old-heartbeat.md" \
-    '[{"id":22,"title":"Closed","closed_at":"2026-10-03T00:00:00Z"}]'
+    '[{"id":22,"title":"Closed","closed_at":"2026-10-03T00:00:00Z","labels":["boucle:done"]}]'
   assert_success
   assert_output --partial "metrics_blackout=never-populated"
   refute_output --partial "wired-mid-window"
@@ -753,7 +753,7 @@ digest_run() {
   digest_work "$WORK" "$TMP/no-hook-metrics.jsonl"
 
   run digest_run "$WORK" "$TMP/no-hook.md" \
-    '[{"id":24,"title":"Closed","closed_at":"2026-10-03T00:00:00Z"}]' \
+    '[{"id":24,"title":"Closed","closed_at":"2026-10-03T00:00:00Z","labels":["boucle:done"]}]' \
     'unset -f boucle_metrics_publish'
   assert_success
   assert_output --partial "metrics_blackout=never-populated"
@@ -771,7 +771,7 @@ digest_run() {
   digest_work "$WORK" "$TMP/after-mid-metrics.jsonl" "$TMP/after-mid-retros.jsonl"
 
   run digest_run "$WORK" "$TMP/after-mid.md" \
-    '[{"iid":4242,"title":"Closed","closed_at":"2026-10-03T00:00:00Z"}]'
+    '[{"iid":4242,"title":"Closed","closed_at":"2026-10-03T00:00:00Z","labels":["boucle:done"]}]'
   assert_success
   refute_output --partial "metrics_blackout="
   run cat "$TMP/after-mid.md"
@@ -789,7 +789,7 @@ digest_run() {
   digest_work "$WORK" "$TMP/after-mid-zero-metrics.jsonl" "$TMP/after-mid-zero-retros.jsonl"
 
   run digest_run "$WORK" "$TMP/after-mid-zero.md" \
-    '[{"id":23,"title":"Closed","closed_at":"2026-10-03T00:00:00Z"}]'
+    '[{"id":23,"title":"Closed","closed_at":"2026-10-03T00:00:00Z","labels":["boucle:done"]}]'
   assert_success
   assert_output --partial "metrics_blackout=wired-failing"
   refute_output --partial "metrics_blackout=wired-mid-window"
@@ -813,7 +813,7 @@ digest_run() {
   digest_work "$WORK" "$TMP/after-mid-quiet-metrics.jsonl" "$TMP/after-mid-quiet-retros.jsonl"
 
   run digest_run "$WORK" "$TMP/after-mid-quiet.md" \
-    '[{"id":25,"title":"Closed","closed_at":"2026-10-03T00:00:00Z"}]'
+    '[{"id":25,"title":"Closed","closed_at":"2026-10-03T00:00:00Z","labels":["boucle:done"]}]'
   assert_success
   assert_output --partial "metrics_blackout=wired-failing"
   refute_output --partial "metrics_blackout=wired-mid-window"
@@ -834,7 +834,7 @@ digest_run() {
   digest_work "$WORK" "$TMP/after-mid-no-heartbeat-metrics.jsonl" "$TMP/after-mid-no-heartbeat-retros.jsonl"
 
   run digest_run "$WORK" "$TMP/after-mid-no-heartbeat.md" \
-    '[{"id":26,"title":"Closed","closed_at":"2026-10-03T00:00:00Z"}]'
+    '[{"id":26,"title":"Closed","closed_at":"2026-10-03T00:00:00Z","labels":["boucle:done"]}]'
   assert_success
   assert_output --partial "metrics_blackout=wired-failing"
   refute_output --partial "metrics_blackout=wired-mid-window"
@@ -857,7 +857,7 @@ digest_run() {
   digest_work "$WORK" "$TMP/after-failing-metrics.jsonl" "$TMP/after-failing-retros.jsonl"
 
   run digest_run "$WORK" "$TMP/after-failing.md" \
-    '[{"id":27,"title":"Closed","closed_at":"2026-10-03T00:00:00Z"}]'
+    '[{"id":27,"title":"Closed","closed_at":"2026-10-03T00:00:00Z","labels":["boucle:done"]}]'
   assert_success
   assert_output --partial "metrics_blackout=wired-failing"
   refute_output --partial "metrics_blackout=wired-mid-window"
@@ -977,7 +977,7 @@ digest_run() {
     source '$REPO/lib/boucle.sh' 2> /dev/null || true
     source '$REPO/lib/boucle-ci/retro.sh' 2> /dev/null || true
     cd '$WORK'
-    forge_issue_list_all() { echo '[{\"iid\":6003,\"title\":\"Newest\",\"closed_at\":\"2026-10-06T00:00:00Z\"},{\"iid\":6002,\"title\":\"Then\",\"closed_at\":\"2026-10-05T00:00:00Z\"},{\"iid\":6001,\"title\":\"Older\",\"closed_at\":\"2026-10-04T00:00:00Z\"},{\"iid\":9990,\"title\":\"Unmeasured\",\"closed_at\":\"2026-10-03T00:00:00Z\"},{\"iid\":7771,\"title\":\"Partial\",\"closed_at\":\"2026-10-02T00:00:00Z\"},{\"iid\":4242,\"title\":\"Measured\",\"closed_at\":\"2026-10-01T00:00:00Z\"}]'; }
+    forge_issue_list_all() { echo '[{\"iid\":6003,\"title\":\"Newest\",\"closed_at\":\"2026-10-06T00:00:00Z\",\"labels\":[\"boucle:done\"]},{\"iid\":6002,\"title\":\"Then\",\"closed_at\":\"2026-10-05T00:00:00Z\",\"labels\":[\"boucle:done\"]},{\"iid\":6001,\"title\":\"Older\",\"closed_at\":\"2026-10-04T00:00:00Z\",\"labels\":[\"boucle:done\"]},{\"iid\":9990,\"title\":\"Unmeasured\",\"closed_at\":\"2026-10-03T00:00:00Z\",\"labels\":[\"boucle:done\"]},{\"iid\":7771,\"title\":\"Partial\",\"closed_at\":\"2026-10-02T00:00:00Z\",\"labels\":[\"boucle:done\"]},{\"iid\":4242,\"title\":\"Measured\",\"closed_at\":\"2026-10-01T00:00:00Z\",\"labels\":[\"boucle:done\"]}]'; }
     retro_upstream_ready() { return 1; }
     _retro_build_digest '$TMP/digest-coverage.md' '2026-09-15T00:00:00Z'
   "
@@ -1032,7 +1032,7 @@ digest_run() {
   digest_work "$WORK" "$TMP/shell-metrics.jsonl"
 
   run digest_run "$WORK" "$TMP/shell.md" \
-    '[{"iid":802,"title":"Unmeasured","closed_at":"2026-10-04T00:00:00Z","labels":[]},{"iid":801,"title":"Shell","closed_at":"2026-10-03T00:00:00Z","labels":[]}]'
+    '[{"iid":802,"title":"Unmeasured","closed_at":"2026-10-04T00:00:00Z","labels":["boucle:done"]},{"iid":801,"title":"Shell","closed_at":"2026-10-03T00:00:00Z","labels":["boucle:done"]}]'
   assert_success
   # A row exists, so this is NOT the total-collapse banner: it is the partial
   # warning the banner used to leave silent.
@@ -1057,7 +1057,7 @@ digest_run() {
   digest_work "$WORK" "$TMP/full-metrics.jsonl"
 
   run digest_run "$WORK" "$TMP/full.md" \
-    '[{"iid":902,"title":"Two","closed_at":"2026-10-04T00:00:00Z","labels":[]},{"iid":901,"title":"One","closed_at":"2026-10-03T00:00:00Z","labels":[]}]'
+    '[{"iid":902,"title":"Two","closed_at":"2026-10-04T00:00:00Z","labels":["boucle:done"]},{"iid":901,"title":"One","closed_at":"2026-10-03T00:00:00Z","labels":["boucle:done"]}]'
   assert_success
   refute_output --partial "metrics_blackout="
   run cat "$TMP/full.md"
@@ -1088,4 +1088,149 @@ digest_run() {
   refute_output --partial "WARNING: metrics blackout"
   refute_output --partial "1001"
   refute_output --partial "1002"
+}
+
+# ── Digest: the denominator counts loop deliveries only (#376) ──────────────
+# An issue closed outside a loop terminal state can never have a metrics row:
+# the loop never dispatched it (no boucle label — interactive-mode work or a
+# manual close) or never finished it (an in-flight label at close). Counting
+# it as a delivery read every such close as a coverage collapse, and the retro
+# filed that upstream, window after window.
+
+@test "digest: an unowned-only window with no rows is quiet — 0/0, no blackout, unowned counted (#376)" {
+  # The reported window: issues closed outside the loop, and no metrics row at
+  # all (a consumer whose close path writes none). Nothing was dispatched, so
+  # there is no delivery to cover and nothing for the collector to have lost.
+  WORK="$TMP/unowned-only-work"
+  : > "$TMP/unowned-only-metrics.jsonl"
+  digest_work "$WORK" "$TMP/unowned-only-metrics.jsonl"
+
+  # GitLab payload: labels are bare strings, here none.
+  run digest_run "$WORK" "$TMP/unowned-only.md" \
+    '[{"iid":1103,"title":"Third","closed_at":"2026-10-05T00:00:00Z","labels":[]},{"iid":1102,"title":"Second","closed_at":"2026-10-04T00:00:00Z","labels":[]},{"iid":1101,"title":"First","closed_at":"2026-10-03T00:00:00Z","labels":[]}]'
+  assert_success
+  # No delivery, so no total-collapse banner and no machine marker: the stage
+  # MUST stay green on a window the loop had nothing to do with.
+  refute_output --partial "metrics_blackout="
+  run cat "$TMP/unowned-only.md"
+  assert_output --partial "metrics_coverage: 0/0"
+  assert_output --partial "unowned: 3 of 3 closed issue(s) never carried a boucle label"
+  refute_output --regexp "^in-flight:"
+  refute_output --regexp "^coverage_warning:"
+  refute_output --partial "WARNING: metrics blackout"
+  # Each closed entry says why it is not a delivery, and no raw IID is printed (S3).
+  assert_output --partial " — closed outside the loop"
+  refute_output --partial "1101"
+  refute_output --partial "1102"
+  refute_output --partial "1103"
+}
+
+@test "digest: a close outside the loop does not dilute coverage — a mixed window reads 1/1 (#376)" {
+  WORK="$TMP/unowned-mixed-work"
+  # The unowned closes carry the close-path coverage row the collector writes
+  # for them (#229): a row exists, and it is not evidence of a lost measurement.
+  printf '%s\n' \
+    '{"schema":3,"timestamp":"2026-10-02T11:00:00Z","issue":"1203","terminal":"closed","coverage":"no-data","telemetry_gap":["no_health_data","close_without_collected_run"]}' \
+    '{"schema":3,"timestamp":"2026-10-02T12:00:00Z","issue":"1201","terminal":"done","runs":1,"coverage":"complete","telemetry_gap":[]}' \
+    > "$TMP/unowned-mixed-metrics.jsonl"
+  digest_work "$WORK" "$TMP/unowned-mixed-metrics.jsonl"
+
+  # GitHub payload: labels are objects carrying a name; a non-boucle label
+  # does not make an issue the loop's. One unowned close, one delivery.
+  run digest_run "$WORK" "$TMP/unowned-mixed.md" \
+    '[{"iid":1203,"title":"Harness work","closed_at":"2026-10-04T00:00:00Z","labels":[{"name":"bug"}]},{"iid":1201,"title":"Delivered","closed_at":"2026-10-03T00:00:00Z","labels":[{"name":"boucle:done"},{"name":"size:s"}]}]'
+  assert_success
+  refute_output --partial "metrics_blackout="
+  run cat "$TMP/unowned-mixed.md"
+  assert_output --partial "metrics_coverage: 1/1"
+  assert_output --partial "unowned: 1 of 2 closed issue(s) never carried a boucle label"
+  refute_output --regexp "^coverage_warning:"
+  refute_output --partial "WARNING: metrics blackout"
+  refute_output --partial "1201"
+  refute_output --partial "1203"
+}
+
+@test "digest: a loop delivery closed without a row stays a delivery — 1/2 and the warning names it (#376)" {
+  # The guard against over-exclusion: excluding closes outside the loop MUST NOT
+  # hide a delivery whose evidence was lost. done and human are the two loop
+  # terminal states; both count, with or without a row.
+  WORK="$TMP/delivery-kept-work"
+  printf '%s\n' \
+    '{"schema":3,"timestamp":"2026-10-02T10:00:00Z","issue":"1302","terminal":"human","runs":2,"coverage":"partial","telemetry_gap":["cost_unavailable"]}' \
+    > "$TMP/delivery-kept-metrics.jsonl"
+  digest_work "$WORK" "$TMP/delivery-kept-metrics.jsonl"
+
+  # 1301: boucle:done, no row at all — a failed terminal publish.
+  # 1302: boucle:human, measured. 1303 and 1304: closed outside the loop.
+  run digest_run "$WORK" "$TMP/delivery-kept.md" \
+    '[{"iid":1304,"title":"Manual","closed_at":"2026-10-06T00:00:00Z","labels":[]},{"iid":1303,"title":"Harness","closed_at":"2026-10-05T00:00:00Z","labels":[]},{"iid":1302,"title":"Escalated then closed","closed_at":"2026-10-04T00:00:00Z","labels":["boucle:human"]},{"iid":1301,"title":"Done, row lost","closed_at":"2026-10-03T00:00:00Z","labels":["boucle:done"]}]'
+  assert_success
+  refute_output --partial "metrics_blackout="
+  run cat "$TMP/delivery-kept.md"
+  assert_output --partial "metrics_coverage: 1/2"
+  assert_output --partial "coverage_warning: 1 of 2 delivery issue(s) lack a usable metrics row"
+  assert_output --partial "unowned: 2 of 4 closed issue(s) never carried a boucle label"
+  refute_output --regexp "^in-flight:"
+  refute_output --partial "1301"
+  refute_output --partial "1302"
+  refute_output --partial "1303"
+  refute_output --partial "1304"
+}
+
+@test "digest: an issue closed before a loop terminal state is not a delivery — named on the in-flight line (#376)" {
+  # The terminal publish hook fires at done/human only, and both the close path
+  # and the doctor skip an in-flight label by design: this close can never get
+  # a row. It is neither a delivery nor missing evidence.
+  WORK="$TMP/inflight-work"
+  printf '%s\n' \
+    '{"schema":3,"timestamp":"2026-10-02T10:00:00Z","issue":"1402","terminal":"done","runs":1,"coverage":"complete","telemetry_gap":[]}' \
+    > "$TMP/inflight-metrics.jsonl"
+  digest_work "$WORK" "$TMP/inflight-metrics.jsonl"
+
+  run digest_run "$WORK" "$TMP/inflight.md" \
+    '[{"iid":1401,"title":"Question never answered","closed_at":"2026-10-04T00:00:00Z","labels":["boucle:needs-info"]},{"iid":1402,"title":"Delivered","closed_at":"2026-10-03T00:00:00Z","labels":[{"name":"boucle:done"}]}]'
+  assert_success
+  refute_output --partial "metrics_blackout="
+  run cat "$TMP/inflight.md"
+  assert_output --partial "metrics_coverage: 1/1"
+  assert_output --partial "in-flight: 1 of 2 closed issue(s)"
+  assert_output --partial " — closed before a loop terminal state"
+  assert_output --partial "unowned: 0 of 2 closed issue(s) never carried a boucle label"
+  refute_output --regexp "^coverage_warning:"
+  refute_output --partial "1401"
+  refute_output --partial "1402"
+}
+
+@test "digest: coverage is computed on a metrics log too large for one shell argument (#376)" {
+  # A real consumer branch carries thousands of heartbeat rows — liveness, not
+  # measurements. The digest handed the WHOLE log to jq as one command-line
+  # argument: past the kernel's per-argument limit the exec fails, the call is
+  # fail-open, and every real window read `metrics_coverage: unavailable` while
+  # these tests, on byte-sized fixtures, stayed green.
+  WORK="$TMP/large-log-work"
+  : > "$TMP/large-log-metrics.jsonl"
+  # About 1.3 MB of heartbeats: past Linux's 128 KiB per-argument limit (the CI
+  # platform) and past the 1 MiB ARG_MAX of the BSD kernels a developer may run
+  # this suite on.
+  local _i
+  for _i in $(seq 8000); do
+    printf '%s\n' '{"schema":1,"timestamp":"2026-10-01T00:00:00Z","event":"heartbeat","source":"doctor","note":"liveness row, never a measurement; padded so the log outgrows one shell argument"}' \
+      >> "$TMP/large-log-metrics.jsonl"
+  done
+  printf '%s\n' \
+    '{"schema":3,"timestamp":"2026-10-02T10:00:00Z","issue":"1501","terminal":"done","runs":1,"coverage":"complete","telemetry_gap":[]}' \
+    >> "$TMP/large-log-metrics.jsonl"
+  digest_work "$WORK" "$TMP/large-log-metrics.jsonl"
+
+  run digest_run "$WORK" "$TMP/large-log.md" \
+    '[{"iid":1501,"title":"Delivered","closed_at":"2026-10-03T00:00:00Z","labels":["boucle:done"]}]'
+  assert_success
+  run cat "$TMP/large-log.md"
+  # The heartbeats are not evidence, so the ratio is still 1/1 — but it IS a
+  # ratio: the log's size decides nothing.
+  assert_output --partial "metrics_coverage: 1/1"
+  # The legend names the per-row gaps (`cost_unavailable`, …), so this targets
+  # the coverage line alone.
+  refute_output --regexp '^metrics_coverage: unavailable'
+  refute_output --partial "1501"
 }
