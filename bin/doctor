@@ -529,6 +529,47 @@ if ! type boucle_metrics_liveness > /dev/null 2>&1; then
   . "${BOUCLE_HOME:-.}/lib/boucle.sh" 2> /dev/null || true
 fi
 
+# doctor_schedule_check — GitLab only (#373).
+#
+# The doctor job runs in every schedule pipeline of the project unless
+# BOUCLE_DOCTOR_STRICT_SCHEDULE=true reserves it to the schedules marked
+# with BOUCLE_DOCTOR_SCHEDULE=true. Report the two states a human has to
+# act on: a strict mode under which the doctor would never run, and other
+# active schedules that also run the doctor while the mode is off.
+doctor_schedule_check() {
+  local strict schedules count i active id has marked=0 others=0
+  strict=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/BOUCLE_DOCTOR_STRICT_SCHEDULE" 2> /dev/null \
+    | jq -r '.value // ""' 2> /dev/null || true)
+  schedules=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/pipeline_schedules?per_page=100" 2> /dev/null || echo "[]")
+  if [ -z "$schedules" ] || [ "$schedules" = "null" ]; then
+    warn "pipeline schedules unreadable — cannot tell which schedules run the doctor"
+    return 0
+  fi
+  count=$(printf '%s' "$schedules" | jq -r 'length' 2> /dev/null || echo 0)
+  for ((i = 0; i < count; i++)); do
+    active=$(printf '%s' "$schedules" | jq -r ".[$i].active // false" 2> /dev/null)
+    [ "$active" = "true" ] || continue
+    id=$(printf '%s' "$schedules" | jq -r ".[$i].id" 2> /dev/null)
+    has=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/pipeline_schedules/$id/variables" 2> /dev/null \
+      | jq -r '[.[] | select(.key == "BOUCLE_DOCTOR_SCHEDULE" and .value == "true")] | length' 2> /dev/null || echo 0)
+    if [ "${has:-0}" = "1" ]; then
+      marked=$((marked + 1))
+    else
+      others=$((others + 1))
+    fi
+  done
+  [ "$marked" -gt 0 ] && pass "doctor schedule marked with BOUCLE_DOCTOR_SCHEDULE=true (the doctor's own schedule)"
+  if [ "$strict" = "true" ] && [ "$marked" -eq 0 ]; then
+    fail "doctor never runs: BOUCLE_DOCTOR_STRICT_SCHEDULE=true but no active schedule carries BOUCLE_DOCTOR_SCHEDULE — run bin/setup, or unset the strict variable"
+  elif [ "$strict" != "true" ] && [ "$others" -gt 0 ]; then
+    if [ "$marked" -gt 0 ]; then
+      warn "$others other active schedule(s) also run the doctor job — set BOUCLE_DOCTOR_STRICT_SCHEDULE=true to reserve the doctor to its own schedule"
+    else
+      warn "$others active schedule(s) run the doctor job and none is marked as its own — run bin/setup to create the doctor's schedule"
+    fi
+  fi
+}
+
 # ── Forge-specific checks ──────────────────────────────────────────────
 if [ "$FORGE" = "gitlab" ]; then
 
@@ -579,6 +620,9 @@ if [ "$FORGE" = "gitlab" ]; then
   else
     warn "BOUCLE_LLM_BASE_URL not set — bin/jc will use its built-in default"
   fi
+
+  # ── Doctor schedule (#373) ────────────────────────────────────────────
+  doctor_schedule_check
 
   # ── Branch protection ──────────────────────────────────────────────────
   # Resolve the default branch (main/master) via the API instead of
