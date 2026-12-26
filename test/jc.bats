@@ -1712,6 +1712,16 @@ lessons_fixture() {
   title: The last one
   ✅: 'DO: post a real draft.'
   ❌: DO NOT post an empty placeholder draft.
+18:
+  pruned: true
+  reason: retired entry kept for numbering
+20:
+  merged_into: 1
+  reason: retired entry merged into the first
+43:
+  title: Retired entry enforced by a check
+  enforced_by: bin/check-shell
+  reason: retired entry a check enforces
 YAML
 }
 
@@ -1777,6 +1787,37 @@ YAML
   assert_output --partial "title: The last one"
   # And nothing outside the critical set leaks in.
   refute_output --partial "Outside the critical set"
+  rm -f "$TMPF" "$FIX"
+}
+
+@test "select_lessons never outputs a retired entry" {
+  TMPF=$(mktemp)
+  FIX=$(mktemp)
+  extract_func select_lessons "$TMPF"
+  lessons_fixture "$FIX"
+  run bash -c "source '$TMPF'; select_lessons '$FIX' 'retired' 80"
+  assert_success
+  assert_output ""
+  rm -f "$TMPF" "$FIX"
+}
+
+@test "select_default_lessons never outputs a retired critical entry" {
+  TMPF=$(mktemp)
+  FIX=$(mktemp)
+  extract_func select_default_lessons "$TMPF"
+  lessons_fixture "$FIX"
+  # Retire critical entry 5: it is absent on purpose and must not be injected.
+  awk '
+    /^5:/ { print "5:"; print "  pruned: true"; print "  reason: retired critical entry"; skip = 1; next }
+    skip && /^[0-9]+:/ { skip = 0 }
+    !skip
+  ' "$FIX" > "$FIX.tmp" && mv "$FIX.tmp" "$FIX"
+  run bash -c "source '$TMPF'; select_default_lessons '$FIX' | grep -cE '^[0-9]+:'"
+  assert_success
+  assert_output "4"
+  run bash -c "source '$TMPF'; select_default_lessons '$FIX'"
+  assert_success
+  refute_output --partial "name the authority"
   rm -f "$TMPF" "$FIX"
 }
 
