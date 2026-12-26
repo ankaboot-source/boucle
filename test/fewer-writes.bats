@@ -23,17 +23,23 @@ setup() {
 
 # ── GitLab: labels and assignee in one request ────────────────────────────
 
-# The glab stub records its arguments and answers the label listing from
-# MOCK_LABELS. forge_issue_assign, when the backend falls back to it, records
-# "ASSIGN <id>" in the same log.
+# Runs the GitLab backend with its two transports stubbed, as strict as the
+# real tools: `glab api` rejects a flag it does not know (it has no
+# --data-urlencode) and records only an accepted request; `curl` records
+# every call. Both record to one log, one request per line. The label
+# listing comes from MOCK_LABELS.
 run_gitlab_labels_set() {
-  log="$BATS_TEST_TMPDIR/glab.log"
+  log="$BATS_TEST_TMPDIR/requests.log"
   : > "$log"
   run env -i PATH="$PATH" BOUCLE_HOME="$PWD" LOG="$log" MOCK_LABELS="${MOCK_LABELS:-}" "$@" bash -c '
     source "$BOUCLE_HOME/bin/forge/gitlab.sh"
     forge_issue_labels_get() { printf "%s\n" "$MOCK_LABELS"; }
-    forge_issue_assign() { printf "ASSIGN %s\n" "$2" >> "$LOG"; }
-    glab() { printf "GLAB %s\n" "$*" >> "$LOG"; }
+    forge_issue_assign() { curl -s -o /dev/null -X PUT "https://h/issues/$1" --data-urlencode "assignee_ids[]=$2"; }
+    glab() {
+      case "$*" in *--data-urlencode*) return 1 ;; esac
+      printf "GLAB %s\n" "$*" >> "$LOG"
+    }
+    curl() { printf "CURL %s\n" "$*" >> "$LOG"; }
     forge_issue_labels_set 7 "frontend,boucle:todo,boucle::status::bot" 42
   '
 }
@@ -42,22 +48,23 @@ run_gitlab_labels_set() {
   MOCK_LABELS="frontend,boucle:triage"
   run_gitlab_labels_set
   assert_success
-  run grep -c '^GLAB ' "$log"
+  run wc -l < "$log"
   assert_output "1"
-  run grep -c 'labels=frontend,boucle:todo,boucle::status::bot.*assignee_ids\[\]=42' "$log"
+  run grep -c 'assignee_ids\[\]=42' "$log"
   assert_output "1"
-  run grep -c '^ASSIGN ' "$log"
-  assert_output "0"
+  run grep -c 'labels=frontend,boucle:todo,boucle::status::bot' "$log"
+  assert_output "1"
 }
 
 @test "gitlab labels_set: labels already present still assigns the issue" {
   MOCK_LABELS="frontend,boucle:todo,boucle::status::bot"
   run_gitlab_labels_set
   assert_success
-  run grep -c '^GLAB ' "$log"
-  assert_output "0"
-  run grep -c '^ASSIGN 42$' "$log"
+  run wc -l < "$log"
   assert_output "1"
+  run grep -c 'assignee_ids\[\]=42' "$log"
+  assert_output "1"
+  refute_output --partial "labels="
 }
 
 @test "gitlab labels_set: no assignee keeps the historical single-purpose request" {
@@ -67,16 +74,18 @@ run_gitlab_labels_set() {
   run env -i PATH="$PATH" BOUCLE_HOME="$PWD" LOG="$log" bash -c '
     source bin/forge/gitlab.sh
     forge_issue_labels_get() { printf "frontend\n"; }
-    glab() { printf "GLAB %s\n" "$*" >> "$LOG"; }
+    glab() {
+      case "$*" in *--data-urlencode*) return 1 ;; esac
+      printf "GLAB %s\n" "$*" >> "$LOG"
+    }
+    curl() { printf "CURL %s\n" "$*" >> "$LOG"; }
     forge_issue_labels_set 7 "frontend,boucle:todo"
   '
   assert_success
-  run grep -c 'labels=frontend,boucle:todo$' "$log"
+  run grep -c '^GLAB .*labels=frontend,boucle:todo$' "$log"
   assert_output "1"
   refute_output --partial "assignee_ids"
 }
-
-# ── GitHub: the assignee is applied after the label write ────────────────
 
 @test "github labels_set: an assignee is applied after the labels, even when the labels do not change" {
   run env -i PATH="$PATH" BOUCLE_HOME="$PWD" bash -c '
@@ -138,37 +147,73 @@ dispatcher_block() {
   awk '/^case "\$STAGE" in/,/^esac$/' bin/boucle-ci
 }
 
+# The arms of `case "$STAGE"` in bin/boucle-ci, run as the script runs them
+# (errexit and unset-variable checking on). FUNC stands for the stage.
+run_dispatcher_arm() {
+  dir="$BATS_TEST_TMPDIR/dispatcher-arm"
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  local markers="$1" func="$2" job_id="$3"
+  run bash -c "
+    cd '$dir' || exit 1
+    set -euo pipefail
+    for marker in $markers; do : > "\$marker"; done
+    STAGE=dispatch FUNC=$func BOUCLE_JOB_ID=$job_id
+    boucle_metrics_heartbeat() { echo "HB:\$1"; }
+    $(dispatcher_block)
+    echo 'STAGE-RAN'
+  "
+}
+
 @test "dispatcher: a dispatch that no-ops writes no heartbeat" {
-  dir="$BATS_TEST_TMPDIR/intake"
-  mkdir -p "$dir"
-  : > "$dir/.boucle-noop"
-  run bash -c "cd '$dir' && STAGE=dispatch FUNC=true BOUCLE_JOB_ID=123; boucle_metrics_heartbeat() { echo \"HB:\$1\"; }; $(dispatcher_block)"
+  run_dispatcher_arm .boucle-noop true 123
   assert_success
-  refute_output --partial "HB:"
+  assert_output ""
 }
 
-@test "dispatcher: a dispatch that produced work still heartbeats" {
-  dir="$BATS_TEST_TMPDIR/intake-work"
-  mkdir -p "$dir"
-  run bash -c "cd '$dir' && STAGE=dispatch FUNC=true BOUCLE_JOB_ID=123; boucle_metrics_heartbeat() { echo \"HB:\$1\"; }; $(dispatcher_block)"
+@test "dispatcher: a dispatch that wrote the work marker heartbeats afterwards" {
+  run_dispatcher_arm .boucle-issue true 123
   assert_success
   assert_output "HB:dispatch"
 }
 
-@test "dispatcher: a dispatch that failed keeps its exit status and heartbeats" {
-  dir="$BATS_TEST_TMPDIR/intake-fail"
-  mkdir -p "$dir"
-  run bash -c "cd '$dir' && STAGE=dispatch FUNC=false BOUCLE_JOB_ID=123; boucle_metrics_heartbeat() { echo \"HB:\$1\"; }; $(dispatcher_block)"
+@test "dispatcher: a dispatch that failed keeps its exit status and writes no heartbeat" {
+  run_dispatcher_arm "" false 123
   assert_failure
+  assert_output ""
+}
+
+@test "dispatcher: a dispatch that requested work and then no-oped for this pipeline still heartbeats" {
+  # The bot-assigned route writes the work marker and ends with dispatch_noop.
+  run_dispatcher_arm ".boucle-issue .boucle-noop" true 123
+  assert_success
   assert_output "HB:dispatch"
+}
+
+@test "dispatcher: the stage runs with errexit on inside the script's capture" {
+  # A stage command that fails must stop the stage: with errexit disabled it
+  # would run to the end and exit 0.
+  dir="$BATS_TEST_TMPDIR/dispatcher-errexit"
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  run bash -c "
+    cd '$dir' || exit 1
+    set -euo pipefail
+    STAGE=dispatch
+    FUNC=stage_that_fails_midway
+    BOUCLE_JOB_ID=123
+    stage_that_fails_midway() { false; echo 'CONTINUED AFTER A FAILURE'; }
+    boucle_metrics_heartbeat() { echo "HB:\$1"; }
+    $(dispatcher_block)
+  "
+  assert_failure
+  refute_output --partial "CONTINUED AFTER A FAILURE"
 }
 
 @test "dispatcher: a local dispatch never heartbeats" {
-  dir="$BATS_TEST_TMPDIR/intake-local"
-  mkdir -p "$dir"
-  run bash -c "cd '$dir' && STAGE=dispatch FUNC=true BOUCLE_JOB_ID=0; boucle_metrics_heartbeat() { echo \"HB:\$1\"; }; $(dispatcher_block); echo DONE"
+  run_dispatcher_arm "" true 0
   assert_success
-  assert_output "DONE"
+  assert_output "STAGE-RAN"
 }
 
 # ── The close webhook publishes nothing for an issue outside the loop ────

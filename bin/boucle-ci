@@ -45,17 +45,24 @@ case "$STAGE" in
     # 505 webhook pipelines produced no work (#375). Its heartbeat said
     # nothing about the loop and cost a git push to the metrics branch each
     # time, three failed attempts on some runners. The stage runs first; a
-    # dispatch that produced work heartbeats afterwards, and one that no-ops
-    # writes nothing. The local-run guard is the same as below.
+    # dispatch that wrote the work marker `.boucle-issue` heartbeats
+    # afterwards, one that found nothing to do writes nothing.
+    #
+    # The stage runs in a subshell: a legitimate no-op ends the stage with
+    # `exit 0` (dispatch_noop), which must not end the script before the
+    # marker is read. Errexit stays on inside, as the stage expects.
     if [ "${BOUCLE_JOB_ID:-0}" != "0" ]; then
       set +e
-      "$FUNC" "$@"
-      _dispatch_rc=$?
+      (
+        set -e
+        "$FUNC" "$@"
+      )
+      _boucle_dispatch_rc=$?
       set -e
-      if [ ! -f .boucle-noop ]; then
+      if [ -f .boucle-issue ]; then
         boucle_metrics_heartbeat "$STAGE" || true
       fi
-      exit "$_dispatch_rc"
+      exit "$_boucle_dispatch_rc"
     fi
     ;;
   triage | worker | reviewer | e2e | merger | post-merge | catchup | automerge | doctor | doctor-opportunistic | retro)

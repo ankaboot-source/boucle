@@ -1169,11 +1169,14 @@ Every no-op of `dispatch` prints one machine-readable line:
 [boucle] skip: <code>
 ```
 
-`<code>` comes from a closed vocabulary listed at the top of
-`lib/boucle-ci/dispatch.sh` (`bot-actor`, `closed-issue`, `chained`,
-`not-owned`, …). A test (`test/dispatch-skip-reasons.bats`) fails when a
-no-op path prints no code, uses a code outside the vocabulary, or leaves a
-declared code unused.
+At the no-op exits of `lib/boucle-ci/dispatch.sh`, `<code>` comes from a
+closed vocabulary listed at the top of that file (`bot-actor`,
+`closed-issue`, `chained`, `not-owned`, …). A test
+(`test/dispatch-skip-reasons.bats`) fails when one of those exits prints no
+code, uses a code outside the vocabulary, or leaves a declared code unused.
+The same marker is printed by `boucle_skip`, which every stage uses to end
+a job on an unsupported payload shape; there the text is free-form, not a
+code of the vocabulary.
 
 The doctor turns these counts into one summary of the last 24 hours: how
 many `dispatch` jobs ran (one per webhook event) and how many role jobs
