@@ -1529,6 +1529,17 @@ on conflict**. The previous behaviour was first-match-wins: a consumer that
 wrote a single lesson of its own silently lost every engine lesson. In the
 engine repo both paths resolve to one file, and it is injected once.
 
+**Entry forms.** A file holds four kinds of entry:
+
+| Form | Keys | Injected into prompts | Counts toward the cap |
+| --- | --- | --- | --- |
+| Prompt lesson | `title`, `❌`, `✅` | yes | yes |
+| Enforced lesson | `title`, `enforced_by`, `reason` | no | no |
+| Pruned | `pruned: true`, `reason` | no | no |
+| Merged | `merged_into: N`, `reason` | no | no |
+
+An `enforced_by` entry points at the deterministic check that enforces the lesson (a path relative to the repository root). `bin/check-lessons` verifies that the check exists, cites `lesson #<N>`, and in the engine repository runs in `make check` or the CI check job. An injectable lesson is a prompt lesson; a file holds at most 120 of them, and `bin/check-lessons` fails above that. See [AGENTS.md](AGENTS.md) §Admission path.
+
 **The root file is no longer a symlink.** It used to be symlinked into
 `.boucle/`, which is why no agent could ever record a lesson: the write
 landed in the submodule, `git add` staged nothing but a dirty pointer, and
@@ -1547,6 +1558,7 @@ persists, in both files:
 | Project context (stack, conventions) | `AGENTS.md`, `CONTEXT.md`, `DESIGN.md` |
 | Class of mistake, universal | `.boucle/LESSONS.yml`, via an upstream MR |
 | Class of mistake, this repo only | `LESSONS.yml` at the repo root |
+| Class of mistake a command can detect | A deterministic check, recorded by an `enforced_by` entry |
 | A one-off instance | Nowhere — git history |
 
 Validate a repository file against the engine's:
@@ -1580,8 +1592,9 @@ and in `state.md`'s *Tried and rejected*.
 
 A lesson proposed at iteration 2 may still be premature — that fix might fail
 too. **The MR gate carries that risk**: if the iteration fails, its code never
-merges and neither does the lesson. The reviewer validates entries against
-the four-point admission test and may require removal.
+merges and neither does the lesson. The reviewer checks the conditions, the
+step of the admission path the worker chose, and the form, and may require
+removal.
 
 ## Which lessons a prompt carried
 

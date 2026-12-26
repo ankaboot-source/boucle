@@ -679,7 +679,7 @@ and may produce conflicts with in-flight MRs.
 - **Dogfood suspended.** The engine repo no longer dogfoods on a consumer
   (the origin site was split out). Dogfooding will resume via a dedicated test
   consumer once the engine/consumer separation is stable. Until then, the
-  73 LESSONS.yml lessons catalog the forward-looking operating principles; new classes of bugs are
+  lessons in `LESSONS.yml` catalog the forward-looking operating principles; new classes of bugs are
   discovered on real consumers. (CONTEXT.md §1.)
 - **Lesson numbering drift.** AGENTS.md has duplicate lesson numbers (#17,
   #22, #23, #24, #27, #28, #29, #41, #42, #47 appear twice). The doc's own rule
