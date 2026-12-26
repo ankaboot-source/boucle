@@ -953,6 +953,25 @@ FIX
   refute_line --regexp '^  e1 e'
 }
 
+@test "stats: --per-lesson does not report an enforced lesson as never selected" {
+  mkdir -p "$TMP/home"
+  cat > "$TMP/home/LESSONS.yml" <<'YAML'
+1:
+  title: Carried by prompts
+  ❌: DO NOT x
+  ✅: DO y
+2:
+  title: Enforced by a check
+  enforced_by: bin/check-foo
+  reason: a check decides it
+YAML
+  printf '%s\n' '{"issue":"1","terminal":"done","lessons":["e1"],"lessons_n":1}' > "$TMP/m.jsonl"
+  BOUCLE_HOME="$TMP/home" run "$REPO/bin/skills-stats" --file "$TMP/m.jsonl" --per-lesson
+  assert_success
+  assert_output --partial "Every live engine lesson has been selected at least once."
+  refute_output --partial "e2"
+}
+
 @test "stats: an empty group prints n/a, never a fabricated 0.00" {
   # A lesson or skill seen only on escalated issues has no uncensored
   # iteration count. printf rejected the 'n/a' the aggregation emits, which
