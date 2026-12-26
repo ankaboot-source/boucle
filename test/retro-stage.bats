@@ -1266,15 +1266,23 @@ digest_run() {
       > "$RAWDIR/$i.jsonl"
   done
   digest_work "$WORK" "$TMP/violations-metrics.jsonl" "" "$RAWDIR"
+  # The engine title comes from a fixture BOUCLE_HOME (never the repository's
+  # live LESSONS.yml, whose entry 12 may be edited or pruned): the test is
+  # independent of the repo file's numbering and titles.
+  mkdir -p "$TMP/violations-home"
+  cat > "$TMP/violations-home/LESSONS.yml" << 'YAML'
+12:
+  title: Honor the concurrency cap
+YAML
   # The repository's own file, same number, different lesson: e12 must resolve
-  # against the engine file ($BOUCLE_HOME/LESSONS.yml, entry 12 is "Honor the
-  # concurrency cap"), never against this one.
+  # against the fixture engine file ($BOUCLE_HOME/LESSONS.yml), never this one.
   cat > "$WORK/LESSONS.yml" << 'YAML'
 12:
   title: Unrelated repository lesson
 YAML
 
-  run digest_run "$WORK" "$TMP/violations.md" '[]'
+  run digest_run "$WORK" "$TMP/violations.md" '[]' \
+    "export BOUCLE_HOME='$TMP/violations-home'"
   assert_success
   run cat "$TMP/violations.md"
   # The per-issue row carries the reviewer-declared violations.
@@ -1301,5 +1309,6 @@ YAML
   assert_output --partial "## Lessons carried and violated (reviewer-declared)"
   assert_output --partial "\"violations\":[],\"violations_declared\":0"
   run bash -c "sed -n '/^## Lessons carried and violated/,/^## /p' '$TMP/no-violations.md'"
+  assert_success
   assert_output --partial "(none)"
 }
