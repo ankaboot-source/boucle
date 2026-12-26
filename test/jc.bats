@@ -1725,40 +1725,319 @@ lessons_fixture() {
 YAML
 }
 
-@test "select_lessons returns only the lessons matching the keywords" {
+# 22 filler entries (so the 20 % rule applies) plus the entries under test.
+rule_fixture() {
+  local i=1
+  while [ "$i" -le 22 ]; do
+    printf '%s:\n  title: Filler entry %s about nothing\n  ✅: DO: nothing.\n  ❌: DO NOT nothing.\n' "$i" "$i"
+    i=$((i + 1))
+  done
+  cat <<'YAML'
+30:
+  title: Rebase a branch before the build
+  ✅: DO: rebase before building.
+  ❌: DO NOT build before the rebase.
+31:
+  title: Build the branch after a rebase
+  ✅: 'DO: build after the rebase.'
+  ❌: DO NOT rebase after the build.
+32:
+  title: Unrelated title
+  ✅: 'DO: rebase the build.'
+  ❌: DO NOT build the rebase.
+33:
+  title: A page about pagination
+  ✅: 'DO: paginate.'
+  ❌: DO NOT load one page.
+34:
+  title: Retired enforced entry about rebase and build
+  enforced_by: bin/check-shell
+  reason: rebase build
+35:
+  title: Retired pruned entry about rebase and build
+  pruned: true
+  reason: rebase build
+36:
+  title: Rebase the build before the deploy
+  ✅: 'DO: deploy after the build.'
+  ❌: DO NOT deploy before the rebase.
+37:
+  title: Paginate a stream of results
+  ✅: 'DO: paginate the stream.'
+  ❌: DO NOT load one page of results.
+38:
+  title: Should when also
+  ✅: 'DO: should when.'
+  ❌: DO NOT also when should.
+YAML
+}
+
+# Four entries of the real file a sticky-header issue nearly selects,
+# copied verbatim from LESSONS.yml at 6a79c04 (108, 45, 31, 121).
+near_miss_fixture() { cat > "$1" <<'YAML'
+108:
+  title: Machine-facing spec fields belong in ONE section, and a format change MUST keep parsing in-flight specs
+  ❌:
+  - 'DO NOT give each machine-facing spec field its own `##` header. Impacts, impacted files, size, validation and disposition each had one (`## Impacts`, `## Impacted files`, `## Classification`, `## Disposition`), scattered between the sections a human actually reads — four headers of ceremony around five short values, for a reader who skims to the TL;DR, the criteria and the diagram and never reads the rest.'
+  - 'DO NOT rename or merge a section the CI parses without keeping the old shape parsable. Specs posted before the change are still in flight (an issue paused at needs-info re-triggers triage after the deploy, and the human approves the spec that is already on the issue); a parser that only knows the new shape reads an empty disposition and escalates a perfectly good spec to a human.'
+  ✅:
+  - 'DO group the machine-facing fields into a single `## Metadata` section, last in the comment, and wrap them in a `<details>` block so the forge renders them folded: the human sees one collapsed line, CI reads the `- **Field** — value` bullets inside. Parse the bullets, never the section as a whole — the `<summary>` text is chrome and would poison a section-wide grep.'
+  - 'DO order the spec by what the human validates first: the two visual sections (the rendered `## Preview` CI inserts, and the `## Diagram`) sit right after the TL;DR, before any prose, and the blocking `## Questions` follow them UNFOLDED — a question hidden behind a click is an unanswered question — with the advisory `## Creative proposals` and `## Consequences` next to them, because a question may ask the author to decide on a proposal. DO fold what the author neither answers nor approves (analysis, criteria) in ONE collapsed `<details>` block with a summary that names its content in plain language: a non-technical author must be able to read the spec without opening it. DO group sections that are one thing to the reader under one header with `###` sub-blocks rather than several `##` sections: the spec''s contract (acceptance criteria, must-haves, non-goals) is one `## Criteria` section. The reader reaches the approval call to action without scrolling past a machine block, because that block is one collapsed line.'
+  - 'DO parse a spec section by its header, never by its position or by what encloses it: a section keeps its exact header when it is moved or folded, so a parser that keys on order or on the surrounding block breaks on the next layout change. A fold''s closing tag is chrome — strip it, never seed it into state or a sub-issue body.'
+  - 'DO keep the disposition as the LAST line of the comment: the step-limit log-scrape recovers the agent''s comment from its stdout up to that line, so anything after it would be lost.'
+  - 'DO parse every field new-shape-first with the legacy section as fallback, and pin both shapes in tests — the fallback is the only thing standing between a format change and every in-flight spec.'
+45:
+  title: Distinguish draft from final by structure, not body text
+  ✅:
+  - 'DO: use the dedicated draft marker (`<!-- boucle:draft role=triage -->` / `<!-- boucle:draft role=reviewer -->`) for first-pass drafts. The CI parser does NOT match `boucle:draft` — it only matches
+    `boucle:triage` / `boucle:verdict`. The log-scraping fallback promotes `boucle:draft` to the final marker when the agent exhausts its steps.'
+  - 'DO: make the CI parser require a STRUCTURAL section that only final comments have. For triage, the final comment starts with `## TL;DR` (per the prompt format spec); a draft only has `## Disposition`.
+    The jq filter is `select(.body | test("## TL;DR")) and select(.body | test("## Disposition"))`. This is structural (section header), not body-text — it will not false-match website content. This is
+    defense-in-depth: even if the agent uses the wrong marker, the parser won''t act on a draft that lacks `## TL;DR`.'
+  ❌:
+  - DO NOT detect a draft triage/reviewer comment by grepping the body for the word "DRAFT". The word "DRAFT" can legitimately appear in website content being triaged (e.g. a draft page the author wants
+    reviewed), so a body-text grep produces false positives.
+  - 'DO NOT post a first-pass draft with the FINAL marker (`<!-- boucle:triage v=1 -->` or `<!-- boucle:verdict v=1... -->`). The CI parser acts immediately on the final marker — it sets the disposition
+    label, assigns the issue/MR, and pauses the loop before the agent can refine. The refinement is wasted. This was: the triage agent posted a NEEDS-INFO draft with the final `<!-- boucle:triage v=1 -->`
+    marker, the CI immediately set `boucle:needs-info` + `boucle::status::human` and assigned the issue to the reporter, before the agent could post its refined comment with the actual blocking questions.'
+31:
+  title: Download uploads via the GitLab API, not the raw /uploads/ URL
+  ✅: 'DO: use `glab api --method GET "/projects/$PROJECT_ID/uploads/:secret/:filename" -H "Accept: application/octet-stream"` which returns the binary blob with proper token-based auth. Applies to both
+    `bin/fetch-issue-attachments` and `bin/fetch-mr-attachments`.'
+  ❌: 'DO NOT `curl -H "PRIVATE-TOKEN: $TOKEN" "https://$HOST/uploads/..."` to download attachments from issue/MR notes. The `/uploads/` endpoint uses cookie-based session auth — the `PRIVATE-TOKEN` header
+    is ignored and the response is a GitLab login page (HTML), not the binary blob. The worker sees `file <path>` → "HTML document" and correctly refuses to ship it, falling back to a synthetic asset.'
+121:
+  title: A paginated list is a STREAM of pages, not a list
+  ❌:
+  - 'DO NOT pipe `glab api --paginate` or `gh api --paginate` straight into jq. Both CLIs emit one JSON document PER PAGE — a two-page list arrives as `[...]\n[...]`, not as one merged array — so jq runs the caller''s filter once per page and prints one result per page. `first`, `last`, `length` and `any` then answer PER PAGE, which is not an error and produces no warning.'
+  - 'DO NOT assume a list endpoint stays single-page. `forge_issue_notes` had used `--paginate` since it was written and was correct for two years, because no boucle issue had crossed 100 notes. Observed on a consumer (2026-09): one did. The doctor captured `LAST_TRIAGE_NOTE_ID` as the two-line string "2452949\n0" (a match on page 1, the `// 0` default on page 2), the next filter did `$tid | tonumber`, and jq exited 5 with "Unexpected extra JSON values" — taking the whole doctor sweep down.'
+  - 'DO NOT be reassured by the crash. The crash was the lucky half: `tonumber` is the only consumer that refuses a two-line scalar. Every `first`/`last`/`length` over the same list had been silently wrong for as long as any list had two pages, and nothing went red.'
+  - 'DO NOT fix it by piping the CLI into jq inside the API wrapper. The pipeline''s exit status becomes jq''s, so an API failure (auth, 404, rate limit) turns into a successful empty result and the caller''s fallback never fires.'
+  ✅:
+  - 'DO collapse the stream in ONE shared helper (`forge_merge_pages` in bin/forge/common.sh) that every paginated call site pipes through: a sequence of arrays concatenates, a lone document passes through untouched, empty stays empty so the callers'' `|| echo "[]"` still decides what an error looks like.'
+  - 'DO capture the CLI''s exit status and re-raise it before merging, so a failed API call stays a failure.'
+  - 'DO test the diagnosis, not only the fix: keep a case that feeds UNMERGED pages through the original filter and asserts the two-line result. If that stops reproducing, the explanation is wrong and the fix is cargo cult.'
+  - 'DO assert coverage mechanically — count paginated invocations against merge pipes in the backend and require equality — so the next paginated endpoint cannot be added without the merge.'
+YAML
+}
+
+# ids_of <output> — the entry numbers of a selection, in order, one line.
+ids_of() { grep -oE '^[0-9]+:' | tr -d ':' | paste -sd' ' -; }
+
+@test "select_lessons ranks by keyword hits, newest first, and outputs whole entries" {
   TMPF=$(mktemp)
   FIX=$(mktemp)
   extract_func select_lessons "$TMPF"
-  lessons_fixture "$FIX"
-  run bash -c "source '$TMPF'; select_lessons '$FIX' 'browser|fixture' 80 | grep -cE '^[0-9]+:'"
+  rule_fixture > "$FIX"
+  run bash -c "source '$TMPF'; select_lessons '$FIX' 'rebase the build deploy'"
   assert_success
-  assert_output "1"
+  [ "$(printf '%s\n' "$output" | ids_of)" = "36 31 30" ]
+  assert_output --partial "❌: DO NOT build before the rebase."
   rm -f "$TMPF" "$FIX"
 }
 
-@test "select_lessons returns nothing when no keyword matches" {
+@test "select_lessons needs two keyword hits with one in the title" {
   TMPF=$(mktemp)
   FIX=$(mktemp)
   extract_func select_lessons "$TMPF"
-  lessons_fixture "$FIX"
-  run bash -c "source '$TMPF'; select_lessons '$FIX' 'zzznomatch' 80"
+  rule_fixture > "$FIX"
+  run bash -c "source '$TMPF'; select_lessons '$FIX' 'rebase the build'"
+  assert_success
+  [ "$(printf '%s\n' "$output" | ids_of)" = "36 31 30" ]
+  run bash -c "source '$TMPF'; select_lessons '$FIX' 'rebase'"
   assert_success
   assert_output ""
   rm -f "$TMPF" "$FIX"
 }
 
-@test "select_lessons is silent on a missing file or empty keywords" {
+@test "select_lessons matches whole tokens, not substrings" {
   TMPF=$(mktemp)
   FIX=$(mktemp)
   extract_func select_lessons "$TMPF"
-  lessons_fixture "$FIX"
-  run bash -c "source '$TMPF'; select_lessons /nonexistent.yml 'browser' 80"
+  rule_fixture > "$FIX"
+  run bash -c "source '$TMPF'; select_lessons '$FIX' 'the page scrolls'"
   assert_success
   assert_output ""
-  run bash -c "source '$TMPF'; select_lessons '$FIX' '' 80"
+  run bash -c "source '$TMPF'; select_lessons '$FIX' 'paginate the stream'"
+  assert_success
+  [ "$(printf '%s\n' "$output" | ids_of)" = "37" ]
+  rm -f "$TMPF" "$FIX"
+}
+
+@test "select_lessons drops a keyword present in more than a fifth of the entries" {
+  TMPF=$(mktemp)
+  FIX=$(mktemp)
+  extract_func select_lessons "$TMPF"
+  rule_fixture > "$FIX"
+  run bash -c "source '$TMPF'; select_lessons '$FIX' 'filler nothing'"
   assert_success
   assert_output ""
   rm -f "$TMPF" "$FIX"
+}
+
+@test "select_lessons keeps every keyword in a file with fewer than twenty entries" {
+  TMPF=$(mktemp)
+  FIX=$(mktemp)
+  extract_func select_lessons "$TMPF"
+  cat > "$FIX" <<'YAML'
+1:
+  title: Nothing to rebase
+  ✅: 'DO: nothing rebase.'
+  ❌: DO NOT nothing rebase.
+2:
+  title: Nothing to rebase
+  ✅: 'DO: nothing rebase.'
+  ❌: DO NOT nothing rebase.
+YAML
+  run bash -c "source '$TMPF'; select_lessons '$FIX' 'nothing rebase'"
+  assert_success
+  [ "$(printf '%s\n' "$output" | ids_of)" = "2 1" ]
+  rm -f "$TMPF" "$FIX"
+}
+
+@test "select_lessons ignores stop words and short tokens" {
+  TMPF=$(mktemp)
+  FIX=$(mktemp)
+  extract_func select_lessons "$TMPF"
+  rule_fixture > "$FIX"
+  run bash -c "source '$TMPF'; select_lessons '$FIX' 'should when also'"
+  assert_success
+  assert_output ""
+  run bash -c "source '$TMPF'; select_lessons '$FIX' 'abc rebase the build'"
+  assert_success
+  [ "$(printf '%s\n' "$output" | ids_of)" = "36 31 30" ]
+  rm -f "$TMPF" "$FIX"
+}
+
+@test "select_lessons never outputs a retired entry" {
+  TMPF=$(mktemp)
+  FIX=$(mktemp)
+  extract_func select_lessons "$TMPF"
+  rule_fixture > "$FIX"
+  run bash -c "source '$TMPF'; select_lessons '$FIX' 'retired rebase build'"
+  assert_success
+  [ "$(printf '%s\n' "$output" | ids_of)" = "36 31 30" ]
+  refute_output --partial "Retired enforced entry"
+  refute_output --partial "Retired pruned entry"
+  rm -f "$TMPF" "$FIX"
+}
+
+@test "select_lessons outputs at most five entries within the line budget, never cut" {
+  TMPF=$(mktemp)
+  FIX=$(mktemp)
+  extract_func select_lessons "$TMPF"
+  {
+    i=40
+    while [ "$i" -le 47 ]; do
+      printf '%s:\n  title: Rebase build %s\n  ✅: DO: rebase build %s.\n  ❌: DO NOT build rebase %s.\n' "$i" "$i" "$i" "$i"
+      i=$((i + 1))
+    done
+  } > "$FIX"
+  run bash -c "source '$TMPF'; select_lessons '$FIX' 'rebase build' 5 80"
+  assert_success
+  [ "$(printf '%s\n' "$output" | ids_of)" = "47 46 45 44 43" ]
+  run bash -c "source '$TMPF'; select_lessons '$FIX' 'rebase build' 5 18"
+  assert_success
+  [ "$(printf '%s\n' "$output" | ids_of)" = "47 46 45 44" ]
+  [ "$(printf '%s\n' "$output" | wc -l)" -eq 16 ]
+  run bash -c "source '$TMPF'; select_lessons '$FIX' 'rebase build' 5 3"
+  assert_success
+  assert_output ""
+  rm -f "$TMPF" "$FIX"
+}
+
+@test "select_lessons outputs nothing for a body with no keyword" {
+  TMPF=$(mktemp)
+  FIX=$(mktemp)
+  extract_func select_lessons "$TMPF"
+  rule_fixture > "$FIX"
+  run bash -c "source '$TMPF'; select_lessons '$FIX' 'Fix it now.'"
+  assert_success
+  assert_output ""
+  run bash -c "source '$TMPF'; select_lessons '$FIX' ''"
+  assert_success
+  assert_output ""
+  run bash -c "source '$TMPF'; select_lessons /nonexistent.yml 'rebase build'"
+  assert_success
+  assert_output ""
+  rm -f "$TMPF" "$FIX"
+}
+
+@test "select_lessons ignores an entry without a title" {
+  TMPF=$(mktemp)
+  FIX=$(mktemp)
+  extract_func select_lessons "$TMPF"
+  rule_fixture > "$FIX"
+  awk '
+    /^30:/ { p = 1; print; next }
+    p && /^[ \t]+title:/ { next }
+    p && /^31:/ { p = 0 }
+    { print }
+  ' "$FIX" > "$FIX.tmp"
+  mv "$FIX.tmp" "$FIX"
+  run bash -c "source '$TMPF'; select_lessons '$FIX' 'rebase the build'"
+  assert_success
+  [ "$(printf '%s\n' "$output" | ids_of)" = "36 31" ]
+  rm -f "$TMPF" "$FIX"
+}
+
+@test "select_lessons lower-cases the body" {
+  TMPF=$(mktemp)
+  FIX=$(mktemp)
+  extract_func select_lessons "$TMPF"
+  rule_fixture > "$FIX"
+  run bash -c "source '$TMPF'; select_lessons '$FIX' 'REBASE the Build!'"
+  assert_success
+  [ "$(printf '%s\n' "$output" | ids_of)" = "36 31 30" ]
+  rm -f "$TMPF" "$FIX"
+}
+
+@test "select_lessons never selects the sticky-header near misses" {
+  TMPF=$(mktemp)
+  FIX=$(mktemp)
+  extract_func select_lessons "$TMPF"
+  near_miss_fixture "$FIX"
+  run bash -c "source '$TMPF'; select_lessons '$FIX' 'The header on the homepage should be sticky when the user scrolls down the page'"
+  assert_success
+  assert_output ""
+  rm -f "$TMPF" "$FIX"
+}
+
+@test "select_lessons on the real LESSONS.yml outputs whole entries only" {
+  TMPF=$(mktemp)
+  extract_func select_lessons "$TMPF"
+  run bash -c "source '$TMPF'; select_lessons LESSONS.yml 'anchor log scraping patterns verdict greps'"
+  assert_success
+  [ -n "$(printf '%s\n' "$output" | ids_of)" ]
+  printf '%s\n' "$output" > "$TMPF.out"
+  run awk '
+    /^[0-9]+:/ {
+      if (seen && !has_title) bad = 1
+      seen++
+      has_title = 0
+      next
+    }
+    !seen { bad = 1; next }
+    /^[ \t]+title:/ { has_title = 1 }
+    END {
+      if (seen < 1 || !has_title) bad = 1
+      exit bad
+    }
+  ' "$TMPF.out"
+  assert_success
+  rm -f "$TMPF" "$TMPF.out"
+}
+
+@test "select_lessons handles a 40 000-character body" {
+  TMPF=$(mktemp)
+  FIX=$(mktemp)
+  BODY=$(mktemp)
+  extract_func select_lessons "$TMPF"
+  rule_fixture > "$FIX"
+  yes "lorem ipsum dolor sit amet consectetur" | head -c 40000 > "$BODY" || true
+  run timeout 5 bash -c "source '$TMPF'; select_lessons '$FIX' \"\$(cat '$BODY')\""
+  assert_success
+  rm -f "$TMPF" "$FIX" "$BODY"
 }
 
 @test "select_default_lessons returns the critical set when nothing matched" {
@@ -1787,17 +2066,6 @@ YAML
   assert_output --partial "title: The last one"
   # And nothing outside the critical set leaks in.
   refute_output --partial "Outside the critical set"
-  rm -f "$TMPF" "$FIX"
-}
-
-@test "select_lessons never outputs a retired entry" {
-  TMPF=$(mktemp)
-  FIX=$(mktemp)
-  extract_func select_lessons "$TMPF"
-  lessons_fixture "$FIX"
-  run bash -c "source '$TMPF'; select_lessons '$FIX' 'retired' 80"
-  assert_success
-  assert_output ""
   rm -f "$TMPF" "$FIX"
 }
 
