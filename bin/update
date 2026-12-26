@@ -838,7 +838,8 @@ publish_engine_sync() {
 # BOUCLE_UPDATE_MIN_INTERVAL seconds (default 3600; 0 removes the limit)
 # after the previous one. The last check time is the forge variable
 # BOUCLE_UPDATE_LAST_CHECK, so the limit survives an ephemeral runner. A
-# manual, local run — no CI job — is never limited (#374).
+# manual, local run — no CI job — is never limited (#374). The age of the last
+# check is left in BOUCLE_UPDATE_LAST_CHECK_AGE for the caller's log.
 # shellcheck disable=SC2120 # the time argument is optional: main() uses the current time, test/update-cadence.bats passes one
 update_check_is_limited() {
   local now="${1:-$(date +%s)}" interval="${BOUCLE_UPDATE_MIN_INTERVAL:-3600}" last
@@ -847,7 +848,8 @@ update_check_is_limited() {
   [ -z "${BOUCLE_JOB_ID:-${CI_JOB_ID:-}}" ] && return 1
   last=$(forge_ci_var_get BOUCLE_UPDATE_LAST_CHECK 2> /dev/null | tr -dc '0-9' || true)
   [ -n "$last" ] || return 1
-  [ $((now - last)) -lt "$interval" ]
+  BOUCLE_UPDATE_LAST_CHECK_AGE=$((now - last))
+  [ "$BOUCLE_UPDATE_LAST_CHECK_AGE" -lt "$interval" ]
 }
 
 # update_stamp_check [now_epoch] — record a check in BOUCLE_UPDATE_LAST_CHECK.
@@ -921,12 +923,11 @@ main() {
   # every job of every non-push pipeline, and the first job to see a new tip
   # pushed it at once — up to four engine-sync pushes in 41 minutes on a
   # consumer, each starting a full push pipeline of the consumer's own.
-  local interval last_check
+  local interval
   if update_check_is_limited; then
     interval="${BOUCLE_UPDATE_MIN_INTERVAL:-3600}"
     case "$interval" in '' | *[!0-9]*) interval=3600 ;; esac
-    last_check=$(forge_ci_var_get BOUCLE_UPDATE_LAST_CHECK 2> /dev/null | tr -dc '0-9' || true)
-    echo "[boucle] self-update check skipped: the last one was $(($(date +%s) - last_check))s ago, the interval is ${interval}s (BOUCLE_UPDATE_MIN_INTERVAL)"
+    echo "[boucle] self-update check skipped: the last one was ${BOUCLE_UPDATE_LAST_CHECK_AGE}s ago, the next check is in $((interval - BOUCLE_UPDATE_LAST_CHECK_AGE))s (BOUCLE_UPDATE_MIN_INTERVAL=${interval}s)"
     return 0
   fi
   [ "$dry_run" = "true" ] || update_stamp_check

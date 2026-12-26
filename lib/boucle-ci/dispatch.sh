@@ -307,6 +307,16 @@ dispatch_metrics_close_reconcile() {
   [ -n "$iid" ] || return 0
   type boucle_metrics_publish > /dev/null 2>&1 || return 0
   labels=$(forge_issue_labels_get "$iid" 2> /dev/null || echo "")
+  # An issue with no boucle label never entered the loop — an interactive
+  # issue, closed by a human or by the harness. The close webhook writes
+  # nothing for it (#375): each row is a git push, and the doctor's backstop
+  # (doctor_metrics_reconcile_closed) collects the close in a later sweep.
+  # An unreadable label list takes the same road: the backstop decides on a
+  # full list, so this path never publishes on a guess.
+  if [ -z "$labels" ]; then
+    echo "boucle: issue #$iid has an empty label list (no boucle label, or none readable) — no metrics row from the close webhook (the doctor's backstop collects it)"
+    return 0
+  fi
   if ! boucle_metrics_close_collectable "$labels"; then
     echo "boucle: issue #$iid is bookkeeping or still owned by an in-flight boucle state — no synthesized metrics row"
     return 0
@@ -413,6 +423,11 @@ boucle_ci_dispatch() {
   source "$BOUCLE_HOME/lib/boucle-ci/gates.sh"
   # Disable pipefail: grep in $(...) exits 1 on no-match, killing the script under set -eo pipefail. Without pipefail, the var is just empty (which we handle).
   set +o pipefail
+  # Errexit is the stage's contract, whatever mode the caller is in: a read
+  # that fails mid-route must stop the job, not let it route on an empty
+  # value and end as a green no-op. bin/boucle-ci disables errexit around
+  # this call to capture the exit status (#375).
+  set -e
   # Anti-accumulation: if dispatch exits 0 without writing .boucle-issue
   # (real work) AND without writing .boucle-noop (a legitimate no-op),
   # fail instead so downstream triage (needs: [dispatch] without optional)

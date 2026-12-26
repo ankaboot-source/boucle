@@ -1083,7 +1083,10 @@ extract_recheck_block() {
   assert_failure
 }
 
-@test "close path: a closed unlabelled issue gets a coverage row naming close_without_collected_run" {
+@test "close path: a closed unlabelled issue publishes nothing from the close webhook (#375)" {
+  # An issue with no boucle label never entered the loop. Each row is a git
+  # push, so the close webhook no longer writes one (#375): the doctor's
+  # backstop, doctor_metrics_reconcile_closed, collects the close later.
   origin="$BATS_TEST_TMPDIR/c229.git"
   work="$BATS_TEST_TMPDIR/c229"
   git init -q --bare "$origin"
@@ -1095,13 +1098,10 @@ extract_recheck_block() {
 
   run dispatch_metrics_close_reconcile 42
   assert_success
-  run git --git-dir="$origin" show "boucle/metrics:metrics.jsonl"
-  assert_success
-  assert_output --partial '"issue":"42"'
-  assert_output --partial '"terminal":"closed"'
-  assert_output --partial '"coverage":"no-data"'
-  assert_output --partial '"telemetry_gap":["no_health_data","close_without_collected_run"]'
-  assert_output --partial '"runs":null'
+  assert_output --partial "no boucle label"
+  assert_output --partial "doctor"
+  run bash -c "git --git-dir='$origin' rev-parse --verify boucle/metrics 2>&1 || echo ABSENT"
+  assert_output --partial "ABSENT"
   cd "$BATS_TEST_DIRNAME/.." || true
 }
 

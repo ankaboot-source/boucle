@@ -40,7 +40,32 @@ fi
 # `cmd-*` are human commands, not loop runs. Fail-open by contract — the helper
 # never fails and is never the reason a stage does not start.
 case "$STAGE" in
-  dispatch | triage | worker | reviewer | e2e | merger | post-merge | catchup | automerge | doctor | doctor-opportunistic | retro)
+  dispatch)
+    # The intake job is a no-op most of the time — on a consumer, 496 of
+    # 505 webhook pipelines produced no work (#375). Its heartbeat said
+    # nothing about the loop and cost a git push to the metrics branch each
+    # time, three failed attempts on some runners. The stage runs first; a
+    # dispatch that wrote the work marker `.boucle-issue` heartbeats
+    # afterwards, one that found nothing to do writes nothing.
+    #
+    # The stage runs in a subshell: a legitimate no-op ends the stage with
+    # `exit 0` (dispatch_noop), which must not end the script before the
+    # marker is read. Errexit stays on inside, as the stage expects.
+    if [ "${BOUCLE_JOB_ID:-0}" != "0" ]; then
+      set +e
+      (
+        set -e
+        "$FUNC" "$@"
+      )
+      _boucle_dispatch_rc=$?
+      set -e
+      if [ -f .boucle-issue ]; then
+        boucle_metrics_heartbeat "$STAGE" || true
+      fi
+      exit "$_boucle_dispatch_rc"
+    fi
+    ;;
+  triage | worker | reviewer | e2e | merger | post-merge | catchup | automerge | doctor | doctor-opportunistic | retro)
     # A local `bin/boucle-ci <stage>` has no CI job id and MUST NOT push to
     # the consumer's metrics branch; BOUCLE_JOB_ID is 0 outside CI.
     if [ "${BOUCLE_JOB_ID:-0}" != "0" ]; then

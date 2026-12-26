@@ -242,9 +242,12 @@ forge_reaction_canonical() {
 # forge_issue_labels_get <iid>
 #   Fetch issue labels as a comma-separated string on stdout.
 #
-# forge_issue_labels_set <iid> <labels_csv>
+# forge_issue_labels_set <iid> <labels_csv> [assignee]
 #   Set issue labels (replaces all labels). Idempotent: skip if all
 #   labels already present. Returns 0 on success (or no-op).
+#   With [assignee], the issue is also assigned to that user. The label
+#   short-circuit never drops the assignment (#375): GitLab sends both in
+#   one request, GitHub assigns after the label write.
 #
 # forge_issue_assign <iid> <user_id>
 #   Assign an issue to a user. Returns 0 on success.

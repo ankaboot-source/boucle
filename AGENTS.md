@@ -195,15 +195,18 @@ boucle workflow adapted for interactive execution:
    debt the doctor cannot see — the forge issue list stays truthful, or
    the loop re-triages finished work forever.
 
-Closing the issue is also the measurement seam: the `issues: closed` dispatch
-path appends exactly one `boucle/metrics` row for it (`coverage:no-data`,
-`telemetry_gap` naming `close_without_collected_run` when no run was
-collected). A harness contributes nothing to metrics by itself and MUST NOT
-publish a row manually. That row makes the close visible; it is not a
-delivery. The retro digest counts a closed issue as a delivery only when the
-loop brought it to a terminal state (`boucle:done` or `boucle:human`), so an
-interactive close is never read as missing evidence — see
-[LOOP.md](LOOP.md) §Auto-improvement — the retro.
+Closing the issue is also the measurement seam: for an issue that carries a
+`boucle:` label, the `issues: closed` dispatch path appends exactly one
+`boucle/metrics` row for it (`coverage:no-data`, `telemetry_gap` naming
+`close_without_collected_run` when no run was collected). An issue without
+any `boucle:` label — an interactive issue — is not written from the close
+webhook; the doctor's backstop collects the close in a later sweep. A
+harness contributes nothing to metrics by itself and MUST NOT publish a row
+manually. That row makes the close visible; it is not a delivery. The retro
+digest counts a closed issue as a delivery only when the loop brought it to a
+terminal state (`boucle:done` or `boucle:human`), so an interactive close is
+never read as missing evidence — see [LOOP.md](LOOP.md) §Auto-improvement —
+the retro.
 
 ### FORBIDDEN for interactive agents
 
