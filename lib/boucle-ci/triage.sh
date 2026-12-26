@@ -319,16 +319,16 @@ PROFILE_APP_EOF
           echo "[boucle:profile] detected infra with an auto/absent profile — posting determination"
           PROFILE_EVIDENCE_MD=$(boucle_profile_evidence_md "$PROFILE_EVIDENCE")
           PROFILE_MSG=$(boucle_profile_det_body "$PROFILE_EVIDENCE_MD")
-          # GitHub fail-open (documented deviation): the workflow maps the
-          # preset variables but NOT BOUCLE_PROFILE itself, so a repo-variable
-          # write for it alone is inert. Print the exact commands instead.
+          # GitHub: the preset is written as repo Variables, best effort — the
+          # token may lack the variables scope. Print the exact commands as a
+          # fallback.
           if [ "${BOUCLE_FORGE:-}" = "github" ]; then
             PROFILE_MSG="${PROFILE_MSG}
 
 ### GitHub: make the profile explicit
 
-The workflow maps the preset variables, but \`BOUCLE_PROFILE\` is not mapped
-in its \`env:\` block. After confirming, run:
+Boucle writes these repository variables on confirmation. If its token cannot
+write variables, run:
 
 \`\`\`bash
 gh variable set BOUCLE_PROFILE --body infra

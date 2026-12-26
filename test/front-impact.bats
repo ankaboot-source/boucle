@@ -32,6 +32,8 @@ setup() {
   git -C "$REPO/work" remote add origin "$REPO/origin.git"
   git -C "$REPO/work" push -q -u origin main
 
+  # No ambient forge identity: the CLI tests must never reach a real project.
+  unset BOUCLE_HOME BOUCLE_FORGE BOUCLE_FORGE_HOST BOUCLE_PROJECT_ID BOUCLE_PROJECT_PATH BOUCLE_TOKEN
   unset BOUCLE_PROFILE BOUCLE_FRONT_PATHS BOUCLE_NONFRONT_PATHS BOUCLE_DEFAULT_BRANCH
   unset BOUCLE_FRONT_IMPACT BOUCLE_FRONT_IMPACT_REASON BOUCLE_FRONT_IMPACT_FILES
   forge_issue_get() { :; } # keep forge_init from sourcing a real backend
@@ -252,9 +254,9 @@ gate() {
 
 @test "glob: * stays inside one path segment" {
   boucle_glob_match README.md '*.md'
-  ! boucle_glob_match docs/README.md '*.md'
+  run ! boucle_glob_match docs/README.md '*.md'
   boucle_glob_match src/pages/index.astro 'src/pages/*.astro'
-  ! boucle_glob_match src/pages/blog/index.astro 'src/pages/*.astro'
+  run ! boucle_glob_match src/pages/blog/index.astro 'src/pages/*.astro'
 }
 
 @test "glob: ** crosses path segments" {
@@ -262,13 +264,13 @@ gate() {
   boucle_glob_match src/lib/a.test.tsx '**/*.test.*'
   boucle_glob_match src/a.ts 'src/**'
   boucle_glob_match src/x/y.ts 'src/**'
-  ! boucle_glob_match srcx/a.ts 'src/**'
+  run ! boucle_glob_match srcx/a.ts 'src/**'
 }
 
 @test "glob: a/**/b matches a/b and a/x/b" {
   boucle_glob_match a/b 'a/**/b'
   boucle_glob_match a/x/y/b 'a/**/b'
-  ! boucle_glob_match ab 'a/**/b'
+  run ! boucle_glob_match ab 'a/**/b'
 }
 
 @test "glob: ** alone matches every path" {
@@ -278,14 +280,20 @@ gate() {
 
 @test "glob: ? is one character inside a segment" {
   boucle_glob_match sa.mjs 's?.mjs'
-  ! boucle_glob_match sb/c.mjs 's?.mjs'
+  run ! boucle_glob_match sb/c.mjs 's?.mjs'
+}
+
+@test "glob: ? is one character even when it takes several bytes" {
+  boucle_glob_match café.md 'caf?.md'
+  run ! boucle_glob_match caféé.md 'caf?.md'
+  run ! boucle_glob_match caf.md 'caf?.md'
 }
 
 @test "glob: regex metacharacters in a path are literal" {
   boucle_glob_match v1.2.md 'v1.2.md'
-  ! boucle_glob_match v1x2.md 'v1.2.md'
+  run ! boucle_glob_match v1x2.md 'v1.2.md'
   boucle_glob_match a+b.md 'a+b.md'
-  ! boucle_glob_match a-b.md 'a+b.md'
+  run ! boucle_glob_match a-b.md 'a+b.md'
 }
 
 # ── Built-in non-front defaults ────────────────────────────────────────
@@ -310,6 +318,35 @@ gate() {
 
 @test "built-in defaults: docs/** is not non-front by default" {
   commit_change docs/guide.md
+  gate
+  [ "$RC" -eq 0 ]
+  [ "$BOUCLE_FRONT_IMPACT" = undetermined ]
+}
+
+@test "built-in defaults: a component story is not non-front (Storybook builds from it)" {
+  commit_change src/components/Button.stories.tsx
+  gate
+  [ "$RC" -eq 0 ]
+  [ "$BOUCLE_FRONT_IMPACT" = undetermined ]
+}
+
+@test "built-in defaults: root Markdown is a page for the generators that read the repository root" {
+  for cfg in _config.yml _config.yaml _config.toml .eleventy.js eleventy.config.js eleventy.config.mjs \
+    eleventy.config.cjs eleventy.config.ts .vitepress/config.mts _quarto.yml; do
+    git checkout -q -B probe main
+    commit_change "$cfg"
+    git push -qf origin HEAD:main
+    commit_change about.md
+    gate
+    [ "$BOUCLE_FRONT_IMPACT" = undetermined ] || fail "$cfg: about.md judged $BOUCLE_FRONT_IMPACT"
+    [ "$RC" -eq 0 ]
+  done
+}
+
+@test "built-in defaults: Eleventy without a config file is recognized from package.json" {
+  commit_change package.json '{"devDependencies":{"@11ty/eleventy":"^3.0.0"}}'
+  git push -q origin HEAD:main
+  commit_change about.md
   gate
   [ "$RC" -eq 0 ]
   [ "$BOUCLE_FRONT_IMPACT" = undetermined ]
@@ -514,12 +551,12 @@ source_worker() {
 
 @test "boucle_review_is_diff: a preview URL is graded against the site" {
   BOUCLE_REVIEW_MODE=preview BOUCLE_DEPLOY_PROVIDER=
-  ! boucle_review_is_diff "https://abc.pages.dev" "Preview: https://abc.pages.dev"
+  run ! boucle_review_is_diff "https://abc.pages.dev" "Preview: https://abc.pages.dev"
 }
 
 @test "boucle_review_is_diff: screenshot mode without the marker is graded against the screenshots" {
   BOUCLE_REVIEW_MODE=preview BOUCLE_DEPLOY_PROVIDER=gitlab-pages
-  ! boucle_review_is_diff "" "### Screenshots (screenshot review mode)"
+  run ! boucle_review_is_diff "" "### Screenshots (screenshot review mode)"
 }
 
 @test "boucle_review_is_diff: the marker the worker writes turns screenshot mode into a diff review" {
@@ -533,8 +570,8 @@ source_worker() {
 
 @test "boucle_review_is_diff: a marker of another result or version is not the worker's none" {
   BOUCLE_REVIEW_MODE=preview BOUCLE_DEPLOY_PROVIDER=gitlab-pages
-  ! boucle_review_is_diff "" "<!-- boucle:front-impact v=1 result=yes -->"
-  ! boucle_review_is_diff "" "<!-- boucle:front-impact v=2 result=none -->"
+  run ! boucle_review_is_diff "" "<!-- boucle:front-impact v=1 result=yes -->"
+  run ! boucle_review_is_diff "" "<!-- boucle:front-impact v=2 result=none -->"
 }
 
 @test "reviewer stage: the review mode follows boucle_review_is_diff over the preview URL and the MR description" {
@@ -544,11 +581,18 @@ source_worker() {
   [ "$output" = 0 ]
 }
 
-@test "reviewer stage: the MR description is read once and exported as the flag the prompt builder reads" {
-  run grep -cE "MR_DESCRIPTION=.*jq -r '\.description // empty'" "$ROOT/lib/boucle-ci/reviewer.sh"
-  [ "$output" = 1 ]
-  run grep -cF 'export BOUCLE_FRONT_IMPACT_NONE=1' "$ROOT/lib/boucle-ci/reviewer.sh"
-  [ "$output" = 1 ]
+@test "boucle_mr_has_no_front_impact: true only for the worker's marker" {
+  boucle_mr_has_no_front_impact "text
+Preview: none — x. <!-- boucle:front-impact v=1 result=none -->
+more"
+  run ! boucle_mr_has_no_front_impact "Preview: none — x."
+  run ! boucle_mr_has_no_front_impact ""
+}
+
+@test "reviewer stage: the prompt flag follows boucle_mr_has_no_front_impact" {
+  run grep -A1 -F 'if boucle_mr_has_no_front_impact "$MR_DESCRIPTION"; then' "$ROOT/lib/boucle-ci/reviewer.sh"
+  assert_success
+  assert_output --partial 'export BOUCLE_FRONT_IMPACT_NONE=1'
 }
 
 # ── CLI: bin/boucle front-impact ─────────────────────────────────────────
@@ -652,4 +696,53 @@ cli() {
   run "$ROOT/bin/boucle" help
   assert_success
   assert_output --partial "front-impact [branch]"
+}
+
+@test "front-impact: the root shim applies from a subdirectory" {
+  printf 'variables:\n  BOUCLE_FRONT_PATHS: "*.md"\n' > .gitlab-ci.yml
+  commit_change about.md
+  run bash -c 'cd "$1/work/src" && "$2/bin/boucle" front-impact' _ "$REPO" "$ROOT"
+  [ "$status" -eq 0 ]
+  assert_output --partial "front-impact: yes"
+}
+
+@test "front-impact: a # inside a quoted shim value is part of the value" {
+  printf 'variables:\n  BOUCLE_NONFRONT_PATHS: "a #b scripts/**" # comment\n' > .gitlab-ci.yml
+  commit_change scripts/notify.mjs
+  run cli
+  [ "$status" -eq 1 ]
+}
+
+@test "front-impact: a shim value it cannot read keeps the preview" {
+  for value in '>-\n    *.md' '|\n    *.md' '\n    value: "*.md"' '"$SOME_PATHS"' '&anchor "*.md"'; do
+    git checkout -q -B probe origin/main
+    printf "variables:\n  BOUCLE_FRONT_PATHS: $value\n" > .gitlab-ci.yml
+    commit_change about.md
+    run cli
+    [ "$status" -eq 0 ] || fail "exit $status for: $value"
+    assert_output --partial "front-impact: undetermined"
+    assert_output --partial "BOUCLE_FRONT_PATHS in .gitlab-ci.yml"
+  done
+}
+
+@test "front-impact: an empty shim value is an unset one" {
+  printf 'variables:\n  BOUCLE_FRONT_PATHS: ""\n  BOUCLE_NONFRONT_PATHS:\n  OTHER: x\n' > .gitlab-ci.yml
+  commit_change README.md
+  run cli
+  [ "$status" -eq 1 ]
+}
+
+@test "front-impact: --help prints the usage, an unknown option fails" {
+  run cli --help
+  assert_success
+  assert_output --partial "USAGE"
+  run cli --nope
+  [ "$status" -eq 2 ]
+}
+
+@test "GitHub workflow: every input of the rule reaches the worker" {
+  for v in BOUCLE_PROFILE BOUCLE_FRONT_PATHS BOUCLE_NONFRONT_PATHS; do
+    run grep -cF "  $v: \${{ vars.$v || '' }}" "$ROOT/.github/workflows/boucle.yml"
+    [ "$output" = 1 ] || fail "$v is not mapped"
+  done
 }

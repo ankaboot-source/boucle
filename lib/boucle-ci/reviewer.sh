@@ -606,13 +606,12 @@ boucle_ci_reviewer() {
   # screenshot mode only that marker tells a capture skipped on purpose
   # from a missing one, so pass it on: the prompt builder (bin/jc) then
   # asks for a diff review.
-  case "$MR_DESCRIPTION" in
-    *"$BOUCLE_FRONT_IMPACT_NONE_MARKER"*)
-      export BOUCLE_FRONT_IMPACT_NONE=1
-      echo "[boucle] No preview for this MR — the change has no front impact (boucle:front-impact marker): diff review"
-      ;;
-    *) unset BOUCLE_FRONT_IMPACT_NONE ;;
-  esac
+  if boucle_mr_has_no_front_impact "$MR_DESCRIPTION"; then
+    export BOUCLE_FRONT_IMPACT_NONE=1
+    echo "[boucle] No preview for this MR — the change has no front impact (boucle:front-impact marker): diff review"
+  else
+    unset BOUCLE_FRONT_IMPACT_NONE
+  fi
 
   # ── Functional navigation checks (BOUCLE_REVIEW_COMMAND) ─────────
   # The reviewer-side analog of BOUCLE_E2E_COMMAND: a consumer-supplied

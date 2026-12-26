@@ -250,6 +250,16 @@ extract_agent_resolution() { # $1 = outfile, $2 = engine dir, $3 = end regex
   rm -f "$TMPF"
 }
 
+@test "build_prompt: screenshot mode without the no-front-impact flag stays a screenshot review" {
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=7; BOUCLE_FORGE=gitlab; BOUCLE_REVIEW_MODE=screenshot; source '$TMPF'; build_prompt reviewer"
+  assert_success
+  assert_output --partial "SCREENSHOT review mode"
+  refute_output --partial "NO preview URL is available"
+  rm -f "$TMPF"
+}
+
 @test "build_prompt: reviewer prompt requires verifying each human amendment is addressed" {
   TMPF=$(mktemp)
   extract_prompt_funcs "$TMPF"
