@@ -535,6 +535,14 @@ PR's source branch via `forge_mr_get` (it is not in the payload). Without
 this, the PR's (empty) labels would trip the dispatch ABORT gate and human PR
 feedback could never re-trigger the worker.
 
+A note on the MR of a **closed issue** is a no-op: the closed-issue guard
+runs before the approval gate and any label write, so the dispatch neither
+relabels the closed issue nor chains the worker/merger (the worker refuses to
+run on a closed issue). It posts one explanatory note on the MR telling the
+human to reopen the issue to resume work. Without this guard a human comment
+on a closed issue's MR relabelled it to `boucle:todo` and chained a no-op
+worker, leaving the human with silence (observed on a consumer, 2026-12).
+
 ### 4.6b Comment on the issue at `boucle:review` / `boucle:approval` — worker re-run
 
 A human note on the **issue** (not the MR) while it sits at `boucle:review`
@@ -551,8 +559,10 @@ Consumer #432: both signals were silent no-ops before this branch existed.
 
 Any webhook (note/emoji/update) on a **closed issue** is a no-op
 (dispatch.sh:385-411) — EXCEPT bot assignment, which is the explicit
-"reopen and resume" signal (dispatch.sh:404-412). A local harness MUST NOT
-re-trigger a closed issue by any other means. (LESSONS.yml lesson #44.)
+"reopen and resume" signal (dispatch.sh:404-412). This covers **MR notes**
+too (§4.6): a human comment on the MR of a closed issue neither relabels it
+nor chains a role. A local harness MUST NOT re-trigger a closed issue by any
+other means. (LESSONS.yml lesson #44.)
 
 ### 4.8 Anti-loop filters (apply to ALL events)
 
@@ -745,7 +755,7 @@ vars are absent — see §Forge auth below.
 | `bin/boucle pause <iid>` | Human takes over. Sets `boucle:human`, saves previous state, posts a comment. |
 | `bin/boucle resume <iid>` | Loop resumes. If the worker branch (`boucle/<iid>-<slug>`) has commits ahead → `boucle:review` (reviewer + merger). Otherwise restores the previous label. |
 | `bin/boucle restart <iid>` | Loop takes the issue from scratch (`boucle:todo`). Does not restore previous state. |
-| `bin/boucle done <iid>` | Interactive-mode housekeeping. Closes an issue that carries **no** `boucle:*` label (the harness owns it) once its work has landed: posts one stamped evidence note, deletes the `boucle/<iid>*` branches, closes the issue and reads the state back, then cascades (parent close, dependent unblock). Refuses an issue the loop owns, and refuses to close without evidence of landed work (a merged MR on a `boucle/<iid>`-prefixed branch, or a commit on the default branch whose subject carries `(#<iid>)`). Idempotent on an already-closed issue. |
+| `bin/boucle done <iid>` | Interactive-mode housekeeping. Closes an issue that carries **no** `boucle:*` label and is not bot-assigned (the harness owns it) once its work has landed: posts one stamped evidence note, deletes only the `boucle/<iid>` / `boucle/<iid>-*` branches, closes the issue and reads the state back, then cascades (parent close, dependent unblock). Refuses an issue the loop owns, and refuses to close without evidence of landed work (a merged MR on a `boucle/<iid>`-prefixed branch, or a commit on the default branch whose subject carries `(#<iid>)`). Idempotent on an already-closed issue. Shared primitive: dispatch calls it on the MR merge webhook for unowned issues, and the doctor's unlabelled scan calls it as a backstop (#357). |
 
 ### Posting comments
 
@@ -858,10 +868,14 @@ boucle restart <iid>  # if starting from scratch
    in English).
 8. **Close an interactive-mode issue with `boucle done <iid>`** — never
    with a raw forge call, and never "later". An issue without a
-   `boucle:*` label is outside the loop: catchup skips it and the doctor
-   does not scan it, so no e2e verdict and no sweep will ever close it.
-   `done` refuses to close without evidence that the work landed, so a
-   failing run means the work is not merged — fix that, do not bypass it.
+   `boucle:*` label is outside the loop: catchup skips it and the
+   doctor's label-driven recovery never sees it. The engine closes it
+   automatically when its `boucle/<iid>*` MR merges (dispatch, same
+   evidence gate, no loop chain) and the doctor's unlabelled scan
+   backstops a missed webhook; the harness still runs `done` when it can
+   observe the merge. `done` refuses to close without evidence that the
+   work landed, so a failing run means the work is not merged — fix that,
+   do not bypass it.
 
 ---
 

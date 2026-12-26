@@ -242,9 +242,12 @@ forge_reaction_canonical() {
 # forge_issue_labels_get <iid>
 #   Fetch issue labels as a comma-separated string on stdout.
 #
-# forge_issue_labels_set <iid> <labels_csv>
+# forge_issue_labels_set <iid> <labels_csv> [assignee]
 #   Set issue labels (replaces all labels). Idempotent: skip if all
 #   labels already present. Returns 0 on success (or no-op).
+#   With [assignee], the issue is also assigned to that user. The label
+#   short-circuit never drops the assignment (#375): GitLab sends both in
+#   one request, GitHub assigns after the label write.
 #
 # forge_issue_assign <iid> <user_id>
 #   Assign an issue to a user. Returns 0 on success.
@@ -350,6 +353,22 @@ forge_reaction_canonical() {
 #   Extra variables passed as var=value pairs.
 #   (GitLab: trigger/pipeline API with BOUCLE_TRIGGER_TOKEN;
 #   GitHub: gh workflow run or workflow_dispatch API.)
+#
+# forge_triage_handoff <issue_iid>
+#   Hand an issue from the webhook router to the triage stage.
+#   (GitLab: triggers the triage role pipeline — a webhook pipeline holds
+#   dispatch only (#371); GitHub: no-op, the workflow's dispatch job hands
+#   the issue to its in-run triage job through the `issue-iid` output.)
+#
+# forge_intake_counts <since_iso>
+#   Count the loop's pipelines created since <since_iso> (RFC 3339):
+#   `dispatch` jobs, one per webhook event, and role jobs, one per role
+#   pipeline. Prints `webhook=<n> role=<m> total=<k> complete=<0|1>` on
+#   stdout. complete=0: the listing stopped before covering the window, so
+#   the counts are lower bounds. Prints nothing when the forge cannot count;
+#   callers MUST read empty as "unknown", never as zero.
+#   (GitLab: /projects/:id/jobs, newest first, bounded page count;
+#   GitHub: not implemented.)
 #
 # forge_pipeline_list_active <issue_iid>
 #   List active pipelines/workflow runs for an issue. "Active" covers

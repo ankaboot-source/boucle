@@ -19,7 +19,12 @@ human in the loop at decision points (spec validation, MR approval).
 ## Cadence
 
 - **Trigger:** webhook (primary); jobs chain to the next role via the trigger
-  token.
+  token. A webhook pipeline on GitLab is intake only: it holds the `dispatch`
+  job and nothing else. When `dispatch` routes an issue to triage, it
+  requests a `triage` role pipeline (`forge_triage_handoff`, #371), so an
+  event that produces no work costs one job. On GitHub the workflow runs
+  `triage` in the same run as `dispatch` and skips it when `dispatch` found
+  nothing to triage.
 
 ## Human gates
 
@@ -555,7 +560,9 @@ the engine's CI footprint pollutes pipelines it does not own:
       10 minutes (144×/day). A consumer job gated on a bare
       `$CI_PIPELINE_SOURCE == "schedule"` would run on every one of those
       firings — gate each such job on its own variable
-      (`$MY_JOB == "true"`), never on the bare source (LESSONS #107/#125).
+      (`$MY_JOB == "true"`), never on the bare source (LESSONS #107/#125). The reverse also
+      holds: without `BOUCLE_DOCTOR_STRICT_SCHEDULE=true` the doctor job runs
+      in each of those schedules too.
 - [ ] **Disable the engine self-update.** `BOUCLE_UPDATE_DISABLE=true` stops
       `bin/update` from running on every non-push pipeline of the default
       branch, so no `chore(boucle):` bot commit can land on a protected infra
@@ -647,14 +654,26 @@ comment warns about this; a confirmed infra profile SHOULD run
 
 #### Doctor cron (`BOUCLE_DOCTOR_CRON`)
 
-The doctor runs on a forge **schedule**, not in this YAML — create it in
-Settings → CI/CD → Schedules (GitLab) or `on.schedule` (GitHub). The default
-cadence is `*/10 * * * *` (every 10 minutes). On a schedule-noise-sensitive
-repo set a slower cron; `BOUCLE_DOCTOR_CRON` (default `*/10 * * * *`) is the
-value `bin/setup --profile infra` prints and the operator MUST recreate in the
-schedule — the engine cannot read a schedule's cron expression. A consumer
-that already runs an operational schedule MAY reuse it: the doctor is
-fingerprint-optimized and skips a sweep when the board has not moved.
+The doctor runs on a forge **schedule**, not in this YAML. On GitLab,
+`bin/setup` creates that schedule (description `boucle doctor — orphan
+recovery`, cron `--doctor-cron`, default `BOUCLE_DOCTOR_CRON` = `*/10 * * * *`,
+UTC) and marks it with the pipeline variable `BOUCLE_DOCTOR_SCHEDULE=true`;
+re-running it adopts an existing schedule with that description instead of
+creating a second one. On GitHub the operator creates the `on.schedule`
+trigger. On a schedule-noise-sensitive repo set a slower cron — the engine
+cannot read a schedule's cron expression. A consumer that already runs an
+operational schedule MAY reuse it: the doctor is fingerprint-optimized and
+skips a sweep when the board has not moved.
+
+**By default the doctor job runs in every `schedule` pipeline of the
+project**, including the consumer's own schedules: a consumer with 15
+unrelated schedules spent 31 % of its doctor runs on them. To reserve the
+doctor to its own schedule, set the project variable
+`BOUCLE_DOCTOR_STRICT_SCHEDULE=true`: a schedule pipeline then runs the doctor
+only when it carries `BOUCLE_DOCTOR_SCHEDULE=true`. The strict mode is never
+turned on by the engine — `bin/doctor` reports a strict mode with no marked
+schedule (the doctor would never run) and, while the mode is off, the other
+active schedules that also run the doctor.
 
 **The doctor does not depend on your stage layout.** Its declaration carries
 `needs: []`, so it is a DAG root and MUST start as soon as a schedule pipeline
@@ -683,7 +702,7 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_DND_TZ` | `UTC` | Quiet-hours timezone (IANA name, e.g. `Europe/Paris`); seeded by `bin/setup` from the machine's timezone. |
 | `BOUCLE_DND_EXCLUDE_DAYS` | *(empty)* | Comma-separated weekday names never in DND (e.g. `Fri,Sat`). |
 | `BOUCLE_EXPERIMENT` | `off` | Skill-effectiveness randomisation. `on` assigns each issue to `full` / `lessons` / `none` by a hash of its id, so `bin/skills-stats --experiment` can be read causally. **Opt-in**: two arms out of three ship a deliberately degraded prompt and cost real iterations. Off = every issue gets the full prompt (current behaviour), and the arm is still recorded. |
-| `BOUCLE_METRICS_ENABLED` | `true` | Publish one measurement row per issue to the metrics branch at the terminal transition, plus one `event=heartbeat` liveness row per loop run. **On by default, opt-out**: only `false` / `0` / `no` / `off` (any case) disable it; any other value leaves it on, so a well-meant `=1` cannot silently switch it off. Disabling is logged, never silent. Scope is the branch write alone — `health.jsonl` keeps being written locally either way, because `bin/health` and the escalation diagnostic depend on it. |
+| `BOUCLE_METRICS_ENABLED` | `true` | Publish one measurement row per issue to the metrics branch at the terminal transition, plus one `event=heartbeat` liveness row per loop run — except for a `dispatch` that no-ops, which runs first and heartbeats only when it produced work (#375). **On by default, opt-out**: only `false` / `0` / `no` / `off` (any case) disable it; any other value leaves it on, so a well-meant `=1` cannot silently switch it off. Disabling is logged, never silent. Scope is the branch write alone — `health.jsonl` keeps being written locally either way, because `bin/health` and the escalation diagnostic depend on it. |
 | `BOUCLE_METRICS_BRANCH` | `boucle/metrics` | Orphan branch holding the append-only measurement log. Shares no history with the consumer's code. |
 | `BOUCLE_METRICS_FILE` | `metrics.jsonl` | File on that branch: one JSON object per issue, plus `event=heartbeat` liveness rows with no issue data. |
 | `BOUCLE_METRICS_RAW_DIR` | `raw` | Directory on that branch holding `<issue>.jsonl` — the raw per-run health lines the summary row is computed from, pushed as they are written so they outlive the ephemeral job that produced them. ALWAYS compute a terminal summary row from the UNION of this durable log and the job-local `health.jsonl`, counting exact-duplicate lines once. A terminal job that runs without the state cache MUST NOT publish a `runs=0` row for a run this log proves happened. |
@@ -728,6 +747,11 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_DOCTOR_ON_DISPATCH` | `auto` | Run the doctor sweep at the end of `dispatch`, so recovery rides the webhooks that arrive instead of a schedule that mostly does not. `auto` = on for GitHub, off for GitLab; `true`/`false` force. Measured on the engine's own GitHub workflow over 20 days: `*/10 * * * *` asks for 144 firings a day and GitHub delivers 9.3 (6.5%), median gap 54 min, p90 4.5 h, worst 5.7 days — and the delivered minutes are flat across all six `/10` buckets, so the firings are dropped, not delayed. `auto` stays off on GitLab because there is no equivalent measurement in hand. The schedule remains as the backstop. |
 | `BOUCLE_DOCTOR_ON_DISPATCH_INTERVAL` | `600` | Minimum seconds between two opportunistic sweeps. Stamped in the `BOUCLE_DOCTOR_LAST_SWEEP` forge variable rather than `$BOUCLE_STATE_CACHE`, which is `$HOME` on a GitHub-hosted runner and therefore ephemeral — a rate limit that never persists is not a rate limit. A non-numeric value falls back to the default rather than disabling the limit. |
 | `BOUCLE_DOCTOR_CRON` | `*/10 * * * *` | Recommended doctor-schedule cadence. The doctor runs on a forge schedule (GitLab Schedules / GitHub `on.schedule`), not in this YAML, so the engine cannot read this value at runtime — it is the cadence `bin/setup --profile infra` prints and the operator recreates in the schedule. Use a slower cron on schedule-noise-sensitive infra repos (the sweep is fingerprint-optimized). See §Non-site consumer (infra). |
+| `BOUCLE_DOCTOR_STRICT_SCHEDULE` | *(unset)* | When `true`, the `doctor` job runs only in schedule pipelines that carry `BOUCLE_DOCTOR_SCHEDULE=true`. Unset: every schedule pipeline runs the doctor. Opt-in; `bin/setup` never sets it. See §Doctor cron (`BOUCLE_DOCTOR_CRON`). |
+| `BOUCLE_DOCTOR_SCHEDULE` | *(schedule variable)* | Pipeline variable of the doctor's own schedule on GitLab, set to `true` by `bin/setup`. Read by the strict mode above; it is not a project variable. |
+| `BOUCLE_INTAKE_REFRESH` | `3600` | Minimum seconds between two computations of the 24 h intake summary (webhook events and role pipelines). Stored in `BOUCLE_INTAKE_SUMMARY`; shown on the status board. A non-numeric value falls back to the default. See §Intake noise. |
+| `BOUCLE_INTAKE_SUMMARY` | *(auto-managed)* | `<epoch>\|webhook=<n> role=<m> total=<k> complete=<0\|1>`, written by the doctor and read by the status board. Do not set by hand. |
+| `BOUCLE_INTAKE_MAX_PAGES` | `20` | Upper bound on the pages of 100 jobs the GitLab intake count reads. Past it the summary reports lower bounds (`complete=0`). |
 | `BOUCLE_MAX_ITERATIONS` | `5` | Max worker re-runs per issue before escalation. |
 | `BOUCLE_MAX_DIFF_LINES` | `0` | Mechanical diff-size limit (#345): max changed lines (additions + deletions) allowed on a worker branch before deploy/MR/review. `0` = disabled (no git/forge call, behaviour strictly unchanged). Over the limit the reviewer is NOT invoked: a machine note is posted and the issue is routed back to triage to split the spec (branch commits preserved). A per-issue human reply `limit: <n>` or `limit: off` overrides it. See §Diff-size limit. |
 | `BOUCLE_MAX_DIFF_EXCLUDE` | lockfiles + generated | Comma-separated globs excluded from the diff-size count (matched against the relative path or basename). Empty = `package-lock.json,yarn.lock,pnpm-lock.yaml,*.min.js,*.lock`; `none`/`off` = exclude nothing. See §Diff-size limit. |
@@ -750,6 +774,9 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_DOCTOR_BACKSTOP` | `21600` | Seconds after which a full sweep runs regardless of the fingerprint (6 h). |
 | `BOUCLE_STALENESS_IDLE_FACTOR` | `3` | Multiplier applied to `BOUCLE_STALENESS_THRESHOLD` when nothing is in flight. |
 | `BOUCLE_UPDATE_MODE` | `release` | Update mode: `release` (pinned engine release) or `dev` (tracking branch). |
+| `BOUCLE_UPDATE_MIN_INTERVAL` | `3600` | Minimum seconds between two self-update checks in CI. The last check time is the forge variable `BOUCLE_UPDATE_LAST_CHECK`, so the limit survives an ephemeral runner. `0` removes the limit; a non-numeric value falls back to the default. A manual, local `bin/update` is never limited. |
+| `BOUCLE_UPDATE_SETTLE` | `1800` | In `dev` mode, the minimum age of an upstream commit before the engine applies it, so a moving branch is not chased push by push. `0` applies a new tip at once. `release` mode ignores it: a tag is a deliberate publication. |
+| `BOUCLE_UPDATE_LAST_CHECK` | *(auto-managed)* | Epoch of the last self-update check, written by `bin/update` before each CI check. Do not set by hand. |
 | `BOUCLE_CONSUMER_ROOT_DOCS` | `SKILL.md` | Space-separated engine-owned docs projected to the consumer repo root by `bin/update`/`bin/setup`. Each copy carries a `boucle:propagated` first line recording the engine sha256; local edits are backed up, warned about, and named in the auto-update commit. Defaults to `SKILL.md` only — at a consumer root `ARCHITECTURE.md` is the consumer's own project document, so opting it in is deliberate. |
 | `BOUCLE_LLM_BASE_URL` | — | LLM API endpoint (any OpenAI-compatible). Legacy mode: set with `BOUCLE_LLM_API_KEY`. |
 | `BOUCLE_LLM_API_KEY` | — | LLM API key (masked secret). Legacy mode: wins over freeride while both legacy variables are set. |
@@ -898,6 +925,42 @@ and inbox `reason:` filters help contain it; repository Watch levels keep
 unrelated repos quiet. None of this is as clean as a dedicated identity —
 prefer a bot or service account when you can, and treat mono-user as the
 fallback.
+
+## Self-update cadence
+
+The engine syncs itself to the consumer through `bin/update`, which asks the
+upstream for its current version and, when it changed, applies it and pushes
+a `chore(boucle): auto-update …` commit to the default branch.
+
+**Where the check runs.** On GitLab, `default.before_script` calls
+`bin/update` for every job except the intake job — the `dispatch` job of a
+webhook pipeline. The doctor sweep and every role job keep the call: an
+update that rode the doctor alone could never reach a consumer whose doctor
+is stuck. On GitHub, the dispatch job no longer calls it; the other jobs do.
+
+**How often.** In CI, `bin/update` checks upstream at most once per
+`BOUCLE_UPDATE_MIN_INTERVAL` seconds. Every other job exits after reading the
+last check time.
+
+**Which commit.** In `dev` mode the engine follows a moving branch. A tip
+younger than `BOUCLE_UPDATE_SETTLE` seconds is not applied yet: the next
+check, an interval later, finds it settled or superseded.
+
+**An engine-only push and your deploy.** A `chore(boucle): auto-update` push
+changes engine files only. When your root shim overrides `deploy`, add this
+rule first, so the push does not rebuild and redeploy an unchanged site:
+
+```yaml
+deploy:
+  rules:
+    - if: '$CI_COMMIT_MESSAGE =~ /^chore\(boucle\): auto-update/'
+      when: never
+    # … your other deploy rules
+```
+
+Add it only if your site build reads no engine file (`bin/`, `.boucle/`,
+`.jcode/`, `LESSONS.md`, `LOOP.md`, `SKILL.md`). The next push that changes
+site content deploys everything that accumulated.
 
 ## Scheduled maintenance issues
 
@@ -1085,6 +1148,10 @@ The doctor maintains one issue, `➰ boucle — status board` (label
 - It is **never dispatched**. Creating it fires an issue webhook like any
   other, so the dispatcher exits early on `boucle:board` — otherwise the
   loop would start working on itself.
+- It carries **one intake line** — `Intake (24 h, as of <time>): N webhook
+  events → M role pipelines` — when the doctor has stored a summary fresher
+  than 48 h. It reads a value the doctor computed; the board never counts on
+  its own. See [Intake noise](#intake-noise).
 - Deleting it by hand simply makes the next sweep recreate it.
 
 The board is refreshed on **every state transition** (hooked into
@@ -1092,6 +1159,37 @@ The board is refreshed on **every state transition** (hooked into
 a write) and on **every doctor sweep** (backstop). The transition-driven
 refresh is webhook-reliable; the doctor sweep catches any refresh that failed
 silently. An unchanged body produces zero writes in both paths.
+
+## Intake noise
+
+The webhook router receives every issue, note and merge-request event of
+the project. Most of them produce no work: writes of the loop itself coming
+back as events, closed issues, system notes, or activity on issues that never
+entered the loop. On a consumer measured over 10.5 days, 505 webhook
+pipelines led to 5 worker runs, 5 completed reviews and 4 triages.
+
+Every no-op of `dispatch` prints one machine-readable line:
+
+```
+[boucle] skip: <code>
+```
+
+At the no-op exits of `lib/boucle-ci/dispatch.sh`, `<code>` comes from a
+closed vocabulary listed at the top of that file (`bot-actor`,
+`closed-issue`, `chained`, `not-owned`, …). A test
+(`test/dispatch-skip-reasons.bats`) fails when one of those exits prints no
+code, uses a code outside the vocabulary, or leaves a declared code unused.
+The same marker is printed by `boucle_skip`, which every stage uses to end
+a job on an unsupported payload shape; there the text is free-form, not a
+code of the vocabulary.
+
+The doctor turns these counts into one summary of the last 24 hours: how
+many `dispatch` jobs ran (one per webhook event) and how many role jobs
+followed (one per role pipeline). It recomputes it at most once per
+`BOUCLE_INTAKE_REFRESH` seconds, stores it in the forge variable
+`BOUCLE_INTAKE_SUMMARY` and logs `[boucle:intake] 24h: …`. The status board
+shows the stored value. On GitHub the count is not implemented: the doctor
+logs that it is not available and the board shows no intake line.
 
 ## Auto-improvement — the retro
 
@@ -1170,16 +1268,33 @@ its own completeness** before it renders:
   row". A heartbeat is liveness evidence, never a measurement: it is excluded
   from every issue-row count, from the coverage reconciliation and from the
   per-issue list;
-- the coverage denominator is **delivery issues only**. A closed issue whose
-  labels include any of `boucle:report`, `boucle:retro` or `boucle:board` is
-  **bookkeeping**: the loop's own report/blackout/board machinery closed it and
-  no collector row can exist for it (nothing was dispatched). Bookkeeping is
-  excluded from the denominator and reported on its own
-  `bookkeeping: N of M closed issue(s) excluded from coverage` line. Both forge
-  payloads are normalised — GitHub label objects and GitLab label strings match
-  the same names. `metrics_coverage: X/Y` therefore reads X usable rows / Y
-  delivery issues: a window whose only closed issue is a `boucle:report`
-  renders `0/0`, not `0/1`;
+- the coverage denominator is **delivery issues only**, and a delivery is an
+  issue the loop brought to a **terminal state**: it carries `boucle:done` or
+  `boucle:human` when it closes. Every other close can have no collector row by
+  construction, so counting it reported a gap where nothing was lost — window
+  after window, a consumer working in interactive mode read as a coverage
+  collapse. Three classes are excluded, each reported on its own line:
+  - **bookkeeping** — a closed issue whose labels include `boucle:report`,
+    `boucle:retro` or `boucle:board`. The loop's own report/board machinery
+    closed it and nothing was dispatched. Reported as
+    `bookkeeping: N of M closed issue(s) excluded from coverage`;
+  - **unowned** — a closed issue that carries no `boucle:` label. The loop
+    never owned it: interactive-mode work, or a manual close. Reported as
+    `unowned: N of M closed issue(s) never carried a boucle label …`, on every
+    window, so an absent line can never be read as zero;
+  - **in-flight** — a closed issue that still carries a non-terminal `boucle:`
+    label (`boucle:needs-info`, `boucle:working`, …). It was closed before its
+    terminal transition, where the publish hook runs. Reported as
+    `in-flight: N of M closed issue(s) …`, only when there is one.
+  Each entry of the closed-issues list says which class it is in
+  (`— closed outside the loop`, `— closed before a loop terminal state`). Both
+  forge payloads are normalised — GitHub label objects and GitLab label strings
+  match the same names. `metrics_coverage: X/Y` therefore reads X usable rows /
+  Y delivery issues: a window whose only closed issues are unowned renders
+  `0/0`, with no `coverage_warning` and no evidence banner — the same as a
+  window whose only closed issue is a `boucle:report`. A delivery closed
+  without a usable row stays in the denominator and is still named: excluding
+  the other classes MUST NOT hide a delivery whose evidence was lost;
 - a row is **usable** only when it carries run facts. A coverage row
   (`coverage: no-data`) and a present-but-degenerate **shell** row (`runs = 0`
   or a `no_runs` telemetry gap) are the gap, never a measurement. A shell row
@@ -1353,7 +1468,10 @@ loop reconciles a manual merge in three layers:
 3. **Doctor backstop** — scans closed issues with ANY non-terminal
    `boucle:*` label. Recovery depends on MR state: merged MR → chain to
    post-merge (e2e), open zombie MR → close + `boucle:done`, no MR →
-   `boucle:done`. Catches lost webhooks and races the immediate path misses.
+   `boucle:done`. A merged MR coexisting with an open MR on a **closed**
+   issue is a zombie duplicate (not a new iteration — the loop never runs on
+   a closed issue): close the open zombie, then still chain to post-merge.
+   Catches lost webhooks and races the immediate path misses.
 
 ## Skills
 
@@ -1793,14 +1911,23 @@ skipped).
 
 **The digest reconciles coverage instead of leaving it to be inferred.** The
 retro digest compares the window's usable rows against its **delivery** issues
-and prints one `metrics_coverage: X/Y` line naming the gap. Bookkeeping issues
-(labelled `boucle:report`, `boucle:retro` or `boucle:board`) are excluded from
-the denominator and counted on a separate line:
+and prints one `metrics_coverage: X/Y` line naming the gap. A delivery is an
+issue closed at a loop terminal state (`boucle:done` or `boucle:human`). Any
+other close can have no collector row by construction, so it is excluded:
+bookkeeping issues (labelled `boucle:report`, `boucle:retro` or
+`boucle:board`), issues the loop never owned (no `boucle:` label —
+interactive-mode work, or a manual close) and issues closed before a terminal
+state. Each class is counted on its own line:
 
 ```
-metrics_coverage: 2/33 (usable metrics rows / delivery issues in the window; without a row: #3 #4 #5 (+28 more); coverage rows: 1; shell rows: 1 (not counted))
+metrics_coverage: 2/5 (usable metrics rows / delivery issues in the window; without a row: #3 #4 #5; coverage rows: 1; shell rows: 1 (not counted))
+unowned: 28 of 36 closed issue(s) never carried a boucle label — closed outside the loop (interactive-mode work, or a manual close). The loop never ran them, so no metrics row is expected: this is not a coverage gap.
 bookkeeping: 3 of 36 closed issue(s) excluded from coverage (boucle:report, boucle:retro, boucle:board).
 ```
+
+An unowned close MUST NEVER be read as missing evidence, and MUST NOT be
+proposed upstream: the loop never dispatched the issue, so there was nothing to
+measure. A window made only of such closes is a quiet window.
 
 Coverage rows are excluded from `X` (they are the gap, not a row), and so are
 shell rows (`runs = 0` or a `no_runs` gap): a hollow row MUST NEVER read as
