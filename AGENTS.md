@@ -202,7 +202,11 @@ Closing the issue is also the measurement seam: for an issue that carries a
 any `boucle:` label — an interactive issue — is not written from the close
 webhook; the doctor's backstop collects the close in a later sweep. A
 harness contributes nothing to metrics by itself and MUST NOT publish a row
-manually.
+manually. That row makes the close visible; it is not a delivery. The retro
+digest counts a closed issue as a delivery only when the loop brought it to a
+terminal state (`boucle:done` or `boucle:human`), so an interactive close is
+never read as missing evidence — see [LOOP.md](LOOP.md) §Auto-improvement —
+the retro.
 
 ### FORBIDDEN for interactive agents
 

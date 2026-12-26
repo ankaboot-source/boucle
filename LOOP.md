@@ -1263,16 +1263,33 @@ its own completeness** before it renders:
   row". A heartbeat is liveness evidence, never a measurement: it is excluded
   from every issue-row count, from the coverage reconciliation and from the
   per-issue list;
-- the coverage denominator is **delivery issues only**. A closed issue whose
-  labels include any of `boucle:report`, `boucle:retro` or `boucle:board` is
-  **bookkeeping**: the loop's own report/blackout/board machinery closed it and
-  no collector row can exist for it (nothing was dispatched). Bookkeeping is
-  excluded from the denominator and reported on its own
-  `bookkeeping: N of M closed issue(s) excluded from coverage` line. Both forge
-  payloads are normalised — GitHub label objects and GitLab label strings match
-  the same names. `metrics_coverage: X/Y` therefore reads X usable rows / Y
-  delivery issues: a window whose only closed issue is a `boucle:report`
-  renders `0/0`, not `0/1`;
+- the coverage denominator is **delivery issues only**, and a delivery is an
+  issue the loop brought to a **terminal state**: it carries `boucle:done` or
+  `boucle:human` when it closes. Every other close can have no collector row by
+  construction, so counting it reported a gap where nothing was lost — window
+  after window, a consumer working in interactive mode read as a coverage
+  collapse. Three classes are excluded, each reported on its own line:
+  - **bookkeeping** — a closed issue whose labels include `boucle:report`,
+    `boucle:retro` or `boucle:board`. The loop's own report/board machinery
+    closed it and nothing was dispatched. Reported as
+    `bookkeeping: N of M closed issue(s) excluded from coverage`;
+  - **unowned** — a closed issue that carries no `boucle:` label. The loop
+    never owned it: interactive-mode work, or a manual close. Reported as
+    `unowned: N of M closed issue(s) never carried a boucle label …`, on every
+    window, so an absent line can never be read as zero;
+  - **in-flight** — a closed issue that still carries a non-terminal `boucle:`
+    label (`boucle:needs-info`, `boucle:working`, …). It was closed before its
+    terminal transition, where the publish hook runs. Reported as
+    `in-flight: N of M closed issue(s) …`, only when there is one.
+  Each entry of the closed-issues list says which class it is in
+  (`— closed outside the loop`, `— closed before a loop terminal state`). Both
+  forge payloads are normalised — GitHub label objects and GitLab label strings
+  match the same names. `metrics_coverage: X/Y` therefore reads X usable rows /
+  Y delivery issues: a window whose only closed issues are unowned renders
+  `0/0`, with no `coverage_warning` and no evidence banner — the same as a
+  window whose only closed issue is a `boucle:report`. A delivery closed
+  without a usable row stays in the denominator and is still named: excluding
+  the other classes MUST NOT hide a delivery whose evidence was lost;
 - a row is **usable** only when it carries run facts. A coverage row
   (`coverage: no-data`) and a present-but-degenerate **shell** row (`runs = 0`
   or a `no_runs` telemetry gap) are the gap, never a measurement. A shell row
@@ -1889,14 +1906,23 @@ skipped).
 
 **The digest reconciles coverage instead of leaving it to be inferred.** The
 retro digest compares the window's usable rows against its **delivery** issues
-and prints one `metrics_coverage: X/Y` line naming the gap. Bookkeeping issues
-(labelled `boucle:report`, `boucle:retro` or `boucle:board`) are excluded from
-the denominator and counted on a separate line:
+and prints one `metrics_coverage: X/Y` line naming the gap. A delivery is an
+issue closed at a loop terminal state (`boucle:done` or `boucle:human`). Any
+other close can have no collector row by construction, so it is excluded:
+bookkeeping issues (labelled `boucle:report`, `boucle:retro` or
+`boucle:board`), issues the loop never owned (no `boucle:` label —
+interactive-mode work, or a manual close) and issues closed before a terminal
+state. Each class is counted on its own line:
 
 ```
-metrics_coverage: 2/33 (usable metrics rows / delivery issues in the window; without a row: #3 #4 #5 (+28 more); coverage rows: 1; shell rows: 1 (not counted))
+metrics_coverage: 2/5 (usable metrics rows / delivery issues in the window; without a row: #3 #4 #5; coverage rows: 1; shell rows: 1 (not counted))
+unowned: 28 of 36 closed issue(s) never carried a boucle label — closed outside the loop (interactive-mode work, or a manual close). The loop never ran them, so no metrics row is expected: this is not a coverage gap.
 bookkeeping: 3 of 36 closed issue(s) excluded from coverage (boucle:report, boucle:retro, boucle:board).
 ```
+
+An unowned close MUST NEVER be read as missing evidence, and MUST NOT be
+proposed upstream: the loop never dispatched the issue, so there was nothing to
+measure. A window made only of such closes is a quiet window.
 
 Coverage rows are excluded from `X` (they are the gap, not a row), and so are
 shell rows (`runs = 0` or a `no_runs` gap): a hollow row MUST NEVER read as
