@@ -1647,7 +1647,7 @@ and the last build is the one that shipped.
 array) and `lessons_source` per run; the per-issue row on the `boucle/metrics`
 branch gains `lessons`, `lessons_n` and `runs_lessons_default` /
 `runs_lessons_withheld` / `runs_lessons_unbuilt`, and its `schema` is **4**.
-Every schema-1 key keeps its name and meaning — the addition is additive.
+Every earlier schema's keys keep their name and meaning — the addition is additive.
 Fail-open throughout, like every other measurement here: an unwritable state
 directory is a missing row, never an exit code.
 
@@ -1674,7 +1674,7 @@ absent — or an empty verdict — is `false`, an undeclared run, never a clean
 one). The metrics row gains four keys from the reviewer rows that declared:
 `violations` (the sorted unique ids), `violations_n` (their count),
 `runs_violations_declared` (reviewer rows that declared, `none` included) and
-`runs_pass_with_violations` (reviewer rows whose outcome is `pass` while
+`runs_pass_with_violations` (reviewer rows whose outcome is `PASS` while
 naming a violation). An issue with no health data carries them as `[]`, `0`,
 `0`, `0`.
 
