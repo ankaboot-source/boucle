@@ -29,7 +29,7 @@ Your invocation prompt carries a **window digest**: a pre-anonymised summary of 
 
 Read for these four families, in this order:
 
-1. **Failures** — what broke, how often, on which forge/role. A failure that recurs across windows is a class; a one-off whose fix is already in code is not.
+1. **Failures** — what broke, how often, on which forge/role. A failure that recurs across windows is a class; a one-off whose fix is already in code is not. A lesson that a prompt carried and that reviewers declared violated in more than one issue is a class. The digest lists them under "Lessons carried and violated". You may propose upstream to promote such a lesson to a deterministic check: name the artefact the check reads, the bad instance it fails on, and the `enforced_by` entry.
 2. **Successes** — what worked with fewer iterations than the window before. Name the mechanism, not the issue: a prompt section, a gate, a helper.
 3. **Limits** — caps, timeouts, quotas, step exhaustion. State which limit was hit and what it cost (an iteration, an escalation, a stalled issue).
 4. **Need vs delivered** — issues whose delivery does not answer the original request, or that needed human amendments after triage. This is the most valuable and least visible family: it is where the loop's understanding of the spec, not its code, was wrong.
