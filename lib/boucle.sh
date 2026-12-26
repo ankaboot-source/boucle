@@ -115,13 +115,13 @@ require_json_field() {
 # A payload-shape variation is not an engine crash: print the machine-
 # readable marker operators and retro collection grep for, then exit 0.
 # When the dispatch stage's anti-accumulation trap is loaded, route through
-# dispatch_noop so the skip is recorded as a legitimate no-op; every other
-# stage just exits 0.
+# dispatch_noop — which prints the marker itself (#372) — so the skip is
+# recorded as a legitimate no-op; every other stage just prints and exits 0.
 boucle_skip() {
-  printf '[boucle] skip: %s\n' "${1:-unspecified}"
   if declare -F dispatch_noop > /dev/null 2>&1; then
-    dispatch_noop
+    dispatch_noop "${1:-unspecified}"
   fi
+  printf '[boucle] skip: %s\n' "${1:-unspecified}"
   exit 0
 }
 
@@ -651,6 +651,29 @@ boucle_trigger_health() {
   echo "${status:-unknown}"
 }
 
+# boucle_board_intake_line <summary> [now_epoch]
+#
+# The board's intake line (#372), or nothing. <summary> is the value of the
+# forge variable BOUCLE_INTAKE_SUMMARY, written by the doctor:
+# "<epoch>|webhook=<n> role=<m> total=<k> complete=<0|1>". Nothing is printed
+# for an absent or malformed summary, or one older than 48 h: a stale count
+# is worse on a board than no count.
+boucle_board_intake_line() {
+  local summary="${1:-}" now="${2:-$(date +%s)}" stamp webhook role complete at bound=""
+  [ -n "$summary" ] || return 0
+  stamp=$(printf '%s' "$summary" | cut -d'|' -f1 | tr -dc '0-9')
+  webhook=$(printf '%s' "$summary" | sed -n 's/.*webhook=\([0-9]*\).*/\1/p')
+  role=$(printf '%s' "$summary" | sed -n 's/.*role=\([0-9]*\).*/\1/p')
+  complete=$(printf '%s' "$summary" | sed -n 's/.*complete=\([01]\).*/\1/p')
+  case "${summary##*|}" in *complete=0) bound="at least " ;; esac
+  case "$stamp$webhook$role" in '' | *[!0-9]*) return 0 ;; esac
+  [ "$stamp" -le "$now" ] && [ $((now - stamp)) -le $((48 * 3600)) ] || return 0
+  at=$(date -u -d "@$stamp" +%Y-%m-%dT%H:%MZ 2> /dev/null \
+    || date -u -r "$stamp" +%Y-%m-%dT%H:%MZ 2> /dev/null || echo "@$stamp")
+  printf '📡 Intake (24 h, as of %s): %s%s webhook events → %s role pipelines\n' \
+    "$at" "$bound" "$webhook" "$role"
+}
+
 boucle_board_render() {
   local body=""
   body="<!-- boucle:board v=1 -->
@@ -676,6 +699,15 @@ _Maintained by boucle. Edited in place — do not reply here; act on the linked 
 "
       ;;
   esac
+  # Intake summary (#372): at most one line, refreshed by the doctor at
+  # most once per BOUCLE_INTAKE_REFRESH seconds. The board only reads the
+  # stored value — see doctor_intake_summary for why a render never counts.
+  local intake_line
+  intake_line=$(boucle_board_intake_line "$(forge_ci_var_get BOUCLE_INTAKE_SUMMARY 2> /dev/null || true)" "$(date +%s)")
+  if [ -n "$intake_line" ]; then
+    body+="${intake_line}
+"
+  fi
   local -a groups=(
     "⏳ Waiting on you|boucle:spec-review boucle:approval"
     "🔄 In flight|boucle:triage boucle:todo boucle:working boucle:review boucle:merging"

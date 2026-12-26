@@ -68,12 +68,13 @@ setup() {
   run bash -c '
     set -euo pipefail
     source "$BOUCLE_HOME/lib/boucle.sh"
-    dispatch_noop() { printf "noop\n"; exit 0; }
+    # The real dispatch_noop prints the marker itself (#372): the stub only
+    # needs to show that it was called, with the reason forwarded.
+    dispatch_noop() { printf "noop(%s)\n" "$1"; exit 0; }
     boucle_skip "payload shape variant"
   '
   assert_success
-  assert_output --partial "[boucle] skip: payload shape variant"
-  assert_output --partial "noop"
+  assert_output "noop(payload shape variant)"
 }
 
 @test "boucle_normalize_label strips the boucle namespace and separator variants" {
