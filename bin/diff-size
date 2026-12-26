@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+# bin/diff-size — deterministic diff size report (#345).
+#
+# Usage: bin/diff-size <base> <head>
+#
+# Counts changed lines (additions + deletions) between the merge-base of
+# <base> and <head> and <head> — the three-dot MR view, same count the
+# worker gate enforces. Excludes BOUCLE_MAX_DIFF_EXCLUDE globs (default:
+# lockfiles + generated files; set "none" to exclude nothing). Binary files
+# count 0 lines.
+#
+# Output: the total on the first line, then one line per file sorted by
+# size descending (ties by path):
+#   total: <N>
+#   <N>\t<path>
+#
+# Exit codes: 0 success, 2 usage error, 1 git failure.
+set -euo pipefail
+
+if [ "$#" -ne 2 ] || [ -z "${1:-}" ] || [ -z "${2:-}" ]; then
+  echo "Usage: bin/diff-size <base> <head>" >&2
+  exit 2
+fi
+
+_DIFF_SIZE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/diff-size.sh
+. "$_DIFF_SIZE_DIR/../lib/diff-size.sh"
+
+base="$1"
+head="$2"
+
+if ! breakdown=$(boucle_diff_size_breakdown "$base" "$head"); then
+  echo "diff-size: git diff $base...$head failed" >&2
+  exit 1
+fi
+
+total=0
+lines=""
+added=""
+deleted=""
+path=""
+while IFS=$'\t' read -r lines added deleted path; do
+  [ -n "${path:-}" ] || continue
+  case "$lines" in '' | *[!0-9]*) continue ;; esac
+  total=$((total + lines))
+done <<< "$breakdown"
+
+printf 'total: %s\n' "$total"
+while IFS=$'\t' read -r lines added deleted path; do
+  [ -n "${path:-}" ] || continue
+  printf '%s\t%s\n' "$lines" "$path"
+done <<< "$breakdown"

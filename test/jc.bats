@@ -2070,3 +2070,22 @@ PICKED"
   assert_success
   [[ "$output" =~ ENGINE_DIR.*BOUCLE_HOME.*BOUCLE_WORKSPACE ]]
 }
+
+@test "build_prompt: triage prompt adds a mandatory NEEDS-SPLIT banner on a diff-size overflow note" {
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=42; BOUCLE_ISSUE_BODY='body'; BOUCLE_ISSUE_NOTES='[up-bot] overflow <!-- boucle:diff-size v=1 status=overflow lines=520 limit=400 -->'; source '$TMPF'; build_prompt triage"
+  assert_success
+  assert_output --partial "mandatory NEEDS-SPLIT"
+  assert_output --partial "Disposition MUST be NEEDS-SPLIT"
+  rm -f "$TMPF"
+}
+
+@test "build_prompt: triage prompt omits the overflow banner on ordinary notes" {
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=42; BOUCLE_ISSUE_BODY='body'; BOUCLE_ISSUE_NOTES='[alice] a regular note'; source '$TMPF'; build_prompt triage"
+  assert_success
+  refute_output --partial "mandatory NEEDS-SPLIT"
+  rm -f "$TMPF"
+}

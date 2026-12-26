@@ -170,6 +170,12 @@ boucle workflow adapted for interactive execution:
     screenshot that lives ONLY in an issue note is invisible to the
     pipeline. The review verdict follows the SHA-anchored format:
     `<!-- boucle:verdict v=1 role=reviewer sha=<hex> -->`.
+    The mechanical diff-size limit (`BOUCLE_MAX_DIFF_LINES`, default `0` =
+    disabled) applies to harness MRs too: before opening or updating the MR,
+    run `bin/diff-size origin/<default> HEAD` and compare to the configured
+    limit; over it, split the issue (`NEEDS-SPLIT` spec) instead of opening
+    an oversized MR — the same deterministic oracle the worker stage
+    enforces.
  5. **MR/PR** — the harness creates the MR/PR with a description following
     the boucle MR format: TL;DR, What changed (per file), Preview — the
     slot follows `bin/boucle front-impact`, never the harness's own judgment
