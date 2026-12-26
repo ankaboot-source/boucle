@@ -5,6 +5,8 @@
 # Gaps (e.g. #18) are marked pruned: true to preserve numbering (never renumber).
 # Merged lessons (e.g. #51) are marked merged_into: N with a one-line reason.
 # Cleaned by /tmp/opencode/post-process-lessons.py (oracle report)
+# A lesson a deterministic check enforces is an entry with title + enforced_by + reason (no ❌/✅); it is never injected.
+# Injectable lessons (title + ❌ + ✅) are capped at 120 (bin/check-lessons).
 
 1:
   title: Post before refining
