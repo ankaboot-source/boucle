@@ -755,6 +755,22 @@ issue instead of churning code."
   # ── Push branch ──────────────────────────────────────────────────
   git push --force origin "$BRANCH"
 
+  # ── Diff-size limit (#345) ───────────────────────────────────────
+  # Mechanical size gate, after the commits are pushed (branch preserved
+  # either way) and before deploy/MR/review. With the default
+  # BOUCLE_MAX_DIFF_LINES=0 this is a no-op (no git/forge call). On
+  # overflow the gate posts the machine note, labels boucle:triage and
+  # chains triage to split the spec; the reviewer is NOT chained.
+  local diff_size_rc=0
+  boucle_diff_size_gate "origin/$BOUCLE_DEFAULT_BRANCH" "HEAD" "$ITERATION" || diff_size_rc=$?
+  if [ "$diff_size_rc" -eq 1 ]; then
+    echo "[boucle] Diff-size overflow — issue #$BOUCLE_ISSUE routed back to triage; stopping before deploy/review. Commits preserved on $BRANCH."
+    return 0
+  elif [ "$diff_size_rc" -ne 0 ]; then
+    echo "FAIL: diff-size gate could not post its overflow note — stopping (never a silent reroute)." >&2
+    exit 1
+  fi
+
   # ── Deploy (gated by deploy/review mode) ─────────────────────────
   local deploy_log deploy_rc preview_url
   preview_url=""

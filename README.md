@@ -344,6 +344,8 @@ all have sane defaults — override them only when you need to:
 | `BOUCLE_DEPLOY_INLINE` | `false` | **GitLab only.** `true` builds inside the `deploy` job and excludes `build-site`, skipping the `$BOUCLE_BUILD_OUTPUT` artifact upload/download on slow runners. Ignored with `BOUCLE_DEPLOY_PROVIDER=gitlab-pages` (the `pages` job needs `build-site`'s artifact). See [LOOP.md](LOOP.md) §Inline deploy. |
 | `BOUCLE_REVIEW_MODE` | `preview` | Reviewer gate: `preview` (default — tests deployed preview) or `diff` (reviews PR diff + check suites). |
 | `BOUCLE_GATE_COMMAND` | *(empty)* | Deterministic gate run at the MR head before the reviewer: exit `0` passes, anything else blocks and returns the issue to the worker with the output. See [LOOP.md](LOOP.md) §Deterministic gate. |
+| `BOUCLE_MAX_DIFF_LINES` | `0` | Mechanical diff-size limit: max changed lines on a worker branch before review (`0` = disabled). Over the limit the reviewer is not invoked — a machine note is posted and the issue is routed back to triage to split the spec. See [LOOP.md](LOOP.md) §Diff-size limit. |
+| `BOUCLE_MAX_DIFF_EXCLUDE` | lockfiles + generated | Comma-separated globs excluded from the diff-size count (relative path or basename); `none`/`off` excludes nothing. |
 | `BOUCLE_LIVE_URL` | *(unset)* | Canonical e2e target URL — **required** in `external` mode for URL-mode e2e; optional when `BOUCLE_E2E_COMMAND` is set, and an override in `self` mode. |
 | `BOUCLE_NOTIFY_URL` | *(unset)* | Send-only webhook (Slack, Discord, ntfy, Telegram) pinged when the loop needs you — spec gate, MR gate, escalation. Silent during DND, fail-open. |
 

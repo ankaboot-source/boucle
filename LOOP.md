@@ -108,6 +108,9 @@ label to the issue — the spec gate is skipped for that issue only.
 ## Caps
 
 - **Iteration cap:** 3 worker runs per issue.
+- **Diff-size cap (opt-in):** `BOUCLE_MAX_DIFF_LINES` changed lines per
+  worker branch (`0` = disabled). An oversized branch is never reviewed: the
+  issue returns to triage to be split. See §Diff-size limit.
 - **Budget cap:** not set at MVP — token-cost logging deferred to post-MVP.
 
 ## Escalation
@@ -750,6 +753,8 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_INTAKE_SUMMARY` | *(auto-managed)* | `<epoch>\|webhook=<n> role=<m> total=<k> complete=<0\|1>`, written by the doctor and read by the status board. Do not set by hand. |
 | `BOUCLE_INTAKE_MAX_PAGES` | `20` | Upper bound on the pages of 100 jobs the GitLab intake count reads. Past it the summary reports lower bounds (`complete=0`). |
 | `BOUCLE_MAX_ITERATIONS` | `5` | Max worker re-runs per issue before escalation. |
+| `BOUCLE_MAX_DIFF_LINES` | `0` | Mechanical diff-size limit (#345): max changed lines (additions + deletions) allowed on a worker branch before deploy/MR/review. `0` = disabled (no git/forge call, behaviour strictly unchanged). Over the limit the reviewer is NOT invoked: a machine note is posted and the issue is routed back to triage to split the spec (branch commits preserved). A per-issue human reply `limit: <n>` or `limit: off` overrides it. See §Diff-size limit. |
+| `BOUCLE_MAX_DIFF_EXCLUDE` | lockfiles + generated | Comma-separated globs excluded from the diff-size count (matched against the relative path or basename). Empty = `package-lock.json,yarn.lock,pnpm-lock.yaml,*.min.js,*.lock`; `none`/`off` = exclude nothing. See §Diff-size limit. |
 | `BOUCLE_STALENESS_THRESHOLD` | `2400` | Seconds before a stuck issue is re-triggered (must exceed max job timeout, 30 min). |
 | `BOUCLE_SCHEDULES_ENABLED` | `false` | Opt-in: create issues from `.boucle/schedules/*.md` when their cron is due. |
 | `BOUCLE_AUTOMERGE_ENABLED` | `false` | Bot-PR auto-merge master switch: merge dependency-bot PRs (patch/minor) + security bumps at ANY version + `chore(boucle):` sync MRs, once their checks are green. Opt-in. See §Bot-PR auto-merge. |
@@ -2294,6 +2299,80 @@ A second gate at worker startup (iter 2+) runs `git merge-tree --write-tree
 prediction drift (a file the marker missed that actually conflicts). Deferred
 until MR 1's residual conflict rate justifies it; the existing conflict-retry
 budget (`BOUCLE_CONFLICT_RETRIES`) backstops drift until then.
+
+## Diff-size limit
+
+A large MR gets rubber-stamped rather than reviewed. `BOUCLE_MAX_DIFF_LINES`
+is the deterministic oracle: the worker stage counts the changed lines of the
+branch it is about to hand to review, and an oversized branch never reaches
+the reviewer agent.
+
+```mermaid
+flowchart LR
+  W[Worker commits + pushes branch] --> G{"BOUCLE_MAX_DIFF_LINES > 0?"}
+  G -- no --> R[Deploy, MR, reviewer as today]
+  G -- yes --> C["Count changed lines<br/>git diff --numstat base...HEAD"]
+  C --> X["Drop excluded paths<br/>BOUCLE_MAX_DIFF_EXCLUDE"]
+  X --> L{"Human override<br/>limit: n / off?"}
+  L -- lifted or within limit --> R
+  L -- over limit --> N["Post machine note<br/>count, limit, per-file breakdown"]
+  N --> T["Label boucle:triage + chain triage"]
+  T --> Q{"A human limit: note is newer<br/>than the overflow note?"}
+  Q -- yes --> W2[Re-queue the worker<br/>gate applies the override]
+  Q -- no --> S["Triage answers NEEDS-SPLIT<br/>2-4 Size S/M sub-issues"]
+  S --> B[Branch and commits preserved]
+```
+
+### How it works
+
+- **Where it runs:** in the worker stage, immediately after the branch is
+  pushed and before deploy/MR/review. With the default `0` the gate makes no
+  git or forge call at all.
+- **Count:** `git diff --no-renames --numstat <base>...<head>` (three-dot =
+  the merge-base view of the MR). Additions + deletions are summed. Binary
+  files count `0` lines. Renames are not detected: a moved file counts as
+  its old lines deleted + its new lines added, each path matched against the
+  excludes.
+- **Exclusions:** `BOUCLE_MAX_DIFF_EXCLUDE` is a comma-separated glob list;
+  each glob matches the full relative path or the basename (`*.lock` excludes
+  `sub/dir/yarn.lock`). Unset or empty uses the default
+  `package-lock.json,yarn.lock,pnpm-lock.yaml,*.min.js,*.lock`; `none` or
+  `off` excludes nothing.
+- **Overflow:** posts one machine note on the issue carrying the count, the
+  limit, the top files and the full per-file breakdown
+  (`<!-- boucle:diff-size v=1 status=overflow lines=N limit=N -->`), then
+  labels `boucle:triage` and chains triage. The reviewer is **not** invoked
+  and no MR is opened on the first iteration; the branch and its commits are
+  preserved on the forge. Triage reads the overflow note in its Prior
+  discussion and **MUST** answer `NEEDS-SPLIT`, partitioning the spec into
+  Size S/M sub-issues — splitting, not shrinking, because a worker told to
+  shrink a diff deletes tests first. An MR an earlier iteration opened stays
+  open on the preserved branch and is never auto-closed; closing it is
+  housekeeping (the `boucle:split` parent is terminal for the MR-close
+  route), not a rejection that re-queues the worker.
+- **Human override:** a human comment whose **first line** is `limit: <n>` or
+  `limit: off` raises or lifts the limit for that issue (agent notes carrying
+  `<!-- boucle:agent -->` are ignored; the newest matching human note wins).
+  An override can only raise or lift an enabled global limit — it never
+  enables the feature when `BOUCLE_MAX_DIFF_LINES=0`. `limit: 0` behaves like
+  `limit: off`. The worker gate applies an override written before it runs;
+  an override written **after** an overflow note makes the next triage run
+  re-queue the worker instead of splitting the spec (no agent runs on that
+  pass) — the author's size decision always wins over the automatic split.
+- **Inspect without running the loop:** `bin/diff-size <base> <head>` prints
+  the total then one `<lines>\t<path>` line per file, sorted by size
+  descending. Exit `2` = usage error, `1` = git failure.
+- **Fail-open:** a git diff failure or a malformed `BOUCLE_MAX_DIFF_LINES`
+  disables the check with a warning; infrastructure never blocks the loop.
+  A failure to post the overflow note fails the job loudly — never a silent
+  reroute.
+
+### Interactive harnesses
+
+The same rule applies to an interactive harness's MR: before opening the MR
+with the limit enabled, run `bin/diff-size origin/<default-branch> HEAD` and
+split the issue rather than shipping an oversized MR (see
+[AGENTS.md](AGENTS.md) §Interactive workflow).
 
 ## Recurring-theme detection
 
