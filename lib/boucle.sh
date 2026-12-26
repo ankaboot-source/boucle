@@ -1464,6 +1464,8 @@ boucle_metrics_row() {
     ([.[] | select(has("iteration")) | .iteration] | map(select(type == "number"))) as $iters
     | ([.[] | select(has("skills")) | .skills[]] | unique) as $skills
     | ([.[] | select(has("lessons")) | .lessons[]] | unique) as $lessons
+    | ([.[] | select(.role == "reviewer" and .violations_declared == true)]) as $vrows
+    | ([$vrows[] | (.violated // [])[]] | unique) as $violations
     | ([.[] | select(has("arm")) | .arm] | map(select(. != null and . != "")) | last // "full") as $arm
     | ([.[] | select(has("setup_fail")) | .setup_fail] | map(select(. != null and . != ""))) as $setup
     | ([.[] | select(has("outcome"))]) as $outcomes
@@ -1495,7 +1497,11 @@ boucle_metrics_row() {
         # could NOT measure instead of leaving the reader to infer it from an
         # absent key. Additive too — schema-1 and schema-2 keys keep their
         # names and meaning.
-        schema: 3,
+        # 4 adds the violated-lesson keys: violations / violations_n /
+        # runs_violations_declared / runs_pass_with_violations — what the
+        # reviewer DECLARED the work violated, the companion of the lessons
+        # keys. Additive as well.
+        schema: 4,
         timestamp: $ts,
         project: $project,
         issue: $iid,
@@ -1528,6 +1534,17 @@ boucle_metrics_row() {
         runs_lessons_default: ([.[] | select(.lessons_source == "default")] | length),
         runs_lessons_withheld: ([.[] | select(.lessons_source == "withheld")] | length),
         runs_lessons_unbuilt: ([.[] | select(.lessons_source == "unbuilt")] | length),
+        # What the reviewer DECLARED the work violated: the union of `violated`
+        # over the reviewer rows where the Violated lessons line was written
+        # (violations_declared == true). Only declared rows count — an issue
+        # with none is unmeasured, never clean, and its empty union says
+        # nothing was declared rather than nothing was violated. A PASS that
+        # names a violation is recorded as is and counted in
+        # runs_pass_with_violations, never overridden.
+        violations: $violations,
+        violations_n: ($violations | length),
+        runs_violations_declared: ($vrows | length),
+        runs_pass_with_violations: ([$vrows[] | select(.outcome == "PASS" and ((.violated // []) | length) > 0)] | length),
         setup_failures: ($setup | length),
         setup_failure_families: ($setup | unique),
         human_spec: $spec,
@@ -1597,7 +1614,7 @@ boucle_metrics_gap_row() {
     --arg reason "$reason" \
     --argjson max_iter "$max_iter" \
     '{
-       schema: 3,
+       schema: 4,
        timestamp: $ts,
        project: $project,
        issue: $iid,
@@ -1617,6 +1634,10 @@ boucle_metrics_gap_row() {
        runs_lessons_default: 0,
        runs_lessons_withheld: 0,
        runs_lessons_unbuilt: 0,
+       violations: [],
+       violations_n: 0,
+       runs_violations_declared: 0,
+       runs_pass_with_violations: 0,
        setup_failures: null,
        setup_failure_families: [],
        human_spec: null,
