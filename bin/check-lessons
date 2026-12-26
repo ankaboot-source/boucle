@@ -58,7 +58,7 @@ WIRED_CHECK_FILES = (
     'lib/boucle-ci/check.sh',
 )
 
-# Forbidden patterns in lesson text (admission test: "no issue numbers, no
+# Forbidden patterns in lesson text (admission path: "no issue numbers, no
 # incident SHAs, no line numbers — those live in git history")
 FORBIDDEN_PATTERNS = [
     (r'issue\s+#\d+', 'issue number (lives in git history, not the contract)'),
