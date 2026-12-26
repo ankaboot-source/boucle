@@ -351,6 +351,12 @@ forge_reaction_canonical() {
 #   (GitLab: trigger/pipeline API with BOUCLE_TRIGGER_TOKEN;
 #   GitHub: gh workflow run or workflow_dispatch API.)
 #
+# forge_triage_handoff <issue_iid>
+#   Hand an issue from the webhook router to the triage stage.
+#   (GitLab: triggers the triage role pipeline — a webhook pipeline holds
+#   dispatch only (#371); GitHub: no-op, the workflow's dispatch job hands
+#   the issue to its in-run triage job through the `issue-iid` output.)
+#
 # forge_pipeline_list_active <issue_iid>
 #   List active pipelines/workflow runs for an issue. "Active" covers
 #   every not-yet-started state too: GitLab created/pending/running,
