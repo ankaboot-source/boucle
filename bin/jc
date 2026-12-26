@@ -1025,26 +1025,97 @@ trim_notes() {
 # Role instructions live in .jcode/agents/<role>.md (system prompt,
 # loaded via .jcode/prompt-overlay.md).
 # The user prompt below only adds issue-specific context to avoid duplication.
-# select_lessons <file> <keywords> — pull the lessons matching the issue.
-#
-# Returns the matching lesson blocks (number + title + ❌ + ✅), capped so one
-# source cannot crowd out the other. Empty when the file is absent or nothing
-# matches; the caller decides whether to fall back to a default set.
+# select_lessons <file> <body> [max_entries=5] [max_lines=80]
+# Prints the whole entries of <file> a prompt carries. The rule (LOOP.md
+# § "Which lessons a prompt carried"): entries retired by pruned, merged_into
+# or enforced_by are never printed; a keyword is a token of the body, 4
+# characters or more with 4 letters or more, outside the stop list; in a file
+# of 20 injectable entries or more a keyword in more than a fifth of them is
+# dropped; an entry is a candidate when 2 distinct keywords occur in it and
+# 1 of them in its title; entries are ranked by keyword count, ties to the
+# higher number; at most max_entries whole entries within max_lines lines.
+# Empty for a missing file, an empty body or no candidate. Always exits 0.
+# mawk: no IGNORECASE, no word-boundary escapes — lower-casing is explicit
+# and matching is token equality.
 select_lessons() {
-  local file="$1" keywords="$2" cap="${3:-80}"
+  local file="$1" body="$2" maxe="${3:-5}" maxl="${4:-80}"
   [ -f "$file" ] || return 0
-  [ -n "$keywords" ] || return 0
-  grep -iqE "$keywords" "$file" 2> /dev/null || return 0
-  awk -v kw="$keywords" '
-    BEGIN { IGNORECASE=1 }
-    /^[[:space:]]+(pruned|merged_into|enforced_by):/ { skip = 1 }
-    /^[0-9]+:/ {
-      if (buf && !skip && buf ~ kw) print buf;
-      buf = $0 "\n"; skip = 0; next
+  [ -n "$body" ] || return 0
+  printf '%s\n' "$body" | awk -v maxe="$maxe" -v maxl="$maxl" '
+    BEGIN {
+      n = 0; m = 0; body = ""
+      split("about above after again against all also although always am an and any are as at be because been before being below between both but by can could did do does doing down else ever every for from further had has have having he her here hers him his how however if in into is it its itself just may me might more most much must my neither never no nor not of off on once only or other ought our ours out over own same shall she should since so some such than that the their theirs them then there these they this those though through to too under until up upon us very was we were what when where which while who whom whose why will with within would you your yours issue issues please thanks thank", s, " ")
+      for (i in s) stop[s[i]] = 1
     }
-    { buf = buf $0 "\n" }
-    END { if (buf && !skip && buf ~ kw) print buf }
-  ' "$file" 2> /dev/null | head -"$cap" || true
+    # First input: the lessons file. Second input ("-"): the issue body.
+    FILENAME != "-" && /^[0-9]+:/ {
+      if (n > 0) finish()
+      n++
+      id[n] = $0; sub(/:.*/, "", id[n])
+      text[n] = $0 "\n"; title[n] = ""; skip[n] = 0
+      next
+    }
+    FILENAME != "-" {
+      if (n < 1) next
+      text[n] = text[n] $0 "\n"
+      if ($0 ~ /^[ \t]+(pruned|merged_into|enforced_by):/) skip[n] = 1
+      if (title[n] == "" && $0 ~ /^[ \t]+title:[ \t]*/) {
+        title[n] = $0; sub(/^[ \t]+title:[ \t]*/, "", title[n])
+      }
+      next
+    }
+    { body = body $0 "\n" }
+    function finish() {
+      if (skip[n]) return
+      inj[++m] = n
+      lower = tolower(text[n]); gsub(/[^a-z0-9_]+/, " ", lower)
+      c = split(lower, tk, " ")
+      for (i = 1; i <= c; i++) bt[n, tk[i]] = 1
+      lower = tolower(title[n]); gsub(/[^a-z0-9_]+/, " ", lower)
+      c = split(lower, tk, " ")
+      for (i = 1; i <= c; i++) tt[n, tk[i]] = 1
+      nlines[n] = split(text[n], tl, "\n") - 1
+    }
+    END {
+      if (n > 0) finish()
+      lower = tolower(body); gsub(/[^a-z0-9_]+/, " ", lower)
+      c = split(lower, tk, " ")
+      for (i = 1; i <= c; i++) {
+        t = tk[i]
+        if (length(t) < 4 || t in stop || seen[t]++) continue
+        u = t; if (gsub(/[a-z]/, "", u) < 4) continue
+        kw[++nk] = t
+      }
+      for (i = 1; i <= nk; i++) {
+        cnt = 0
+        for (j = 1; j <= m; j++) if ((inj[j], kw[i]) in bt) cnt++
+        if (m >= 20 && cnt > 0.2 * m) delete keep[kw[i]]; else keep[kw[i]] = 1
+      }
+      for (j = 1; j <= m; j++) {
+        e = inj[j]; hits = 0; thits = 0
+        for (i = 1; i <= nk; i++) if (kw[i] in keep) {
+          if ((e, kw[i]) in bt) hits++
+          if ((e, kw[i]) in tt) thits++
+        }
+        if (hits >= 2 && thits >= 1) { nc++; ce[nc] = e; ch[nc] = hits }
+      }
+      for (i = 1; i <= nc; i++) {
+        best = i
+        for (j = i + 1; j <= nc; j++) {
+          if (ch[j] > ch[best] || (ch[j] == ch[best] && id[ce[j]] + 0 > id[ce[best]] + 0)) best = j
+        }
+        tmp = ce[i]; ce[i] = ce[best]; ce[best] = tmp
+        tmp = ch[i]; ch[i] = ch[best]; ch[best] = tmp
+      }
+      out = 0; total = 0
+      for (i = 1; i <= nc && out < maxe; i++) {
+        e = ce[i]
+        if (total + nlines[e] > maxl) continue
+        printf "%s", text[e]
+        out++; total += nlines[e]
+      }
+    }
+  ' "$file" - 2> /dev/null || true
 }
 
 # select_default_lessons <file> — the critical set, when nothing matched.
@@ -1638,21 +1709,9 @@ No proposal text was provided (BOUCLE_RETRO_PROPOSAL empty). Abort cleanly: stat
         local_lessons="/nonexistent"
       fi
 
-      # Extract keywords from the issue body (lowercase, alphanumeric,
-      # deduplicated, max 20) and match both sources against them.
-      local keywords=""
-      if [ -n "${BOUCLE_ISSUE_BODY:-}" ]; then
-        keywords=$(printf '%s' "$BOUCLE_ISSUE_BODY" \
-          | tr '[:upper:]' '[:lower:]' \
-          | grep -oE '[a-z]{4,}' \
-          | sort -u \
-          | head -20 \
-          | paste -sd'|' - 2> /dev/null || echo "")
-      fi
-
       local engine_block local_block
-      engine_block=$(select_lessons "$engine_lessons" "$keywords" 80)
-      local_block=$(select_lessons "$local_lessons" "$keywords" 40)
+      engine_block=$(select_lessons "$engine_lessons" "${BOUCLE_ISSUE_BODY:-}" 5 80)
+      local_block=$(select_lessons "$local_lessons" "${BOUCLE_ISSUE_BODY:-}" 5 40)
       # Nothing matched anywhere: fall back to the engine's critical set, so a
       # run is never left with no operating principles at all.
       local lessons_source="matched"
