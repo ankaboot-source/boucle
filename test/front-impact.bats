@@ -14,6 +14,7 @@
 setup() {
   load 'test_helper/bats-support/load'
   load 'test_helper/bats-assert/load'
+  bats_require_minimum_version 1.5.0
 
   REPO=$(mktemp -d)
   git init -q --bare "$REPO/origin.git"
@@ -548,4 +549,107 @@ source_worker() {
   [ "$output" = 1 ]
   run grep -cF 'export BOUCLE_FRONT_IMPACT_NONE=1' "$ROOT/lib/boucle-ci/reviewer.sh"
   [ "$output" = 1 ]
+}
+
+# ── CLI: bin/boucle front-impact ─────────────────────────────────────────
+#
+# The harness asks the same rule as the worker. Exit 1 prints the
+# `Preview: none` line to paste in the MR; exit 0 prints the reason the MR
+# must carry a preview URL or an embedded screenshot.
+
+cli() {
+  (cd "$REPO/work" && "$ROOT/bin/boucle" front-impact "$@")
+}
+
+@test "front-impact: no front impact — exit 1, the Preview: none line to paste" {
+  commit_change README.md
+  # The rule's inputs are logged on stderr; stdout is the line to paste.
+  run --separate-stderr cli
+  [ "$status" -eq 1 ]
+  assert_output "Preview: none — no front-end impact: every changed file is outside the front surface (README.md). Reviewed via diff. <!-- boucle:front-impact v=1 result=none -->"
+  case "$stderr" in
+    *"[boucle] front-impact rule: BOUCLE_PROFILE=unset BOUCLE_FRONT_PATHS=unset BOUCLE_NONFRONT_PATHS=unset"*) ;;
+    *) fail "the rule's inputs are not logged on stderr: $stderr" ;;
+  esac
+}
+
+@test "front-impact: a path outside every list — exit 0, the path and what the MR must carry" {
+  commit_change scripts/notify.mjs
+  run cli
+  [ "$status" -eq 0 ]
+  assert_output --partial "front-impact: undetermined"
+  assert_output --partial "scripts/notify.mjs"
+  assert_output --partial "BOUCLE_FRONT_PATHS or BOUCLE_NONFRONT_PATHS"
+  assert_output --partial "The MR MUST carry a preview URL or an embedded screenshot"
+}
+
+@test "front-impact: a front path — exit 0, yes" {
+  commit_change src/pages/index.astro
+  BOUCLE_FRONT_PATHS="src/**" run cli
+  [ "$status" -eq 0 ]
+  assert_output --partial "front-impact: yes"
+  assert_output --partial "src/pages/index.astro"
+  assert_output --partial "The MR MUST carry a preview URL or an embedded screenshot"
+}
+
+@test "front-impact: nothing to list — exit 0, undetermined, no path to declare" {
+  run cli
+  [ "$status" -eq 0 ]
+  assert_output --partial "front-impact: undetermined"
+  refute_output --partial "BOUCLE_FRONT_PATHS or BOUCLE_NONFRONT_PATHS"
+}
+
+@test "front-impact: a value declared in the root .gitlab-ci.yml top-level variables applies" {
+  printf 'variables:\n  BOUCLE_NONFRONT_PATHS: "scripts/**"\n\nworker:\n  variables:\n    BOUCLE_NONFRONT_PATHS: "src/**"\n' > .gitlab-ci.yml
+  commit_change scripts/notify.mjs
+  run cli
+  [ "$status" -eq 1 ]
+  assert_output --partial "Preview: none — no front-end impact"
+}
+
+@test "front-impact: an unquoted shim value with a trailing comment applies" {
+  printf 'variables:\n  BOUCLE_NONFRONT_PATHS: scripts/** # declared in the shim\n' > .gitlab-ci.yml
+  commit_change scripts/notify.mjs
+  run cli
+  [ "$status" -eq 1 ]
+  assert_output --partial "Preview: none — no front-end impact"
+}
+
+@test "front-impact: an exported value wins over the shim" {
+  printf 'variables:\n  BOUCLE_NONFRONT_PATHS: "scripts/**"\n' > .gitlab-ci.yml
+  commit_change scripts/notify.mjs
+  BOUCLE_NONFRONT_PATHS="lib/**" run cli
+  [ "$status" -eq 0 ]
+}
+
+@test "front-impact: BOUCLE_PROFILE=infra in the shim gives the infra line for any change" {
+  printf 'variables:\n  BOUCLE_PROFILE: "infra"\n' > .gitlab-ci.yml
+  commit_change src/pages/index.astro
+  run --separate-stderr cli
+  [ "$status" -eq 1 ]
+  assert_output "Preview: none — no front-end impact: this repository publishes no site (BOUCLE_PROFILE=infra). Reviewed via diff. <!-- boucle:front-impact v=1 result=none -->"
+}
+
+@test "front-impact: <branch> compares against that branch of origin" {
+  commit_change src/pages/index.astro
+  git push -q origin HEAD:refs/heads/develop
+  commit_change README.md
+  run cli develop
+  [ "$status" -eq 1 ]
+  run cli main
+  [ "$status" -eq 0 ]
+  assert_output --partial "src/pages/index.astro"
+}
+
+@test "front-impact: a base branch origin does not have — exit 0, undetermined" {
+  commit_change README.md
+  run cli nosuchbranch
+  [ "$status" -eq 0 ]
+  assert_output --partial "front-impact: undetermined"
+}
+
+@test "boucle help lists front-impact" {
+  run "$ROOT/bin/boucle" help
+  assert_success
+  assert_output --partial "front-impact [branch]"
 }
