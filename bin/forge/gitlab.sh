@@ -72,7 +72,7 @@ forge_issue_labels_get() {
 }
 
 forge_issue_labels_set() {
-  local iid="$1" labels="$2"
+  local iid="$1" labels="$2" assignee="${3:-}"
   # Idempotence: skip if all labels already present
   local current_all
   current_all=$(forge_issue_labels_get "$iid")
@@ -84,7 +84,27 @@ forge_issue_labels_set() {
       break
     }
   done
-  [ "$all_present" = true ] && return 0
+  if [ "$all_present" = true ]; then
+    # The short-circuit is about the labels only: a requested assignee still
+    # lands (#375).
+    [ -n "$assignee" ] && forge_issue_assign "$iid" "$assignee"
+    return 0
+  fi
+  if [ -n "$assignee" ]; then
+    # Labels and assignee ride ONE request (#375). Each issue update is a
+    # webhook the router then has to process, and almost every one of them
+    # is a no-op: two requests here were two pipelines for nothing.
+    #
+    # Sent with curl, like forge_issue_assign. `glab api` has no
+    # --data-urlencode and rejects the flag before sending anything; the
+    # fail-open `|| true` would swallow that rejection, and every transition
+    # would silently write nothing.
+    curl -s -o /dev/null -X PUT "https://$BOUCLE_FORGE_HOST/api/v4/projects/$BOUCLE_PROJECT_ID/issues/$iid" \
+      --header "PRIVATE-TOKEN: $BOUCLE_TOKEN" \
+      --data-urlencode "labels=$labels" \
+      --data-urlencode "assignee_ids[]=$assignee" 2> /dev/null || true
+    return 0
+  fi
   glab api --hostname "$BOUCLE_FORGE_HOST" -X PUT "/projects/$BOUCLE_PROJECT_ID/issues/$iid" \
     -f labels="$labels" > /dev/null 2>&1 || true
 }
@@ -323,7 +343,7 @@ forge_mr_lookup_by_branch() {
     fi
     printf '%s\n' "$listed" \
       | forge_merge_pages \
-      | jq -r --arg prefix "$branch" '[.[] | select(.source_branch | startswith($prefix))] | first | .iid // empty' 2> /dev/null || true
+      | jq -r --arg re "^${branch}(-|$)" '[.[] | select((.source_branch // "") | test($re))] | first | .iid // empty' 2> /dev/null || true
     return 0
   fi
   glab api --hostname "$BOUCLE_FORGE_HOST" \
@@ -904,6 +924,13 @@ forge_trigger_token_status() {
 forge_trigger_role() {
   local issue_iid="$1" role="$2"
   shift 2
+  # An empty role is a triage launch: the doctor's recoveries and triage's
+  # sub-issue launch call chain_to_role "$IID" "". A role-less trigger
+  # request creates an intake-only pipeline whose dispatch aborts — a
+  # request sent by a job carries no webhook body, so there is no payload to
+  # route (#371). Target the triage role instead, which is what the same
+  # call already means on GitHub.
+  [ -n "$role" ] || role="triage"
   local -a args=(
     -s -X POST "https://$BOUCLE_FORGE_HOST/api/v4/projects/$BOUCLE_PROJECT_ID/trigger/pipeline"
     -F "token=$BOUCLE_TRIGGER_TOKEN" -F "ref=${BOUCLE_DEFAULT_BRANCH:-${CI_DEFAULT_BRANCH:-master}}"
@@ -933,6 +960,17 @@ forge_trigger_role() {
     echo "[boucle] WARN: forge_trigger_role issue=$issue_iid role=${role:-none} → HTTP ${http_code:-000}" \
       "(trigger pipeline NOT created — dead/revoked trigger token would also kill the webhook; check the doctor trigger-health line on the status board)" >&2
   fi
+}
+
+# forge_triage_handoff <issue_iid>
+#
+# Hand an issue from the webhook router to the triage stage. A webhook
+# pipeline on GitLab is intake only: it contains dispatch and nothing else,
+# so a no-op costs one job and not two (#371). Triage runs in its own role
+# pipeline, like every other role.
+forge_triage_handoff() {
+  local issue_iid="${1:?forge_triage_handoff <issue_iid>}"
+  forge_trigger_role "$issue_iid" "triage"
 }
 
 forge_pipeline_list_active() {
@@ -992,6 +1030,55 @@ forge_pipeline_status_for_ref() {
     return
   }
   echo "$pipelines" | jq -r '.[0].status // "unknown"' 2> /dev/null || echo "unknown"
+}
+
+# forge_intake_counts <since_iso>
+#
+# Counts, among the project's jobs created since <since_iso> (RFC 3339), the
+# `dispatch` jobs — one per webhook event — and the role jobs — one per role
+# pipeline. Reads the job list newest first, page by page, and stops on the
+# first page whose oldest job predates the window. After
+# BOUCLE_INTAKE_MAX_PAGES pages (default 20) it stops anyway and reports
+# complete=0: the counts are then lower bounds. An unreadable first listing
+# prints nothing — the count is unknown, never zero (#372).
+forge_intake_counts() {
+  local since="${1:-}" page=1 max_pages="${BOUCLE_INTAKE_MAX_PAGES:-20}"
+  local webhook=0 role=0 complete=1 jobs page_counts page_w page_r oldest
+  [ -n "$since" ] || return 0
+  case "$max_pages" in '' | *[!0-9]*) max_pages=20 ;; esac
+  while [ "$page" -le "$max_pages" ]; do
+    jobs=$(glab api --hostname "${BOUCLE_FORGE_HOST:-}" \
+      "/projects/${BOUCLE_PROJECT_ID:-}/jobs?per_page=100&page=$page" 2> /dev/null) || jobs=""
+    if [ -z "$jobs" ]; then
+      # Nothing readable at all is "unknown", not "zero jobs".
+      [ "$page" -eq 1 ] && return 0
+      break
+    fi
+    page_counts=$(printf '%s' "$jobs" | jq -r --arg since "$since" '
+      ([.[] | select((.created_at // "") >= $since and .name == "dispatch")] | length) as $w
+      | ([.[] | select((.created_at // "") >= $since
+          and (.name as $n | ["triage", "worker", "reviewer", "merger", "automerge", "post-merge",
+                             "catchup", "e2e", "retro", "cmd-log", "cmd-status", "cmd-help"] | index($n) != null))]
+         | length) as $r
+      | (if length > 0 then ([.[].created_at] | min) else "" end) as $oldest
+      | "\($w) \($r) \($oldest)"' 2> /dev/null) || page_counts=""
+    if [ -z "$page_counts" ]; then
+      return 0
+    fi
+    read -r page_w page_r oldest <<< "$page_counts"
+    case "$page_w$page_r" in '' | *[!0-9]*) return 0 ;; esac
+    webhook=$((webhook + page_w))
+    role=$((role + page_r))
+    # An empty page is the end of the list; a page that already reaches
+    # before the window has counted everything the window holds.
+    if [ -z "$oldest" ] || [[ "$oldest" < "$since" ]]; then
+      break
+    fi
+    page=$((page + 1))
+  done
+  [ "$page" -le "$max_pages" ] || complete=0
+  printf 'webhook=%d role=%d total=%d complete=%d\n' \
+    "$webhook" "$role" "$((webhook + role))" "$complete"
 }
 
 # ── User / bot resolution ─────────────────────────────────────────────────
