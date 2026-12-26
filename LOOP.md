@@ -1646,7 +1646,7 @@ and the last build is the one that shipped.
 **Where it lands.** `.boucle-state/<issue>/health.jsonl` gains `lessons` (an
 array) and `lessons_source` per run; the per-issue row on the `boucle/metrics`
 branch gains `lessons`, `lessons_n` and `runs_lessons_default` /
-`runs_lessons_withheld` / `runs_lessons_unbuilt`, and its `schema` is **2**.
+`runs_lessons_withheld` / `runs_lessons_unbuilt`, and its `schema` is **4**.
 Every schema-1 key keeps its name and meaning — the addition is additive.
 Fail-open throughout, like every other measurement here: an unwritable state
 directory is a missing row, never an exit code.
@@ -1661,6 +1661,43 @@ re-synced on every engine update, and selected by nothing. A lesson that
 appears in every row is not being retrieved — it is being paid for on every
 run, and belongs in the system prompt instead. Neither is visible without
 this, and both are decisions about a file that only grows.
+
+**Which lessons were violated.** The reviewer's final verdict carries a
+`Violated lessons:` line right after `VERDICT:` — the ids of the lessons in
+its prompt whose `❌` the work reproduces (`e<N>` an engine lesson, `l<N>` a
+lesson of the repository's own file), comma-separated, or `none`. CI parses
+the first line matching `^Violated lessons:`: tokens split on commas and
+spaces, a bare number recorded as an engine id, and `none` a declared run
+with no violation. The reviewer's health row gains `violated` (an array) and
+`violations_declared` (`true` when the line is present, `none` included;
+absent — or an empty verdict — is `false`, an undeclared run, never a clean
+one). The metrics row gains four keys from the reviewer rows that declared:
+`violations` (the sorted unique ids), `violations_n` (their count),
+`runs_violations_declared` (reviewer rows that declared, `none` included) and
+`runs_pass_with_violations` (reviewer rows whose outcome is `pass` while
+naming a violation). An issue with no health data carries them as `[]`, `0`,
+`0`, `0`.
+
+`bin/skills-stats --per-lesson` adds a `VIOLATED` column to its per-lesson
+table (issues whose row lists the lesson in `violations`) and a second table,
+**Carried and violated**: one line per lesson that appears in both `lessons`
+and `violations` — id, issues carried, issues violated, and the lesson's
+title read from the file its id prefix names. A caveat above the tables says
+the violations are declared by the reviewer, not measured: N issues counted,
+M with no run that declared are unmeasured, not clean, and P verdicts passed
+while naming a violation.
+
+The retro digest carries a `## Lessons carried and violated
+(reviewer-declared)` section after "Recent lesson titles": one line per
+lesson declared violated in at least one issue, `- e12 — 3 issues — <title>`,
+most issues first, scrubbed with the rest of the digest.
+
+**What the measurement does not see.** It sees only lessons that were in the
+reviewer's prompt. It sees only violations the reviewer noticed and wrote on
+the line. It is not checked by a machine: a verdict that declares no
+violation is a declared run, not a verified clean run. A PASS that names a
+violation is recorded as it is and counted in `runs_pass_with_violations` —
+whether that count justifies a mechanical override is for the data to say.
 
 ## Cost accounting
 
@@ -1916,7 +1953,7 @@ writer records drops out instead of becoming `0`, and a sum over nothing is
 
 `coverage` summarises them per row: `complete` (no gap), `partial` (some
 fields unknown) or `no-data` (nothing measurable at all). The row's `schema`
-is **3**; every schema-1 and schema-2 key keeps its name and meaning.
+is **4**; every schema-1, schema-2 and schema-3 key keeps its name and meaning.
 
 **Emission is mandatory: no health log still publishes a row.** A terminal
 transition with no readable `health.jsonl` used to publish nothing ("no

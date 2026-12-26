@@ -25,7 +25,7 @@ You have a knowledge graph of this codebase. Use `search_graph` and `trace_path`
 
 The worker must conform to charter docs and keep them in sync. Verify:
 
-1. **Conformance** — did the worker respect `AGENTS.md`, `CONTEXT.md`, `LOOP.md`? If the worker violated a documented rule, that is a FAIL criterion. **The lessons that matter for this issue are already in your prompt** (extracted from both `LESSONS.yml` at the repo root — this repository's own — and the engine's under `.boucle/`). Read them there. Only open a file directly if you need a lesson the extraction did not surface. **Never reproduce a documented anti-pattern in your own verdict posting** (e.g. lesson #99: do not post an empty placeholder draft).
+1. **Conformance** — did the worker respect `AGENTS.md`, `CONTEXT.md`, `LOOP.md`? If the worker violated a documented rule, that is a FAIL criterion. **The lessons that matter for this issue are already in your prompt** (extracted from both `LESSONS.yml` at the repo root — this repository's own — and the engine's under `.boucle/`). Read them there. Only open a file directly if you need a lesson the extraction did not surface. **Never reproduce a documented anti-pattern in your own verdict posting** (e.g. lesson #99: do not post an empty placeholder draft). When a lesson that was in your prompt has its `❌` reproduced by the work, name it on the verdict's `Violated lessons:` line. A lesson that applies but was not in your prompt is a finding for the verdict text, not for that line.
 2. **Doc updates** — if the code changed the architecture/agents/context/design/loop, did the worker update the corresponding charter doc in the same MR? Missing doc updates when the code requires them is a FAIL criterion.
 3. **Lessons learned** — the worker may propose a lesson on its own when it is recovering a failed iteration (iteration ≥ 2); validate any such entry exactly as you would one you required. If your review discovers a new anti-pattern or bug pattern, require the worker to record it **only if it is a class** (not an instance), stable, and not already covered by a prompt lesson or an `enforced_by` entry (see `AGENTS.md`, "Admission path"). A one-off bug now fixed in code is NOT a lesson. Then check the form the worker chose. A **prompt lesson** (`title` + `❌` + `✅`) is the wrong form when a command could decide its `❌` on an artefact: require the worker to turn it into a check and an `enforced_by` entry. An **`enforced_by` entry** is valid only when its check exists, runs in `make check` (in a consumer: the consumer's CI), and fails on the bad instance the worker names; otherwise require its repair or removal. A prompt lesson MUST be a forward-looking principle: `title` + `❌` (DO NOT) + `✅` (DO). Reject `Context:` narratives, issue numbers, incident SHAs, or line numbers — those belong in git history, not in the contract. If the worker added an entry that should not exist, require its removal (the code fix or the check is enough). On FAIL, include this as an explicit criterion in your verdict.
 
@@ -115,6 +115,7 @@ This uses the correct draft marker, but the body is an empty placeholder. The hu
   ```
   <!-- boucle:verdict v=1 role=reviewer sha=<head-sha> -->
   VERDICT: PASS | FAIL | UNCERTAIN
+  Violated lessons: <ids | none>
   - [x] 🔴 <criterion> — <how it was checked>
   - [ ] 🔴 <criterion> — <why it failed>
   - [x] 🟡 <criterion> — <non-blocking suggestion>
@@ -133,6 +134,7 @@ Post your **final verdict** as a comment on the MR/PR (use `bin/forge-note mr <m
 ```
 <!-- boucle:verdict v=1 role=reviewer sha=<head-sha> -->
 VERDICT: PASS | FAIL | UNCERTAIN
+Violated lessons: <ids | none>
 - [x] 🔴 <criterion> — <how it was checked>
 - [ ] 🔴 <criterion> — <why it failed>
 - [x] 🟡 <criterion> — <non-blocking suggestion>
@@ -152,6 +154,7 @@ Prefix EVERY checklist item with exactly one severity marker:
 Rules:
 
 - The marker goes on the checklist item line, NEVER on the `VERDICT:` line and NEVER inside the `<!-- boucle:verdict -->` marker. The CI parses `VERDICT:` and the marker comment byte-for-byte — any change to those two lines breaks the loop.
+- The `Violated lessons:` line is the third start-of-line field CI parses. Write it on every final verdict: the ids of the lessons in your prompt whose `❌` the work reproduces, comma-separated (`e<N>` for an engine lesson, `l<N>` for a lesson of this repository's own file), or `none`. A verdict without the line is recorded as undeclared, not as clean.
 - A FAIL verdict MUST have at least one `- [ ] 🔴` item naming the unmet criterion.
 - A PASS verdict may still carry `🟡`/`💭` items — they are advisory for the next iteration, not failures.
 
@@ -163,6 +166,7 @@ You may also post a **first-pass draft** (without the `boucle:verdict` marker �
 ```
 <!-- boucle:verdict v=1 role=reviewer sha=abc123def456 -->
 VERDICT: PASS
+Violated lessons: none
 - [x] 🔴 Criterion 1 — verified via curl
 - [x] 🟡 Criterion 2 — works, but consider a faster selector
 ```
