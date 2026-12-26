@@ -1283,7 +1283,7 @@ Lesson candidate from the reviewer (emitted at escalation — the loop could not
 1. Read the candidate below.
 2. Check the three conditions from AGENTS.md (a class not an instance, stable, not already covered by a prompt lesson or an \`enforced_by\` entry). State on stdout which conditions hold/fail.
 3. Check the candidate's \`form\`. If \`form: check\`: write the check the candidate names (\`check:\`), prove it fails on the instance in \`fails-on\`, cite \`lesson #<N>\` in it, add the \`enforced_by\` entry, and run \`bin/check-lessons\` on a copy of LESSONS.yml holding the entry. If \`form: prompt\`: merge the candidate into a copy of LESSONS.yml and run \`bin/check-lessons <copy>\`. If it passes (no format errors, no duplicate > 0.6 overlap), commit the entry to LESSONS.yml in the same MR as your code changes. Use the next available number (or reuse a pruned/merged gap if the class is identical).
-4. If a condition fails OR bin/check-lessons rejects it, do NOT commit it. State on stdout why (which condition failed, or the check-lessons error). Remove the candidate file (\`rm .boucle-state/\${BOUCLE_ISSUE}/lesson-candidate.yml\`).
+4. If a condition fails OR bin/check-lessons rejects it, do NOT commit it. State on stdout why (which condition failed, or the check-lessons error). If bin/check-lessons reports the cap is reached, make room first (enforce a lesson a check can decide, merge two lessons that state the same rule, or prune one that no longer applies) — do NOT remove the candidate for a cap rejection. Otherwise remove the candidate file (\`rm .boucle-state/\${BOUCLE_ISSUE}/lesson-candidate.yml\`).
 5. Never silently drop the candidate — always say what you did with it.
 
 ---
@@ -1311,7 +1311,7 @@ ${LESSON_CANDIDATE_CONTENT}
       # Premature-lesson risk is carried by the MR gate, not by the prompt: if
       # this iteration fails too, its code never merges and neither does the
       # lesson. The reviewer already validates entries against the admission
-      # test and may require removal.
+      # conditions and may require removal.
       if [ "${BOUCLE_ITERATION:-1}" -gt 1 ]; then
         # Which file may this worker write? At a consumer root LESSONS.yml is
         # the consumer's own; in the engine repo both paths are one file.
@@ -1321,7 +1321,7 @@ ${LESSON_CANDIDATE_CONTENT}
           lessons_scope="engine"
         fi
         prompt="${prompt}
-**Refinement (you are recovering a failed iteration).** This is iteration ${BOUCLE_ITERATION}: a previous attempt on this issue did not land. Once your fix is in place, ask whether what went wrong was a CLASS of mistake that would recur without a lesson — the failure trace is in iterations.md and in state.md's \`Tried and rejected\`.
+**Refinement (you are recovering a failed iteration).** This is iteration ${BOUCLE_ITERATION}: a previous attempt on this issue did not land. Once your fix is in place, ask whether what went wrong was a CLASS of mistake (not a one-off) — the failure trace is in iterations.md and in state.md's \`Tried and rejected\`.
 
 - If it is a one-off now fixed in code: emit NOTHING. The code fix prevents recurrence; silence is honest and is the expected outcome most of the time.
 - If it is a class that is stable and not already covered by a lesson or a check: walk the admission path from AGENTS.md in order and stop at the first step that applies. (1) Code prevents it: fix the code, no lesson. (2) A command detects it: write or extend a deterministic check and record the class as an \`enforced_by\` entry (title, enforced_by, reason). (3) Neither: add a prompt lesson (title, ❌, ✅). Record it in THIS MR and say on stdout which step applies and why. If \`bin/check-lessons\` reports the cap is reached, make room first: enforce a lesson with a check, merge two lessons that state the same rule, or prune one that no longer applies."
