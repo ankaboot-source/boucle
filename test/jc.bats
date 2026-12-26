@@ -1853,7 +1853,7 @@ YAML
   run bash -c "ISSUE=42; BOUCLE_ITERATION=2; source '$TMPF'; build_prompt worker"
   assert_success
   assert_output --partial "Refinement (you are recovering a failed iteration)"
-  assert_output --partial "four-point admission test"
+  assert_output --partial "walk the admission path from AGENTS.md"
   # Silence must stay the expected outcome, or the file fills with
   # restatements of the charter.
   assert_output --partial "emit NOTHING"
@@ -1887,6 +1887,31 @@ YAML
   assert_output --partial "Refinement (you are recovering a failed iteration)"
   refute_output --partial "Specific to this repository"
   rm -rf "$TMPF" "$H"
+}
+
+@test "build_prompt: the refinement states the admission path in order" {
+  # same setup as "build_prompt: in a consumer, the refinement names the repo file"
+  TMPF=$(mktemp)
+  W=$(mktemp -d)
+  H=$(mktemp -d)
+  printf '1:\n  title: x\n' > "$W/LESSONS.yml"
+  printf '1:\n  title: y\n' > "$H/LESSONS.yml"
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=42; BOUCLE_ITERATION=2; BOUCLE_WORKSPACE='$W'; BOUCLE_HOME='$H'; source '$TMPF'; build_prompt worker"
+  assert_success
+  [[ "$output" == *"Code prevents it"*"A command detects it"*"Neither: add a prompt lesson"* ]]
+  [[ "$output" == *"cap is reached"* ]]
+  rm -rf "$TMPF" "$W" "$H"
+}
+
+@test "build_prompt: the reviewer candidate template carries a form field" {
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=7; BOUCLE_ITERATION=5; BOUCLE_MAX_ITERATIONS=5; source '$TMPF'; build_prompt reviewer"
+  assert_success
+  [[ "$output" == *"form: <check|prompt>"* ]]
+  [[ "$output" == *"fails-on:"* ]]
+  rm -f "$TMPF"
 }
 
 # ── the two lesson files are merged, never overridden (A6) ────────────
