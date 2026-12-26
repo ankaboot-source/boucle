@@ -730,6 +730,9 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_DOCTOR_ON_DISPATCH` | `auto` | Run the doctor sweep at the end of `dispatch`, so recovery rides the webhooks that arrive instead of a schedule that mostly does not. `auto` = on for GitHub, off for GitLab; `true`/`false` force. Measured on the engine's own GitHub workflow over 20 days: `*/10 * * * *` asks for 144 firings a day and GitHub delivers 9.3 (6.5%), median gap 54 min, p90 4.5 h, worst 5.7 days — and the delivered minutes are flat across all six `/10` buckets, so the firings are dropped, not delayed. `auto` stays off on GitLab because there is no equivalent measurement in hand. The schedule remains as the backstop. |
 | `BOUCLE_DOCTOR_ON_DISPATCH_INTERVAL` | `600` | Minimum seconds between two opportunistic sweeps. Stamped in the `BOUCLE_DOCTOR_LAST_SWEEP` forge variable rather than `$BOUCLE_STATE_CACHE`, which is `$HOME` on a GitHub-hosted runner and therefore ephemeral — a rate limit that never persists is not a rate limit. A non-numeric value falls back to the default rather than disabling the limit. |
 | `BOUCLE_DOCTOR_CRON` | `*/10 * * * *` | Recommended doctor-schedule cadence. The doctor runs on a forge schedule (GitLab Schedules / GitHub `on.schedule`), not in this YAML, so the engine cannot read this value at runtime — it is the cadence `bin/setup --profile infra` prints and the operator recreates in the schedule. Use a slower cron on schedule-noise-sensitive infra repos (the sweep is fingerprint-optimized). See §Non-site consumer (infra). |
+| `BOUCLE_INTAKE_REFRESH` | `3600` | Minimum seconds between two computations of the 24 h intake summary (webhook events and role pipelines). Stored in `BOUCLE_INTAKE_SUMMARY`; shown on the status board. A non-numeric value falls back to the default. See §Intake noise. |
+| `BOUCLE_INTAKE_SUMMARY` | *(auto-managed)* | `<epoch>\|webhook=<n> role=<m> total=<k> complete=<0\|1>`, written by the doctor and read by the status board. Do not set by hand. |
+| `BOUCLE_INTAKE_MAX_PAGES` | `20` | Upper bound on the pages of 100 jobs the GitLab intake count reads. Past it the summary reports lower bounds (`complete=0`). |
 | `BOUCLE_MAX_ITERATIONS` | `5` | Max worker re-runs per issue before escalation. |
 | `BOUCLE_STALENESS_THRESHOLD` | `2400` | Seconds before a stuck issue is re-triggered (must exceed max job timeout, 30 min). |
 | `BOUCLE_SCHEDULES_ENABLED` | `false` | Opt-in: create issues from `.boucle/schedules/*.md` when their cron is due. |
@@ -1085,6 +1088,10 @@ The doctor maintains one issue, `➰ boucle — status board` (label
 - It is **never dispatched**. Creating it fires an issue webhook like any
   other, so the dispatcher exits early on `boucle:board` — otherwise the
   loop would start working on itself.
+- It carries **one intake line** — `Intake (24 h, as of <time>): N webhook
+  events → M role pipelines` — when the doctor has stored a summary fresher
+  than 48 h. It reads a value the doctor computed; the board never counts on
+  its own. See [Intake noise](#intake-noise).
 - Deleting it by hand simply makes the next sweep recreate it.
 
 The board is refreshed on **every state transition** (hooked into
@@ -1092,6 +1099,34 @@ The board is refreshed on **every state transition** (hooked into
 a write) and on **every doctor sweep** (backstop). The transition-driven
 refresh is webhook-reliable; the doctor sweep catches any refresh that failed
 silently. An unchanged body produces zero writes in both paths.
+
+## Intake noise
+
+The webhook router receives every issue, note and merge-request event of
+the project. Most of them produce no work: writes of the loop itself coming
+back as events, closed issues, system notes, or activity on issues that never
+entered the loop. On a consumer measured over 10.5 days, 505 webhook
+pipelines led to 5 worker runs, 5 completed reviews and 4 triages.
+
+Every no-op of `dispatch` prints one machine-readable line:
+
+```
+[boucle] skip: <code>
+```
+
+`<code>` comes from a closed vocabulary listed at the top of
+`lib/boucle-ci/dispatch.sh` (`bot-actor`, `closed-issue`, `chained`,
+`not-owned`, …). A test (`test/dispatch-skip-reasons.bats`) fails when a
+no-op path prints no code, uses a code outside the vocabulary, or leaves a
+declared code unused.
+
+The doctor turns these counts into one summary of the last 24 hours: how
+many `dispatch` jobs ran (one per webhook event) and how many role jobs
+followed (one per role pipeline). It recomputes it at most once per
+`BOUCLE_INTAKE_REFRESH` seconds, stores it in the forge variable
+`BOUCLE_INTAKE_SUMMARY` and logs `[boucle:intake] 24h: …`. The status board
+shows the stored value. On GitHub the count is not implemented: the doctor
+logs that it is not available and the board shows no intake line.
 
 ## Auto-improvement — the retro
 

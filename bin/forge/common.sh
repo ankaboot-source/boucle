@@ -357,6 +357,16 @@ forge_reaction_canonical() {
 #   dispatch only (#371); GitHub: no-op, the workflow's dispatch job hands
 #   the issue to its in-run triage job through the `issue-iid` output.)
 #
+# forge_intake_counts <since_iso>
+#   Count the loop's pipelines created since <since_iso> (RFC 3339):
+#   `dispatch` jobs, one per webhook event, and role jobs, one per role
+#   pipeline. Prints `webhook=<n> role=<m> total=<k> complete=<0|1>` on
+#   stdout. complete=0: the listing stopped before covering the window, so
+#   the counts are lower bounds. Prints nothing when the forge cannot count;
+#   callers MUST read empty as "unknown", never as zero.
+#   (GitLab: /projects/:id/jobs, newest first, bounded page count;
+#   GitHub: not implemented.)
+#
 # forge_pipeline_list_active <issue_iid>
 #   List active pipelines/workflow runs for an issue. "Active" covers
 #   every not-yet-started state too: GitLab created/pending/running,

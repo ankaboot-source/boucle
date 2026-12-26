@@ -117,6 +117,39 @@ doctor_metrics_reconcile_closed() {
   [ "$published" -eq 0 ] || echo "  → reconciled metrics for $published recently closed issue(s)"
 }
 
+# doctor_intake_summary — keep the 24 h intake summary the board shows
+# (#372): how many webhook events reached the router, how many role
+# pipelines followed. Recomputed at most once per BOUCLE_INTAKE_REFRESH
+# seconds (default 3600) and stored in the forge variable
+# BOUCLE_INTAKE_SUMMARY, so the rate limit survives an ephemeral runner. The
+# board reads the stored value: a line recomputed on every render would
+# change the board body on every event, and each board edit is a forge write
+# and a webhook. A forge that cannot count stores nothing and says so.
+doctor_intake_summary() {
+  local refresh="${BOUCLE_INTAKE_REFRESH:-3600}" now last since counts
+  case "$refresh" in '' | *[!0-9]*) refresh=3600 ;; esac
+  now=$(date +%s)
+  last=$(forge_ci_var_get BOUCLE_INTAKE_SUMMARY 2> /dev/null | cut -d'|' -f1 | tr -dc '0-9' || true)
+  if [ -n "$last" ] && [ $((now - last)) -lt "$refresh" ]; then
+    echo "[boucle:intake] summary fresh ($((now - last))s old, refresh interval ${refresh}s)"
+    return 0
+  fi
+  since=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ 2> /dev/null \
+    || date -u -v-24H +%Y-%m-%dT%H:%M:%SZ 2> /dev/null || echo "")
+  counts=""
+  [ -n "$since" ] && counts=$(forge_intake_counts "$since" 2> /dev/null || true)
+  if [ -z "$counts" ]; then
+    echo "[boucle:intake] intake counts not available on this forge or project"
+    return 0
+  fi
+  forge_ci_var_set BOUCLE_INTAKE_SUMMARY "$now|$counts" false false > /dev/null 2>&1 || true
+  local webhook role bound=""
+  webhook=$(printf '%s' "$counts" | sed -n 's/.*webhook=\([0-9]*\).*/\1/p')
+  role=$(printf '%s' "$counts" | sed -n 's/.*role=\([0-9]*\).*/\1/p')
+  case "$counts" in *complete=0) bound=" (lower bound: the job listing hit its page cap)" ;; esac
+  echo "[boucle:intake] 24h: ${webhook:-?} webhook events, ${role:-?} role pipelines${bound}"
+}
+
 boucle_ci_doctor() {
   # Disable pipefail: grep in $(...) exits 1 on no-match, killing the script
   # under set -eo pipefail. Without pipefail, the var is just empty (which
@@ -173,6 +206,12 @@ boucle_ci_doctor() {
       echo "[boucle] trigger health: inconclusive — the probe could not confirm the token, so it is NOT reported dead. Check forge API access, BOUCLE_PROJECT_ID vs the CI project id, and token visibility before rotating anything." >&2
       ;;
   esac
+
+  # ── Intake summary (#372) ─────────────────────────────────────────────
+  # Before the fingerprint early return: a monitor pass has nothing to
+  # recover and is still the job that keeps the summary fresh. Rate-limited
+  # inside the function; one variable read when the summary is fresh.
+  doctor_intake_summary || true
 
   # ── Adaptive cadence (#38) ─────────────────────────────────────────────
   # The doctor runs on a fixed schedule and always performs the full sweep.
