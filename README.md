@@ -81,7 +81,8 @@ A harness made for humans, by an indie product builder for product builders.
   own pipeline (`external` mode).
 - **Three review modes** — `preview` (test the deployed preview), `diff`
   (review the MR diff + check suites), `screenshot` (grade screenshots via a
-  vision model).
+  vision model). A preview is published only when a deterministic rule over
+  the changed paths says the change may touch the front.
 - **Do-Not-Disturb** — opt-in quiet window: the spec gate is auto-validated,
   the loop runs autonomously up to the MR.
 - **Observability in the issue** — `/boucle status`, `/boucle log`,
