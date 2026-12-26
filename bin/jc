@@ -1037,12 +1037,13 @@ select_lessons() {
   grep -iqE "$keywords" "$file" 2> /dev/null || return 0
   awk -v kw="$keywords" '
     BEGIN { IGNORECASE=1 }
+    /^[[:space:]]+(pruned|merged_into|enforced_by):/ { skip = 1 }
     /^[0-9]+:/ {
-      if (buf && buf ~ kw) print buf;
-      buf = $0 "\n"; next
+      if (buf && !skip && buf ~ kw) print buf;
+      buf = $0 "\n"; skip = 0; next
     }
     { buf = buf $0 "\n" }
-    END { if (buf && buf ~ kw) print buf }
+    END { if (buf && !skip && buf ~ kw) print buf }
   ' "$file" 2> /dev/null | head -"$cap" || true
 }
 
@@ -1059,15 +1060,17 @@ select_default_lessons() {
   # principles. Keep the whole entry, header through last body line.
   awk '
     BEGIN { split("1 2 5 6 99", w, " "); for (i in w) want[w[i]] = 1 }
+    /^[[:space:]]+(pruned|merged_into|enforced_by):/ { skip = 1 }
     /^[0-9]+:/ {
-      if (keep && buf) printf "%s", buf
+      if (keep && !skip && buf) printf "%s", buf
       num = $0; sub(/:.*/, "", num)
       keep = (num in want)
       buf = keep ? $0 "\n" : ""
+      skip = 0
       next
     }
     { if (keep) buf = buf $0 "\n" }
-    END { if (keep && buf) printf "%s", buf }
+    END { if (keep && !skip && buf) printf "%s", buf }
   ' "$file" 2> /dev/null | head -40 || true
 }
 
