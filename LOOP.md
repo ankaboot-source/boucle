@@ -280,7 +280,9 @@ The loop adapts automatically:
   Production (`gh-pages`) is **NOT overwritten during review** — the
   post-merge deploy pushes the merged build. When `BOUCLE_REVIEW_MODE=diff`,
   the worker pushes the build to `gh-pages` and the MR description carries
-  `Site (github-pages): <url> — reviewed via diff`.
+  `Site (github-pages): <url> — reviewed via diff`. A change with no front
+  impact ([front-impact gate](#front-impact-gate-boucle_front_paths-boucle_nonfront_paths))
+  skips the push and carries the `Preview: none` line instead.
 - **Reviewer** — in screenshot mode (auto or explicit), grades the
   screenshots via `bin/describe-images --criteria`. In `diff` mode, falls
   back to code review of the MR diff + check suites.
