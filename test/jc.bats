@@ -2178,6 +2178,16 @@ YAML
   rm -rf "$TMPF" "$W" "$H"
 }
 
+@test "build_prompt: the refinement tells a recovering worker what a declared violation means" {
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=42; BOUCLE_ITERATION=2; source '$TMPF'; build_prompt worker"
+  assert_success
+  assert_output --partial "declared violated"
+  assert_output --partial "walk the admission path from step 2"
+  rm -f "$TMPF"
+}
+
 @test "build_prompt: the reviewer candidate template carries a form field" {
   TMPF=$(mktemp)
   extract_prompt_funcs "$TMPF"
