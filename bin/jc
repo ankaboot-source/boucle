@@ -1149,10 +1149,10 @@ select_default_lessons() {
 #
 # WHICH lessons this prompt carries, written where the health record can read
 # it. Boucle measures the SIZE of its prompt (prompt_chars, the trim ladder)
-# and never the effect of its contents: select_lessons is a keyword grep over
-# a 158k file capped at 80 lines, and nothing recorded what came back. An
-# entry that is never selected is dead weight; one selected on every issue
-# belongs in the system prompt rather than in a retrieval pass; and neither is
+# and never the effect of its contents: select_lessons applies the keyword rule
+# of LOOP.md § "Which lessons a prompt carried", and nothing recorded what came
+# back. An entry that is never selected is dead weight; one selected on every
+# issue belongs in the system prompt rather than in a retrieval pass; and neither is
 # visible without this. health.jsonl is already the join table between what a
 # run was given and how it went — this adds the other half of "was given".
 #
@@ -1171,6 +1171,9 @@ select_default_lessons() {
 # different runs that an empty or short list alone cannot tell apart.
 record_lessons_injected() {
   local source="$1" engine_block="$2" local_block="$3"
+  # No state dir (e.g. a prompt test that does not set STATE_DIR): nowhere to
+  # record, so skip rather than write to a bare "/.lessons-injected".
+  [ -n "${STATE_DIR:-}" ] || return 0
   local ids
   ids=$(
     {
