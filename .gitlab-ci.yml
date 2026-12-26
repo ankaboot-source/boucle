@@ -1303,6 +1303,17 @@ doctor:
   rules:
     - if: $BOUCLE_ENABLED != "true"
       when: never
+    # Strict mode (opt-in, #373): with BOUCLE_DOCTOR_STRICT_SCHEDULE=true the
+    # doctor runs only from a schedule that carries the pipeline variable
+    # BOUCLE_DOCTOR_SCHEDULE=true — the one bin/setup creates and marks.
+    # Without the strict variable every schedule pipeline still runs the
+    # doctor, the consumer's own schedules included (measured on a consumer:
+    # 113 of 364 doctor runs came from 15 unrelated schedules). The strict
+    # mode fails closed to "no doctor", never to "more doctors": an
+    # unmarked schedule with the mode on is a configuration error that
+    # bin/doctor reports.
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $BOUCLE_DOCTOR_STRICT_SCHEDULE == "true" && $BOUCLE_DOCTOR_SCHEDULE != "true"
+      when: never
     # Only run on scheduled pipelines (not webhook/trigger pipelines)
     - if: $CI_PIPELINE_SOURCE == "schedule"
   script:

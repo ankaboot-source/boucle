@@ -24,6 +24,7 @@ MONO_USER="${BOUCLE_MONO_USER:-}"
 CF_TOKEN="${BOUCLE_CF_TOKEN:-}"
 RUNNER_TAG="${BOUCLE_RUNNER_TAG:-}"
 ALLOWED_USERS="${BOUCLE_ALLOWED_USERS:-}"
+DOCTOR_CRON="${BOUCLE_DOCTOR_CRON:-*/10 * * * *}"
 LLM_MODE="${BOUCLE_LLM_MODE:-}"
 PROFILE="${BOUCLE_PROFILE:-}"
 DRY_RUN=false
@@ -102,6 +103,10 @@ while [[ $# -gt 0 ]]; do
       ALLOWED_USERS="$2"
       shift 2
       ;;
+    --doctor-cron)
+      DOCTOR_CRON="$2"
+      shift 2
+      ;;
     --llm-mode)
       LLM_MODE="$2"
       case "$LLM_MODE" in
@@ -169,6 +174,7 @@ while [[ $# -gt 0 ]]; do
       echo "                           runners — no runner of your own required."
       echo "  --allowed-users <u1,u2>  Usernames allowed to feed issues to boucle, comma-separated."
       echo "                           Default: the user running setup. Empty = allow list disabled (legacy)."
+      echo "  --doctor-cron <cron>     Cron of the doctor's pipeline schedule, UTC. Default: */10 * * * * (BOUCLE_DOCTOR_CRON)."
       echo "  --llm-mode <mode>         LLM mode: 'legacy' (one endpoint: BOUCLE_LLM_BASE_URL +"
       echo "                           BOUCLE_LLM_API_KEY) or 'freeride' (free-tier provider keys,"
       echo "                           rotated on failure). Interactive installs are prompted;"
@@ -458,6 +464,43 @@ run() {
   else
     # shellcheck disable=SC2294 # intentional: re-exec the caller's command string
     eval "$@"
+  fi
+}
+
+# ensure_doctor_schedule [cron] — GitLab only (#373).
+#
+# The doctor runs in every `schedule` pipeline of the project unless
+# BOUCLE_DOCTOR_STRICT_SCHEDULE=true: then only a schedule that carries the
+# pipeline variable BOUCLE_DOCTOR_SCHEDULE=true runs it. Create that
+# schedule when it is missing, or adopt the one with the same description
+# instead of creating a second one, and mark it with the variable. The
+# strict variable itself is the operator's decision: this step never turns it
+# on, so an existing install keeps running the doctor exactly as before.
+ensure_doctor_schedule() {
+  local cron="${1:-*/10 * * * *}" description="boucle doctor — orphan recovery"
+  local schedules id has_var
+  schedules=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/pipeline_schedules?per_page=100" 2> /dev/null || echo "[]")
+  id=$(printf '%s' "$schedules" | jq -r --arg d "$description" '[.[] | select(.description == $d)] | .[0].id // empty' 2> /dev/null)
+  if [ -z "$id" ]; then
+    run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/pipeline_schedules -f description='$description' -f ref=$DEFAULT_BRANCH -f cron='$cron' -f cron_timezone=UTC -f active=true"
+    if [ "$DRY_RUN" = "true" ]; then
+      log_pass "doctor schedule would be created (cron '$cron', UTC) and marked with BOUCLE_DOCTOR_SCHEDULE=true"
+      return 0
+    fi
+    schedules=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/pipeline_schedules?per_page=100" 2> /dev/null || echo "[]")
+    id=$(printf '%s' "$schedules" | jq -r --arg d "$description" '[.[] | select(.description == $d)] | .[0].id // empty' 2> /dev/null)
+    if [ -z "$id" ]; then
+      log_fail "doctor schedule was not found back after creation — add BOUCLE_DOCTOR_SCHEDULE=true to its variables by hand"
+      return 1
+    fi
+  fi
+  has_var=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/pipeline_schedules/$id/variables" 2> /dev/null \
+    | jq -r '[.[] | select(.key == "BOUCLE_DOCTOR_SCHEDULE" and .value == "true")] | length' 2> /dev/null || echo "0")
+  if [ "${has_var:-0}" = "1" ]; then
+    log_skip "doctor schedule (ID: $id) already carries BOUCLE_DOCTOR_SCHEDULE=true"
+  else
+    run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/pipeline_schedules/$id/variables -f key=BOUCLE_DOCTOR_SCHEDULE -f value=true"
+    log_pass "doctor schedule (ID: $id) marked with BOUCLE_DOCTOR_SCHEDULE=true — set BOUCLE_DOCTOR_STRICT_SCHEDULE=true to stop the doctor running in your other schedules"
   fi
 }
 
@@ -1978,6 +2021,17 @@ if [ "$FORGE" = "gitlab" ]; then
     run "glab api --hostname $HOST -X PUT /projects/$PROJECT_ID -f auto_cancel_pending_pipelines=enabled >/dev/null"
     log_pass "auto_cancel_pending_pipelines enabled (prevents trigger-pipeline accumulation)"
   fi
+  echo ""
+fi
+
+# ── 7c. Doctor schedule — GitLab only ────────────────────────────────
+# The doctor is the loop's recovery sweep. It used to be created by hand in
+# the forge UI, and it then ran in every schedule pipeline of the project.
+# bin/setup now creates it and marks it (#373); the strict mode that relies
+# on the mark stays opt-in.
+if [ "$FORGE" = "gitlab" ]; then
+  echo "=== Doctor schedule ==="
+  ensure_doctor_schedule "$DOCTOR_CRON"
   echo ""
 fi
 
