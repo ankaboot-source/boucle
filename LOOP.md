@@ -1599,13 +1599,25 @@ removal.
 ## Which lessons a prompt carried
 
 Boucle measures the **size** of its prompt with some care — `prompt_chars`,
-the 750/300/120 trim ladder, `BOUCLE_PROMPT_WARN_CHARS` — and never measured
-the **effect of its contents**. `select_lessons` is a keyword grep over a
-158k-character file, capped at 80 lines, and nothing recorded what came back.
-So no lesson could be shown to be dead weight, and none to be re-paid on
-every run.
+the 750/300/120 trim ladder, `BOUCLE_PROMPT_WARN_CHARS` — and it now measures
+the **effect of its contents**. `select_lessons <file> <body>
+[max_entries=5] [max_lines=80]` selects the lessons a prompt carries by a
+deterministic rule:
 
-Each agent run now records the lesson ids its prompt carried, on the channel
+| Step | Rule |
+| --- | --- |
+| Entries | An entry with a `pruned`, `merged_into` or `enforced_by` line is never selected. |
+| Keywords | Tokens of the issue body: lower-case runs of `[a-z0-9_]`, at least 4 characters with 4 letters, outside a fixed stop list; no cap on their number. |
+| No-signal words | With 20 injectable entries or more in the file, a keyword present in more than a fifth of them is dropped. |
+| Candidate | At least 2 distinct keywords in the entry, at least 1 of them in its title. |
+| Rank | Most keyword hits first; ties to the higher entry number. |
+| Output | Whole entries, 5 at most per file, within 80 lines (engine) or 40 lines (the repository's own); an entry that does not fit is skipped, never cut. |
+
+On a consumer issue body about a sticky header the rule selects no engine
+lesson and the run gets the critical set; on engine issues it selects five
+whole entries in 60 to 78 lines. Measured 2026-12-26.
+
+Each agent run records the lesson ids its prompt carried, on the channel
 and in the file that already join "what the run was given" to "how it went".
 
 **Prefixed ids, because the numbers collide.** `e12` is engine lesson 12,
@@ -1641,8 +1653,8 @@ directory is a missing row, never an exit code.
 
 **The reader is `bin/skills-stats --per-lesson`.** It prints each lesson id
 with the number of issues whose prompt carried it, and then the live engine
-lessons that **no** prompt ever carried — pruned and merged entries excluded,
-since those are absent on purpose.
+lessons that **no** prompt ever carried — pruned, merged and enforced entries
+excluded, since those are absent on purpose.
 
 **What it answers.** A lesson that never appears in any row is shipped,
 re-synced on every engine update, and selected by nothing. A lesson that

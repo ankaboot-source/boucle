@@ -71,6 +71,12 @@ extract_prompt_funcs() {
   extract_func select_default_lessons "$tmp2"
   cat "$tmp2" >> "$1"
   rm -f "$tmp2"
+  # build_prompt records which lessons it injected (fail-open, to
+  # $STATE_DIR/.lessons-injected); without it the sourced snippet hits
+  # "command not found" when the prompt carries lessons.
+  extract_func record_lessons_injected "$tmp2"
+  cat "$tmp2" >> "$1"
+  rm -f "$tmp2"
   extract_func build_prompt "$tmp"
   cat "$tmp" >> "$1"
   rm -f "$tmp"
@@ -2203,7 +2209,7 @@ YAML
   ❌: DO NOT run the suite against an unseeded label fixture.
 YAML
   extract_prompt_funcs "$TMPF"
-  run bash -c "ISSUE=42; BOUCLE_ISSUE_BODY='the label fixture is wrong'; BOUCLE_WORKSPACE='$W'; BOUCLE_HOME='$H'; source '$TMPF'; build_prompt worker"
+  run bash -c "ISSUE=42; BOUCLE_ISSUE_BODY='engine labels repo fixtures'; BOUCLE_WORKSPACE='$W'; BOUCLE_HOME='$H'; source '$TMPF'; build_prompt worker"
   assert_success
   assert_output --partial "Engine lessons — universal"
   assert_output --partial "This repository's own lessons"
@@ -2228,7 +2234,7 @@ YAML
 YAML
   printf '1:\n  title: Repo rule\n  ✅: %s\n  ❌: %s\n' "'DO: something unrelated.'" "DO NOT do something unrelated." > "$W/LESSONS.yml"
   extract_prompt_funcs "$TMPF"
-  run bash -c "ISSUE=42; BOUCLE_ISSUE_BODY='a label is present'; BOUCLE_WORKSPACE='$W'; BOUCLE_HOME='$H'; source '$TMPF'; build_prompt worker"
+  run bash -c "ISSUE=42; BOUCLE_ISSUE_BODY='engine rule labels'; BOUCLE_WORKSPACE='$W'; BOUCLE_HOME='$H'; source '$TMPF'; build_prompt worker"
   assert_success
   assert_output --partial "Engine rule about labels"
   rm -rf "$TMPF" "$W" "$H"
@@ -2244,7 +2250,7 @@ YAML
   ❌: DO NOT PUT a label that is already present.
 YAML
   extract_prompt_funcs "$TMPF"
-  run bash -c "ISSUE=42; BOUCLE_ISSUE_BODY='a label is present'; BOUCLE_WORKSPACE='$H'; BOUCLE_HOME='$H'; source '$TMPF'; build_prompt worker"
+  run bash -c "ISSUE=42; BOUCLE_ISSUE_BODY='engine rule labels'; BOUCLE_WORKSPACE='$H'; BOUCLE_HOME='$H'; source '$TMPF'; build_prompt worker"
   assert_success
   count=$(printf '%s' "$output" | grep -c "Engine rule about labels")
   [ "$count" -eq 1 ]
@@ -2269,6 +2275,30 @@ YAML
   rm -rf "$TMPF" "$W" "$H"
 }
 
+@test "build_prompt: a sticky-header body selects nothing and injects the critical set" {
+  # Same setup as "build_prompt: with nothing matching, the engine's critical
+  # set is still injected": the sticky-header body matches no entry under the
+  # keyword rule, so the run falls back to the critical set and records
+  # lessons_source=default.
+  TMPF=$(mktemp)
+  W=$(mktemp -d)
+  H=$(mktemp -d)
+  STATE=$(mktemp -d)
+  cat > "$H/LESSONS.yml" <<'YAML'
+1:
+  title: Post before refining
+  ✅: 'DO: post first.'
+  ❌: DO NOT refine before posting.
+YAML
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=42; STATE_DIR='$STATE'; BOUCLE_ISSUE_BODY='The header on the homepage should be sticky when the user scrolls down the page.'; BOUCLE_WORKSPACE='$W'; BOUCLE_HOME='$H'; source '$TMPF'; build_prompt worker"
+  assert_success
+  assert_output --partial "title: Post before refining"
+  [ -f "$STATE/.lessons-injected" ]
+  [ "$(sed -n '1p' "$STATE/.lessons-injected")" = "default" ]
+  rm -rf "$TMPF" "$W" "$H" "$STATE"
+}
+
 @test "build_prompt: arm=none still withholds both lesson files" {
   TMPF=$(mktemp)
   W=$(mktemp -d)
@@ -2276,7 +2306,7 @@ YAML
   printf '1:\n  title: Engine rule about labels\n  ✅: %s\n  ❌: %s\n' "'DO: check.'" "DO NOT PUT a label present." > "$H/LESSONS.yml"
   printf '1:\n  title: Repo rule about labels\n  ✅: %s\n  ❌: %s\n' "'DO: seed.'" "DO NOT skip the label seed." > "$W/LESSONS.yml"
   extract_prompt_funcs "$TMPF"
-  run bash -c "ISSUE=42; BOUCLE_EXPERIMENT=on; BOUCLE_ISSUE_BODY='a label is present'; BOUCLE_WORKSPACE='$W'; BOUCLE_HOME='$H'; boucle_experiment_arm() { echo none; }; source '$TMPF'; build_prompt worker"
+  run bash -c "ISSUE=42; BOUCLE_EXPERIMENT=on; BOUCLE_ISSUE_BODY='engine rule labels'; BOUCLE_WORKSPACE='$W'; BOUCLE_HOME='$H'; boucle_experiment_arm() { echo none; }; source '$TMPF'; build_prompt worker"
   assert_success
   refute_output --partial "Engine rule about labels"
   refute_output --partial "Repo rule about labels"

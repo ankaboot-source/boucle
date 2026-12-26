@@ -131,6 +131,16 @@ which is the half that says what to do.
 4. Log the selection — `[boucle:metrics] lessons_injected=<n> ids=<list>` — so
    the retriever becomes measurable instead of assumed.
 
+**Implemented (issue #389, 2026-12-26).** `select_lessons` now selects by a
+deterministic rule: whole-token matching, a stop list, a 20 %
+document-frequency cut-off in files of 20 injectable entries or more, at least
+two distinct keyword hits with at least one in the entry's title, ranked by hit
+count (ties to the higher entry number), and at most five whole entries within
+the 80-line engine / 40-line repository budget. Two parameters were added since
+this proposal — a hit in the title, and whole-token matching — and the selection
+is recorded per run (`.boucle-state/<issue>/.lessons-injected`, then
+`health.jsonl`). See `LOOP.md` § "Which lessons a prompt carried".
+
 The fallback path (inject lessons 1, 2, 5, 6, 99 when nothing matches) is sound
 and should stay: it is the closest thing boucle has to a procedural anchor.
 
