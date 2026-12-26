@@ -1020,6 +1020,27 @@ boucle_cost_summary() {
    ' "$file" 2> /dev/null || true
 }
 
+# Comma-separated list in, JSON array of strings out (`[]` when empty). No jq
+# dependency, matching boucle_health_record: the health row must never break
+# the loop.
+boucle_json_array() {
+  local list="${1:-}" items
+  if [ -z "$list" ]; then
+    printf '[]'
+    return 0
+  fi
+  items=$(printf '%s' "$list" | tr ',' '\n' \
+    | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
+    | grep -v '^$' \
+    | sed 's/.*/"&"/' \
+    | paste -sd, - 2> /dev/null || true)
+  if [ -z "$items" ]; then
+    printf '[]'
+  else
+    printf '[%s]' "$items"
+  fi
+}
+
 # ── Loop-health measurement (#52) ─────────────────────────────────────
 # Append one JSONL line per agent run to .boucle-state/<issue>/health.jsonl.
 # Derived from what bin/jc already emits ([boucle:metrics], [boucle:prompt],
@@ -1085,12 +1106,20 @@ boucle_health_record() {
 # merger: merged/conflict). One line per stage outcome.
 boucle_health_outcome() {
   local iid="$1" role="$2" outcome="$3" detail="${4:-}"
+  local violated="${5:-}" declared="${6:-}"
   local file="${BOUCLE_WORKSPACE:-.}/.boucle-state/${iid}/health.jsonl"
   mkdir -p "$(dirname "$file")" 2> /dev/null || true
-  local ts
+  local ts extra=""
   ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  printf '{"timestamp":"%s","role":"%s","outcome":"%s","detail":"%s"}\n' \
-    "$ts" "$role" "$outcome" "$detail" \
+  if [ -n "$declared" ]; then
+    case "$declared" in
+      true) declared=true ;;
+      *) declared=false ;;
+    esac
+    extra=$(printf ',"violated":%s,"violations_declared":%s' "$(boucle_json_array "$violated")" "$declared")
+  fi
+  printf '{"timestamp":"%s","role":"%s","outcome":"%s","detail":"%s"%s}\n' \
+    "$ts" "$role" "$outcome" "$detail" "$extra" \
     >> "$file" 2> /dev/null || true
   boucle_metrics_sync_health "$iid" || true
 }
