@@ -1911,6 +1911,8 @@ YAML
   assert_success
   [[ "$output" == *"form: <check|prompt>"* ]]
   [[ "$output" == *"fails-on:"* ]]
+  assert_output --partial "why-no-check:"
+  refute_output --partial "recurrence:"
   rm -f "$TMPF"
 }
 
