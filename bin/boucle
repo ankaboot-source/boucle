@@ -639,9 +639,8 @@ cmd_list() {
   echo "Total: $count open boucle issue(s)"
 }
 
-# ── help ─────────────────────────────────────────────────────────────────
+# ── front-impact [branch] ────────────────────────────────────────────────
 #
-# front-impact [branch]
 #   The deterministic front-impact verdict for the current branch (#386): the
 #   rule the worker applies before publishing a preview (boucle_front_impact
 #   in lib/boucle.sh), so a harness never decides by itself whether a change
@@ -652,37 +651,70 @@ cmd_list() {
 #   The rule's inputs come from the environment first; a variable that is not
 #   exported is read from the project's CI variables (forge_ci_var_get) and
 #   then from the top-level `variables:` block of the root .gitlab-ci.yml — the
-#   places bin/setup and the operator declare them. A source that cannot be
-#   read is skipped.
+#   places bin/setup and the operator declare them. An absent source is
+#   skipped; a value that is declared but cannot be read keeps the preview,
+#   because the worker may read a front path in it.
 #
 #   <branch> is the default branch to compare against (default: the ref
 #   boucle_default_ref resolves); a branch origin does not have locally is
 #   fetched, best effort.
 
 # shim_variable <key>
-#   Print the value of a top-level variable of the root .gitlab-ci.yml: bare,
-#   single- or double-quoted, without a trailing comment. Print nothing when
-#   the file, the block or the key is absent.
+#   Print the value of a top-level variable of the root .gitlab-ci.yml, a
+#   one-line scalar: bare, single- or double-quoted, with or without a trailing
+#   comment. Print nothing when the file, the block or the key is absent, or
+#   the value is empty. Return 2 when the key is declared in a form this does
+#   not read (block or multi-line scalar, value/description mapping, anchor,
+#   escape, reference to another variable).
 shim_variable() {
-  local key="$1"
-  [ -f .gitlab-ci.yml ] || return 0
+  local key="$1" root
+  root=$(git rev-parse --show-toplevel 2> /dev/null) || return 0
+  [ -f "$root/.gitlab-ci.yml" ] || return 0
   awk -v k="$key" '
+    function depth(line) { match(line, /^[ \t]*/); return RLENGTH }
+    { sub(/\r$/, "") }
+    found && /^[ \t]*(#.*)?$/ { next }
+    found { if (depth($0) > indent) bad = 1; exit }
     /^variables:/ { in_block = 1; next }
     in_block && /^[^ \t#]/ { in_block = 0 }
-    in_block && $0 ~ "^[ \t]+" k ":" {
-      sub(/^[ \t]*[A-Za-z_][A-Za-z0-9_]*:[ \t]*/, "")
-      sub(/[ \t]+#.*$/, "")
-      sub(/[ \t]+$/, "")
-      q = substr($0, 1, 1)
-      if ((q == "\"" || q == "\047") && substr($0, length($0), 1) == q)
-        $0 = substr($0, 2, length($0) - 2)
-      print
-      exit
-    }' .gitlab-ci.yml
+    in_block && $0 ~ "^[ \t]+" k ":([ \t]|$)" {
+      found = 1
+      indent = depth($0)
+      value = $0
+      sub(/^[ \t]*[A-Za-z0-9_]+:[ \t]*/, "", value)
+      q = substr(value, 1, 1)
+      if (q == "\"" || q == "\047") {
+        value = substr(value, 2)
+        end = index(value, q)
+        rest = substr(value, end + 1)
+        if (end == 0 || rest !~ /^[ \t]*$|^[ \t]+#/) bad = 1
+        value = substr(value, 1, end - 1)
+        if (q == "\"" && value ~ /\\/) bad = 1
+      } else {
+        sub(/(^|[ \t]+)#.*$/, "", value)
+        sub(/[ \t]+$/, "", value)
+        if (value ~ /^[>|&!*{[]/) bad = 1
+      }
+      if (value ~ /[$]/) bad = 1
+    }
+    END {
+      if (bad) exit 2
+      if (found) print value
+    }' "$root/.gitlab-ci.yml"
 }
 
 cmd_front_impact() {
-  local base="${1:-}" name picked hint=""
+  local base="${1:-}" name picked hint="" unreadable=""
+  case "$base" in
+    -h | --help)
+      cmd_help
+      return 0
+      ;;
+    -*)
+      echo "Unknown option: '$base' (usage: boucle front-impact [branch])" >&2
+      return 2
+      ;;
+  esac
   if [ -n "$base" ]; then
     base="${base#origin/}"
     if ! git rev-parse --verify -q "refs/remotes/origin/$base" > /dev/null 2>&1; then
@@ -700,12 +732,19 @@ cmd_front_impact() {
   for name in BOUCLE_PROFILE BOUCLE_FRONT_PATHS BOUCLE_NONFRONT_PATHS; do
     [ -n "${!name:-}" ] && continue
     picked=$(forge_ci_var_get "$name" 2> /dev/null || true)
-    [ -n "$picked" ] || picked=$(shim_variable "$name" 2> /dev/null || true)
+    if [ -z "$picked" ] && ! picked=$(shim_variable "$name"); then
+      unreadable="${unreadable:+$unreadable, }$name"
+      picked=""
+    fi
     if [ -n "$picked" ]; then
       export "${name}=${picked}"
     fi
   done
   echo "[boucle] front-impact rule: BOUCLE_PROFILE=${BOUCLE_PROFILE:-unset} BOUCLE_FRONT_PATHS=${BOUCLE_FRONT_PATHS:-unset} BOUCLE_NONFRONT_PATHS=${BOUCLE_NONFRONT_PATHS:-unset}" >&2
+  if [ -n "$unreadable" ]; then
+    printf 'front-impact: undetermined — cannot read the value of %s in .gitlab-ci.yml; write it as a one-line string or export it. The MR MUST carry a preview URL or an embedded screenshot.\n' "$unreadable"
+    return 0
+  fi
   if boucle_front_impact; then
     [ -z "${BOUCLE_FRONT_IMPACT_FILES:-}" ] || hint=" Declaring the path in BOUCLE_FRONT_PATHS or BOUCLE_NONFRONT_PATHS settles future changes."
     printf 'front-impact: %s — %s. The MR MUST carry a preview URL or an embedded screenshot.%s\n' "$BOUCLE_FRONT_IMPACT" "$BOUCLE_FRONT_IMPACT_REASON" "$hint"
@@ -716,6 +755,8 @@ cmd_front_impact() {
   return 1
 }
 
+# ── help ─────────────────────────────────────────────────────────────────
+#
 # Print usage with a one-line description per command.
 cmd_help() {
   cat << 'EOF'

@@ -345,8 +345,8 @@ matches the whole path from the repository root — `*.md` is a root-level file,
 `src/**` everything under `src/`, `**` every path. Every other character is
 literal.
 
-**Built-in non-front defaults** are the paths that are never an input of a
-site build; `BOUCLE_FRONT_NONFRONT_BUILTIN` in `lib/boucle.sh` is the list of
+**Built-in non-front defaults** are the paths the usual site generators do not
+build from; `BOUCLE_FRONT_NONFRONT_BUILTIN` in `lib/boucle.sh` is the list of
 record:
 
 - root-level repository files: `*.md`, `LICENSE*`, `NOTICE*`, `.gitignore`,
@@ -356,11 +356,14 @@ record:
 - agent and engine tooling: `.boucle/**`, `.jcode/**`, `.claude/**`,
   `.cursor/**`…;
 - tests: `test/**`, `tests/**`, `spec/**`, `cypress/**`, `playwright/**`, and
-  `**/*.test.*`, `**/*.spec.*`, `**/*.stories.*` at any depth.
+  `**/*.test.*`, `**/*.spec.*` at any depth.
 
-A Jekyll repository (it has `_config.yml` or `_config.yaml`) renders root
-Markdown as pages, so there `*.md` leaves the defaults. `docs/**` is not a
-default: on a documentation site it is the content.
+Some generators read pages from the repository root: Jekyll (`_config.yml`,
+`_config.yaml`, `_config.toml`), Eleventy (`.eleventy.js`, `eleventy.config.*`,
+or `@11ty/eleventy` in `package.json`), VitePress (`.vitepress/`) and Quarto
+(`_quarto.yml`). When one of these files exists, `*.md` leaves the defaults.
+`docs/**` and component stories (`*.stories.*`) are not defaults: on a
+documentation site or a Storybook they are the content.
 
 **Declare what the defaults cannot know.**
 
@@ -376,7 +379,12 @@ default: on a documentation site it is the content.
 
 `bin/boucle front-impact` reads the three inputs from the environment first,
 then from the project's CI variables, then from the top-level `variables:`
-block of the root `.gitlab-ci.yml` — a source that cannot be read is skipped.
+block of the root `.gitlab-ci.yml`. An absent source is skipped. In
+`.gitlab-ci.yml`, write each value as a one-line string without a `$VAR`
+reference: the command answers `undetermined` for a form it cannot read. The
+CI variables need a forge login allowed to read them (Maintainer on GitLab);
+without it the command judges on the other two sources, and prints the inputs
+it used on stderr.
 
 ### Per-provider URL regex defaults
 
@@ -712,10 +720,10 @@ shim variable — `bin/setup --profile site|infra`, or `auto` from
 
 GitLab: project CI/CD variables override the root shim's `variables:` block,
 so the preset takes effect on the next job without editing the shim. GitHub: a
-repo Variable only reaches a job when the workflow maps it in `env:` — the
-preset variables are mapped, but `BOUCLE_PROFILE` is not, so the determination
-comment prints the exact `gh variable set` commands (fail-open, documented
-deviation).
+repo Variable only reaches a job when the workflow maps it in `env:` — every
+preset variable is mapped. The write is best effort (the token may lack the
+variables scope), so the determination comment also prints the exact
+`gh variable set` commands.
 
 **What is NOT applied automatically.** The variables cannot neutralize the
 engine's inherited `default:` (`boucle-agents` image + its ~200-line

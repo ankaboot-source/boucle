@@ -161,8 +161,8 @@ boucle workflow adapted for interactive execution:
    a `LESSONS.yml` entry (running the four-point admission test, stating
    the justification on stdout/inline).
  4. **Review** — the harness reviews its own work against the acceptance
-    criteria. For a change with a front impact (`bin/boucle front-impact`
-    exits `0`, see step 5), it MUST produce a **preview screenshot**
+    criteria. When `bin/boucle front-impact` exits `0` (front impact proven
+    or undetermined, see step 5), it MUST produce a **preview screenshot**
     (browser screenshot of the rendered page) and embed it in the MR
     description as an uploaded image (`![description](/uploads/…)` via the
     forge `/uploads` API) — the loop's tooling (`bin/fetch-mr-attachments`,

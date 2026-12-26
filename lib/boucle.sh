@@ -3299,12 +3299,12 @@ preview_url_for_changed_files() {
 # across segments, `?` one character; a glob matches the whole path from
 # the repository root. `**` alone matches every path.
 
-# BOUCLE_FRONT_NONFRONT_BUILTIN — built-in non-front globs: paths that are
-# never an input of a site build (repository files, forge and CI
-# configuration, agent and engine tooling, tests). A path outside them is
-# `unknown` until the consumer declares it, so an undeclared build input
-# keeps its preview. boucle_front_impact drops `*.md` from this list in a
-# Jekyll repository, where root Markdown is a page.
+# BOUCLE_FRONT_NONFRONT_BUILTIN — built-in non-front globs: repository files,
+# forge and CI configuration, agent and engine tooling, tests. A path outside
+# them is `unknown` until the consumer declares it, so an undeclared build
+# input keeps its preview. boucle_front_impact drops `*.md` from this list
+# when the site generator reads its pages from the repository root
+# (boucle_front_root_md_is_content).
 BOUCLE_FRONT_NONFRONT_BUILTIN='*.md LICENSE* COPYING* NOTICE* AUTHORS* CITATION*
 .gitignore .gitattributes .gitmodules .mailmap .editorconfig .pre-commit-config.yaml
 .yamllint .yamllint.yml .yamllint.yaml .shellcheckrc .markdownlint* .lycheeignore
@@ -3318,7 +3318,7 @@ renovate.json renovate.json5 .renovaterc* .renovate/** .dependabot/**
 .superpowers/** .opencode/** .continue/** .aider* .clinerules .cline/** .kiro/**
 .qoder/** .vscode/** .idea/** .devcontainer/**
 test/** tests/** spec/** e2e/** cypress/** playwright/** __tests__/** coverage/**
-test-results/** playwright-report/** **/*.test.* **/*.spec.* **/*.stories/**
+test-results/** playwright-report/** **/*.test.* **/*.spec.*
 **/*.bats **/__snapshots__/** **/__mocks__/**'
 
 # BOUCLE_FRONT_IMPACT_NONE_MARKER — ends the `Preview: none` line the worker
@@ -3328,9 +3328,12 @@ BOUCLE_FRONT_IMPACT_NONE_MARKER='<!-- boucle:front-impact v=1 result=none -->'
 
 # boucle_glob_regex <glob>
 #   Print the bash extended regex a front-path glob stands for. Every
-#   character outside `*`, `**` and `?` is literal.
+#   character outside `*`, `**` and `?` is literal. The regex is matched
+#   byte-wise (boucle_front_re_match), so `?` spells out one UTF-8 character:
+#   a lead byte and its continuation bytes.
 boucle_glob_regex() {
   local g="$1" out="" i=0 n=${#1} c
+  local one_char=$'[^/\x80-\xBF][\x80-\xBF]*'
   while [ "$i" -lt "$n" ]; do
     c=${g:$i:1}
     case "$c" in
@@ -3348,7 +3351,7 @@ boucle_glob_regex() {
         fi
         out="${out}[^/]*"
         ;;
-      '?') out="${out}[^/]" ;;
+      '?') out="${out}${one_char}" ;;
       '.' | '^' | '$' | '+' | '{' | '}' | '(' | ')' | '|' | '[' | ']' | "\\")
         out="${out}\\${c}"
         ;;
@@ -3360,7 +3363,8 @@ boucle_glob_regex() {
 }
 
 # boucle_front_re_match <path> <regex>
-#   Return 0 when the whole path matches the extended regex.
+#   Return 0 when the whole path matches the extended regex. Always in the C
+#   locale: the verdict must not depend on the machine that computes it.
 boucle_front_re_match() {
   local LC_ALL=C
   [[ "$1" =~ $2 ]]
@@ -3454,6 +3458,21 @@ boucle_front_join_bounded() {
   printf '%s' "$out"
 }
 
+# boucle_front_root_md_is_content <repo-root>
+#   Return 0 when the site generator can read its pages from the repository
+#   root, where a root-level Markdown file is a page: Jekyll, Eleventy
+#   (default input directory "."), VitePress, Quarto.
+boucle_front_root_md_is_content() {
+  local f
+  for f in _config.yml _config.yaml _config.toml .eleventy.js .vitepress _quarto.yml _quarto.yaml; do
+    [ -e "$1/$f" ] && return 0
+  done
+  for f in "$1"/eleventy.config.*; do
+    [ -e "$f" ] && return 0
+  done
+  grep -qs '"@11ty/eleventy"' "$1/package.json"
+}
+
 # boucle_front_impact
 #   Decide whether the current change may touch the front, from its paths
 #   alone (see the grammar and the lists above). Every changed path is
@@ -3476,7 +3495,7 @@ boucle_front_impact() {
   BOUCLE_FRONT_IMPACT_FILES=""
   local root paths p cls nl=$'\n'
   local front_paths="" unknown_paths="" all_paths=""
-  local front_re="" nonfront_re="" builtin_re="" builtin jekyll=false
+  local front_re="" nonfront_re="" builtin_re="" builtin
   root=$(git rev-parse --show-toplevel 2> /dev/null)
   if [ -z "$root" ]; then
     BOUCLE_FRONT_IMPACT_REASON="git could not locate the repository"
@@ -3501,13 +3520,9 @@ boucle_front_impact() {
   # Compile each list once: one anchored regex per glob.
   front_re=$(boucle_front_compile "$(boucle_front_split "${BOUCLE_FRONT_PATHS:-}")")
   nonfront_re=$(boucle_front_compile "$(boucle_front_split "${BOUCLE_NONFRONT_PATHS:-}")")
-  # Jekyll renders root Markdown as pages: there `*.md` is not non-front.
-  if [ -f "$root/_config.yml" ] || [ -f "$root/_config.yaml" ]; then
-    jekyll=true
-  fi
   builtin="$BOUCLE_FRONT_NONFRONT_BUILTIN"
-  if [ "$jekyll" = true ]; then
-    builtin="${builtin#*.md }"
+  if boucle_front_root_md_is_content "$root"; then
+    builtin="${builtin#"*.md "}"
   fi
   builtin_re=$(boucle_front_compile "$(boucle_front_split "$builtin")")
   FI_FRONT_RE="$front_re"
@@ -3545,7 +3560,6 @@ boucle_front_impact() {
 #   Print the MR description line of a change with no front impact, or
 #   nothing for any other verdict. Run after boucle_front_impact.
 boucle_front_impact_preview_line() {
-  local files
   [ "${BOUCLE_FRONT_IMPACT:-}" = none ] || return 0
   local cause files
   if [ "${BOUCLE_FRONT_IMPACT_REASON:-}" = profile ]; then
@@ -3558,22 +3572,26 @@ boucle_front_impact_preview_line() {
   printf 'Preview: none — no front-end impact: %s%s. Reviewed via diff. %s' "$cause" "$files" "$BOUCLE_FRONT_IMPACT_NONE_MARKER"
 }
 
+# boucle_mr_has_no_front_impact <mr_description>
+#   Return 0 when the MR description carries BOUCLE_FRONT_IMPACT_NONE_MARKER:
+#   nothing was published because the change has no front impact.
+boucle_mr_has_no_front_impact() {
+  case "$1" in
+    *"$BOUCLE_FRONT_IMPACT_NONE_MARKER"*) return 0 ;;
+  esac
+  return 1
+}
+
 # boucle_review_is_diff <preview_url> <mr_description>
 #   Return 0 when the reviewer grades the MR diff instead of a deployed
 #   site: the diff review mode is configured, or the MR carries no preview
 #   URL and there are no screenshots to grade — screenshot mode is off, or
-#   the worker skipped it because the change has no front impact
-#   (BOUCLE_FRONT_IMPACT_NONE_MARKER in the MR description).
+#   the worker skipped it because the change has no front impact.
 boucle_review_is_diff() {
   boucle_is_diff_review && return 0
   [ -z "$1" ] || return 1
-  if boucle_is_screenshot_review_effective; then
-    case "$2" in
-      *"$BOUCLE_FRONT_IMPACT_NONE_MARKER"*) return 0 ;;
-    esac
-    return 1
-  fi
-  return 0
+  boucle_is_screenshot_review_effective || return 0
+  boucle_mr_has_no_front_impact "$2"
 }
 
 # ── Deploy / review mode helpers ─────────────────────────────────────────
