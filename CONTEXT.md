@@ -31,7 +31,7 @@ shaped the design.
 > the existing mix of engine and consumer code in one repo was untenable. A
 > dedicated test consumer will be re-introduced once the engine/consumer
 > separation is stable. Until then, new classes of bugs are discovered on
-> real consumers; the 73 lessons in LESSONS.yml catalog the forward-looking operating principles.
+> real consumers; the lessons in `LESSONS.yml` catalog the forward-looking operating principles.
 > **The upstream flywheel (#54 item 8) is now real instead of pending:** the
 > doctor-triggered retro role analyses a consumer's own loops and proposes
 > anonymized findings upstream; on the engine repo itself, T2 resolves to true
@@ -62,6 +62,7 @@ shaped the design.
 - **New-member onboarding** — opt-in (`BOUCLE_ONBOARD_ENABLED=true`; default off): the doctor pass lists the project members, and each human member added at Developer level or above receives one unlabelled welcome issue assigned to them — the forge then sends its own assignment email. The issue carries the engine tutorial (or the consumer's root `ONBOARDING.md`) plus a link to and an excerpt of the project documentation. The tutorial is available in English and French (`BOUCLE_ONBOARD_LANG`). See [LOOP.md](LOOP.md) §"New-member onboarding" (`BOUCLE_ONBOARD_*` variables).
 - **Deterministic gate** — opt-in (`BOUCLE_GATE_COMMAND`): a consumer-supplied command run at the MR head before the reviewer agent, whose exit code is the verdict. A block consumes an iteration and returns the issue to the worker with the output; at `BOUCLE_MAX_ITERATIONS` it escalates with a `gate-failure` / `gate-timeout` diagnostic. Empty = reviewer behaviour unchanged. See [LOOP.md](LOOP.md) §Deterministic gate (`BOUCLE_GATE_COMMAND`).
 - **Bot-PR auto-merge** — opt-in (`BOUCLE_AUTOMERGE_ENABLED=true`; default off): the doctor sweep merges dependency-bot PRs (dependabot, renovate) once their checks are green — patch/minor bumps, github-actions major bumps (encapsulated CLI tooling), security bumps at any version, and `chore(boucle):` engine-sync MRs. Fail-closed policy; code-lib majors and worker MRs stay human-gated (LESSONS #85). See [LOOP.md](LOOP.md) §Bot-PR auto-merge.
+- **Lesson admission path and cap** — a new class of mistake goes to a code fix, then to a deterministic check recorded as an `enforced_by` entry, and only then to a prompt lesson; a file holds at most 120 injectable lessons (`bin/check-lessons`). See [LOOP.md](LOOP.md) § "Lessons — two files, one name".
 
 ## 3. Target audience
 
