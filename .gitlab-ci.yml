@@ -493,6 +493,12 @@ default:
        # commits landed on boucle/79, attributed to the human because
       # the clone inherited their git identity).
       #
+      # Cadence (#374): bin/update checks upstream at most once per
+      # BOUCLE_UPDATE_MIN_INTERVAL, and never from the intake job — the
+      # `dispatch` job of a webhook pipeline, most of the jobs a loop
+      # creates. The doctor sweep and every role job still call it, so an
+      # update does not depend on one job.
+      #
       # Forge context MUST be exported BEFORE bin/update: its version
       # bookkeeping calls forge_ci_var_set, which needs BOUCLE_PROJECT_ID and
       # BOUCLE_FORGE_HOST. The full forge_init sourcing happens only below,
@@ -520,6 +526,7 @@ default:
       if [ "${BOUCLE_UPDATE_DISABLE:-false}" != "true" ] \
          && [ "$BOUCLE_HOME" != "$CI_PROJECT_DIR" ] \
          && [ "${BOUCLE_PIPELINE_SOURCE:-}" != "push" ] \
+         && [ "${CI_JOB_NAME:-}" != "dispatch" ] \
          && [ "${CI_COMMIT_BRANCH:-}" = "${CI_DEFAULT_BRANCH:-master}" ]; then
         bash "$BOUCLE_HOME/bin/update" || echo "[boucle] WARN: self-update failed, continuing with current version" >&2
       fi

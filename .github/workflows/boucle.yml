@@ -491,7 +491,6 @@ jobs:
               git push 2>/dev/null || echo "[boucle] WARN: orphan recovery push failed, will retry next pipeline" >&2
             fi
           fi
-          bash "$PWD/.boucle/bin/update" || echo "[boucle] WARN: self-update failed, continuing with current version" >&2
       - name: Dispatch
         id: dispatch
         run: |
