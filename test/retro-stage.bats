@@ -579,12 +579,14 @@ EOF
 # warn on it, MUST name a failed fetch differently from an empty one, and MUST
 # stay silent when the window is genuinely quiet or the rows are present.
 
-# digest_work <work-dir> [metrics-lines-file] [retros-lines-file]
+# digest_work <work-dir> [metrics-lines-file] [retros-lines-file] [raw-dir]
 # Bare origin + work clone whose `boucle/metrics` branch carries the given
 # metrics.jsonl, optional retros.jsonl and one raw run row per issue it names.
 # Without a metrics file the branch is never created — the fetch-failure path.
+# An optional raw-dir holds extra `<iid>.jsonl` rows appended to the issue's
+# raw file before the push (e.g. reviewer rows declaring violated lessons).
 digest_work() {
-  local work="$1" metrics="${2:-}" retros="${3:-}"
+  local work="$1" metrics="${2:-}" retros="${3:-}" raw_dir="${4:-}"
   git init -q --bare "$TMP/remote.git"
   git init -q "$work"
   git -C "$work" remote add origin "$TMP/remote.git"
@@ -601,6 +603,13 @@ digest_work() {
     printf '%s\n' '{"timestamp":"2026-10-01T09:00:00Z","role":"worker","iteration":1,"outcome":"committed"}' \
       > "$work/raw/$id.jsonl"
   done < <(jq -r '.issue // empty' "$work/metrics.jsonl" 2> /dev/null || true)
+  if [ -n "$raw_dir" ]; then
+    local f
+    for f in "$raw_dir"/*.jsonl; do
+      [ -f "$f" ] || continue
+      cat "$f" >> "$work/raw/$(basename "$f")"
+    done
+  fi
   git -C "$work" add -A
   git -C "$work" -c user.email=a@b -c user.name=a commit -q -m metrics
   git -C "$work" push -q origin boucle/metrics
@@ -1233,4 +1242,64 @@ digest_run() {
   # the coverage line alone.
   refute_output --regexp '^metrics_coverage: unavailable'
   refute_output --partial "1501"
+}
+
+# ── Digest: lessons the reviewers declared violated (#390) ─────────────────
+# The reviewer verdict names the lessons the work violated ("Violated
+# lessons: e12"). The digest carries them per issue and totals them per lesson
+# id. An id is prefixed: e<N> is an engine lesson, l<N> this repository's own —
+# the same number in both files is two unrelated entries, so the title MUST
+# come from the file the prefix names.
+
+@test "digest: violated lessons are listed with the title of the file their id names" {
+  WORK="$TMP/violations-work"
+  RAWDIR="$TMP/violations-raw"
+  mkdir -p "$RAWDIR"
+  printf '%s\n' \
+    '{"schema":2,"timestamp":"2026-10-01T10:00:00Z","issue":"1","terminal":"done"}' \
+    '{"schema":2,"timestamp":"2026-10-02T10:00:00Z","issue":"2","terminal":"done"}' \
+    '{"schema":2,"timestamp":"2026-10-03T10:00:00Z","issue":"3","terminal":"done"}' \
+    > "$TMP/violations-metrics.jsonl"
+  local i
+  for i in 1 2 3; do
+    printf '%s\n' '{"timestamp":"2026-10-01T09:05:00Z","role":"reviewer","outcome":"FAIL","detail":"iteration 2","violated":["e12"],"violations_declared":true}' \
+      > "$RAWDIR/$i.jsonl"
+  done
+  digest_work "$WORK" "$TMP/violations-metrics.jsonl" "" "$RAWDIR"
+  # The repository's own file, same number, different lesson: e12 must resolve
+  # against the engine file ($BOUCLE_HOME/LESSONS.yml, entry 12 is "Honor the
+  # concurrency cap"), never against this one.
+  cat > "$WORK/LESSONS.yml" << 'YAML'
+12:
+  title: Unrelated repository lesson
+YAML
+
+  run digest_run "$WORK" "$TMP/violations.md" '[]'
+  assert_success
+  run cat "$TMP/violations.md"
+  # The per-issue row carries the reviewer-declared violations.
+  assert_output --partial '"violations":["e12"],"violations_declared":1'
+  assert_output --partial "## Lessons carried and violated (reviewer-declared)"
+  assert_output --partial "- e12 — 3 issues — Honor the concurrency cap"
+  # Section-scoped: the violations section must not use the repository title.
+  run bash -c "sed -n '/^## Lessons carried and violated/,/^## /p' '$TMP/violations.md'"
+  assert_success
+  assert_output --partial "- e12 — 3 issues — Honor the concurrency cap"
+  refute_output --partial "Unrelated repository lesson"
+}
+
+@test "digest: the violated-lessons section prints (none) when no reviewer declared one" {
+  WORK="$TMP/no-violations-work"
+  printf '%s\n' \
+    '{"schema":2,"timestamp":"2026-10-01T10:00:00Z","issue":"1","terminal":"done"}' \
+    > "$TMP/no-violations-metrics.jsonl"
+  digest_work "$WORK" "$TMP/no-violations-metrics.jsonl"
+
+  run digest_run "$WORK" "$TMP/no-violations.md" '[]'
+  assert_success
+  run cat "$TMP/no-violations.md"
+  assert_output --partial "## Lessons carried and violated (reviewer-declared)"
+  assert_output --partial "\"violations\":[],\"violations_declared\":0"
+  run bash -c "sed -n '/^## Lessons carried and violated/,/^## /p' '$TMP/no-violations.md'"
+  assert_output --partial "(none)"
 }
