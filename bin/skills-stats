@@ -402,12 +402,14 @@ if [ "$PER_LESSON" = "1" ]; then
   fi
 
   # Never selected. Pruned, merged and enforced entries are excluded: they are
-  # absent on purpose, and listing them would bury the ones that are not.
+  # absent on purpose, and listing them would bury the ones that are not. The
+  # skip matches the key line only, like the bin/jc selectors — a body text
+  # mentioning enforced_by: does not retire a lesson.
   lessons_file="$engine_lessons"
   if [ -f "$lessons_file" ]; then
     all_ids=$(awk '
       /^[0-9]+:/ { if (id != "" && !skip) print "e" id; id = $0; sub(/:.*/, "", id); skip = 0; next }
-      /pruned:[[:space:]]*true|merged_into:|enforced_by:/ { skip = 1 }
+      /^[[:space:]]+(pruned|merged_into|enforced_by):/ { skip = 1 }
       END { if (id != "" && !skip) print "e" id }
     ' "$lessons_file" 2> /dev/null | sort -u)
     seen=$(printf '%s\n' "$ROWS" | jq -s -r '
