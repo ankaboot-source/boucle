@@ -863,9 +863,14 @@ dispatch:
   # EXIT trap flips it to exit 1. We do NOT use allow_failure here because
   # GitLab treats allow_failure jobs as "soft success" and still runs
   # downstream jobs that need them. A hard failure on dispatch is the
-  # signal that skips triage (needs: [dispatch] without optional). The
-  # pipeline will show as "failed" on no-op webhook events — that's
-  # expected and harmless: it just means "nothing to do".
+  # signal that skips the jobs that need it. The pipeline will show as
+  # "failed" on an ACCIDENTAL no-op — that's expected and harmless: it means
+  # "a code path forgot to say why it had nothing to do".
+  #
+  # A LEGITIMATE no-op (dispatch_noop) exits 0 and is green. A webhook
+  # pipeline is intake only — this job and nothing else (#371): triage used
+  # to follow every successful dispatch and stop on "Nothing to triage".
+  # Triage now runs when dispatch requests it, as a role pipeline.
   #
   # No before_script override: the global `default:` before_script installs
   # the full toolchain (glab, jcode, jq, git, forge layer, lib/boucle.sh).
@@ -910,20 +915,25 @@ triage:
     max: 2
     when: runner_system_failure
   artifacts: *agent_artifacts
-  # resource_group omitted — BOUCLE_ISSUE not available at pipeline eval time for triage
+  # A ROLE pipeline: dispatch hands the issue to triage through
+  # forge_triage_handoff (lib/boucle-ci/dispatch.sh), the same way every
+  # other role is chained. Triage used to be part of the webhook pipeline
+  # with a non-optional need on dispatch, so it ran after EVERY successful
+  # dispatch — including the legitimate no-ops that exit 0 by design — and
+  # stopped on "Nothing to triage" (measured on a consumer: 505 triage jobs,
+  # 4 of them doing work, #371). The need stays optional and does nothing a
+  # role pipeline needs: without it the job would have to be listed as a DAG
+  # root in test/ci-needs-dag.bats. BOUCLE_ISSUE arrives from the trigger.
   needs:
     - job: dispatch
+      optional: true
+  # A triage role pipeline only. The bare-trigger rule that used to include
+  # triage in every webhook pipeline is gone: such a pipeline now holds
+  # dispatch alone.
   rules:
     - if: $BOUCLE_ENABLED != "true"
       when: never
-    # Only run triage on webhook triggers (no BOUCLE_ROLE set).
-    # Role-specific chains (worker/reviewer/e2e) set BOUCLE_ROLE and skip triage.
-    - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE
-      when: never
-    - if: $CI_PIPELINE_SOURCE == "trigger"
-    # All other pipeline sources (push, schedule, web, etc.) → skip.
-    # See dispatch rules for the rationale (runner pool starvation).
-    - when: never
+    - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "triage"
   variables:
     BOUCLE_ITERATION: 1
   script:

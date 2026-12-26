@@ -1187,8 +1187,8 @@ boucle_ci_dispatch() {
       if ! echo "$LABELS" | grep -q "boucle:triage"; then
         set_boucle_label "$IID" "boucle:triage" "boucle::status::bot"
       fi
-      # Skip the label-based routing below — triage is already triggered.
-      # The triage job (needs: dispatch, optional) picks up .boucle-issue.
+      # Skip the label-based routing below — triage is already requested.
+      forge_triage_handoff "$IID"
       dispatch_noop
     fi
     echo "Issue #$IID: bot assigned at boucle:approval — routing to the worker on the existing branch/MR"
@@ -1489,12 +1489,17 @@ boucle_ci_dispatch() {
 
   if [ "$SHOULD_TRIAGE" = "true" ]; then
     echo "Triggering triage for issue #$IID"
-    # Chain to triage job by writing to a file that downstream jobs read
+    # `.boucle-issue` is the work marker the EXIT trap checks (anti-
+    # accumulation). The stage itself runs in its own pipeline: GitLab hands
+    # the issue to the triage role through forge_triage_handoff, so a no-op
+    # webhook pipeline costs one job (#371); on GitHub the workflow's triage
+    # job reads the marker through the dispatch step's `issue-iid` output.
     echo "$IID" > .boucle-issue
     # Apply boucle:triage + boucle::status::bot if not present (preserving any non-boucle labels)
     if ! echo "$LABELS" | grep -q "boucle:triage"; then
       set_boucle_label "$IID" "boucle:triage" "boucle::status::bot"
     fi
+    forge_triage_handoff "$IID"
   elif [ "$SHOULD_WORK" = "true" ]; then
     # Dependency gate: check before triggering. If blocked, the issue
     # stays at boucle:blocked and the worker is NOT triggered. The

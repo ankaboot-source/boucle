@@ -904,6 +904,13 @@ forge_trigger_token_status() {
 forge_trigger_role() {
   local issue_iid="$1" role="$2"
   shift 2
+  # An empty role is a triage launch: the doctor's recoveries and triage's
+  # sub-issue launch call chain_to_role "$IID" "". A role-less trigger
+  # request creates an intake-only pipeline whose dispatch aborts — a
+  # request sent by a job carries no webhook body, so there is no payload to
+  # route (#371). Target the triage role instead, which is what the same
+  # call already means on GitHub.
+  [ -n "$role" ] || role="triage"
   local -a args=(
     -s -X POST "https://$BOUCLE_FORGE_HOST/api/v4/projects/$BOUCLE_PROJECT_ID/trigger/pipeline"
     -F "token=$BOUCLE_TRIGGER_TOKEN" -F "ref=${BOUCLE_DEFAULT_BRANCH:-${CI_DEFAULT_BRANCH:-master}}"
@@ -933,6 +940,17 @@ forge_trigger_role() {
     echo "[boucle] WARN: forge_trigger_role issue=$issue_iid role=${role:-none} → HTTP ${http_code:-000}" \
       "(trigger pipeline NOT created — dead/revoked trigger token would also kill the webhook; check the doctor trigger-health line on the status board)" >&2
   fi
+}
+
+# forge_triage_handoff <issue_iid>
+#
+# Hand an issue from the webhook router to the triage stage. A webhook
+# pipeline on GitLab is intake only: it contains dispatch and nothing else,
+# so a no-op costs one job and not two (#371). Triage runs in its own role
+# pipeline, like every other role.
+forge_triage_handoff() {
+  local issue_iid="${1:?forge_triage_handoff <issue_iid>}"
+  forge_trigger_role "$issue_iid" "triage"
 }
 
 forge_pipeline_list_active() {

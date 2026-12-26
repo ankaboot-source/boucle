@@ -878,6 +878,16 @@ forge_trigger_role() {
   fi
 }
 
+# forge_triage_handoff <issue_iid>
+#
+# A no-op on GitHub. The workflow runs triage in the same run as dispatch:
+# the dispatch step publishes the issue as its `issue-iid` output and the
+# triage job's `if` consumes it, so a no-op dispatch never starts a triage
+# job there. A second, dispatched run would triage the issue twice (#371).
+forge_triage_handoff() {
+  return 0
+}
+
 forge_pipeline_list_active() {
   local issue_iid="$1"
   # "Active" is queued + pending + in_progress: a run waiting for a runner
