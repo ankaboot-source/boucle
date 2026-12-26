@@ -862,3 +862,4 @@ x
 {"schema":1,"timestamp":"2026-12-26T00:48:06Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"doctor"}
 {"schema":1,"timestamp":"2026-12-26T06:47:16Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"doctor"}
 {"schema":1,"timestamp":"2026-12-26T10:23:07Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"dispatch"}
+{"schema":1,"timestamp":"2026-12-26T10:23:09Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"doctor-opportunistic"}
