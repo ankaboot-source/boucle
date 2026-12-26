@@ -854,12 +854,24 @@ boucle_ci_reviewer() {
       # #47) so prose that merely quotes the marker is never matched.
       DRAFTED_VERDICT=$(awk -v sha="$MR_HEAD_SHORT" '
                 $0 ~ "^<!-- boucle:verdict v=1 role=reviewer sha=" sha { found=1 }
-                found { print; if ($0 ~ /^VERDICT: (PASS|FAIL|UNCERTAIN)/) { exit } }
+                found {
+                  print
+                  if ($0 ~ /^VERDICT: (PASS|FAIL|UNCERTAIN)/) {
+                    if ((getline nxt) > 0 && nxt ~ /^Violated lessons:/) print nxt
+                    exit
+                  }
+                }
             ' "$AGENT_LOG" 2> /dev/null || echo "")
       if [ -z "$DRAFTED_VERDICT" ]; then
         DRAFTED_VERDICT=$(awk '
                     /^<!-- boucle:verdict v=1 role=reviewer/ { found=1 }
-                    found { print; if ($0 ~ /^VERDICT: (PASS|FAIL|UNCERTAIN)/) { exit } }
+                    found {
+                      print
+                      if ($0 ~ /^VERDICT: (PASS|FAIL|UNCERTAIN)/) {
+                        if ((getline nxt) > 0 && nxt ~ /^Violated lessons:/) print nxt
+                        exit
+                      }
+                    }
                 ' "$AGENT_LOG" 2> /dev/null || echo "")
         if [ -n "$DRAFTED_VERDICT" ]; then
           echo "[boucle] WARN: SHA-anchored log scrape empty — used SHA-unanchored scrape."
@@ -871,7 +883,13 @@ boucle_ci_reviewer() {
       if [ -z "$DRAFTED_VERDICT" ]; then
         DRAFTED_VERDICT=$(awk -v sha="$MR_HEAD" '
                     /^<!-- boucle:draft role=reviewer -->/ { found=1 }
-                    found { print; if ($0 ~ /^VERDICT: (PASS|FAIL|UNCERTAIN)/) { exit } }
+                    found {
+                      print
+                      if ($0 ~ /^VERDICT: (PASS|FAIL|UNCERTAIN)/) {
+                        if ((getline nxt) > 0 && nxt ~ /^Violated lessons:/) print nxt
+                        exit
+                      }
+                    }
                 ' "$AGENT_LOG" 2> /dev/null || echo "")
         if [ -n "$DRAFTED_VERDICT" ]; then
           echo "[boucle] WARN: no boucle:verdict in log — promoting boucle:draft to verdict (step-limit fallback)."
@@ -1021,7 +1039,29 @@ boucle_ci_reviewer() {
   # in fact ten runs where the agent posted nothing at all, five of them on a
   # byte-identical prompt. Reading that row as "the reviewer was unsure" is
   # the wrong diagnosis and points at the wrong fix.
-  boucle_health_outcome "$BOUCLE_ISSUE" "reviewer" "${VERDICT:-no-verdict}" "iteration ${BOUCLE_ITERATION:-1}" || true
+
+  # ── Violated lessons (reviewer-declared) ────────────────────────────
+  # The verdict names, on one start-of-line field, the lessons that were in
+  # the reviewer's prompt and whose ❌ the work reproduces. Ids: e<N> engine,
+  # l<N> this repository; a bare number is an engine id. Declared means the
+  # line is present ("none" included). An absent line, or an empty verdict,
+  # is undeclared: an unmeasured run, never a clean one.
+  VIOLATED="" VIOLATIONS_DECLARED=false
+  violations_line=$(printf '%s\n' "$COMMENT" | grep -m1 -E '^Violated lessons:' 2> /dev/null || true)
+  if [ -n "$violations_line" ] && [ -n "$VERDICT" ]; then
+    VIOLATIONS_DECLARED=true
+    VIOLATED=$(printf '%s' "$violations_line" \
+      | tr ',' ' ' | tr -s ' ' '\n' \
+      | awk 'tolower($0) ~ /^[el]?[0-9]+$/ {
+               id = tolower($0)
+               if (id !~ /^[el]/) id = "e" id
+               if (!seen[id]++) print id
+             }' 2> /dev/null \
+      | paste -sd, - 2> /dev/null || true)
+  fi
+  echo "[boucle] Violations: declared=$VIOLATIONS_DECLARED lessons=${VIOLATED:-none}"
+
+  boucle_health_outcome "$BOUCLE_ISSUE" "reviewer" "${VERDICT:-no-verdict}" "iteration ${BOUCLE_ITERATION:-1}" "$VIOLATED" "$VIOLATIONS_DECLARED" || true
 
   case "$VERDICT" in
     PASS)
