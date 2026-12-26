@@ -51,13 +51,17 @@ health_funcs() {
     boucle_metrics_sync_health() { :; }
     boucle_health_outcome 7 reviewer FAIL 'iteration 1' 'e12,l3' true
     boucle_health_outcome 7 reviewer FAIL 'iteration 2' '' true
-    boucle_health_outcome 7 reviewer FAIL 'iteration 3'"
+    boucle_health_outcome 7 reviewer FAIL 'iteration 3'
+    boucle_health_outcome 7 reviewer FAIL 'iteration 4' '' false
+    boucle_health_outcome 7 reviewer FAIL 'iteration 5' '' bogus"
   assert_success
   run jq -c '[.violated, .violations_declared]' "$T/.boucle-state/7/health.jsonl"
   assert_success
   assert_line --index 0 '[["e12","l3"],true]'
   assert_line --index 1 '[[],true]'
   assert_line --index 2 '[null,null]'
+  assert_line --index 3 '[[],false]'
+  assert_line --index 4 '[[],false]'
   rm -rf "$TMPF" "$T"
 }
 
