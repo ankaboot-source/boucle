@@ -354,12 +354,12 @@ A class that fits no step is not a lesson: fix the code and move on.
 
 **The cap.** The number of injectable lessons (prompt lessons) in a file MUST NOT exceed 120. `bin/check-lessons` fails above it. To add a prompt lesson when the cap is reached, make room first: enforce a lesson with a check (`enforced_by`), merge two lessons that state the same rule (`merged_into`), or prune one that no longer applies (`pruned`). NEVER delete a lesson to get under the cap without stating on stdout which rule replaces it. An `enforced_by` entry does not count.
 
-### Which file (a fifth question, only in a consumer repo)
+### Which file (consumer repos only)
 
 Lessons live in **two** files and both are injected into every prompt
 (see [LOOP.md](LOOP.md) § "Lessons — two files, one name"):
 
-5. **Repo-specific or universal?** Would this entry be *noise* in another
+**Repo-specific or universal?** Would this entry be *noise* in another
    repository — does it name this project's stack, test harness or deploy?
    - **Yes, noise elsewhere** → `LESSONS.yml` at the repo root. That file is
      the consumer's own. Validate with
