@@ -50,6 +50,6 @@ setup() {
   assert_success
   run grep -q "BOUCLE_RELATED_MAX: \${{ vars.BOUCLE_RELATED_MAX || '3' }}" .github/workflows/boucle.yml
   assert_success
-  run grep -q "BOUCLE_RELATED_MIN_SCORE: \${{ vars.BOUCLE_RELATED_MIN_SCORE || '0.25' }}" .github/workflows/boucle.yml
+  run grep -q "BOUCLE_RELATED_MIN_SCORE: \${{ vars.BOUCLE_RELATED_MIN_SCORE || '0.30' }}" .github/workflows/boucle.yml
   assert_success
 }

@@ -480,9 +480,10 @@ gh variable set BOUCLE_UPDATE_DISABLE --body true
 
   # Related past issues (#385): CI selects them deterministically before
   # the agent runs, so the spec can build on prior decisions without the
-  # agent spending steps on a forge scan. Fail-open: the script exits 0 with
-  # empty output on any forge failure, and its stderr is kept — a warning
-  # there is the only signal that the scan failed.
+  # agent spending steps on a forge scan. Fail-open: the script exits 0 on
+  # any forge failure (when only the closed-issue list cannot be read, it
+  # still prints the cited issues), and its stderr is kept: the warnings
+  # belong in the job log.
   # The selection also writes .boucle-state/<iid>/related-injected
   # (source=… refs=…) for measurement.
   export BOUCLE_RELATED_ISSUES
