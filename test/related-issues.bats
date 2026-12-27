@@ -521,7 +521,7 @@ hidden outline" '{iid: 15, title: "T", description: $d, labels: []}')
   run --separate-stderr bash -c 'forge_init() { :; }; source bin/related-issues; ri_digest "$1" "$2"' _ \
     '{"iid": 7, "title": "T", "description": null, "labels": ["boucle:done"]}' '[]'
   assert_success
-  assert_output ""
+  assert_output "Spec (validated): text not found"
   [ -z "$stderr" ]
 
   run --separate-stderr bash -c 'forge_init() { :; }; source bin/related-issues; ri_digest "$1" "$2"' _ \
@@ -743,6 +743,25 @@ hidden outline" '{iid: 15, title: "T", description: $d, labels: []}')
   assert_output --partial "[alice] We ship it."
   assert_output --partial "GARBAGE commit def5678"
   refute_output --partial "OFFSET"
+}
+
+@test "digest and full view: a validated issue without its spec note says so" {
+  local issue notes view
+  issue=$(jq -n '{iid: 7, state: "closed", labels: ["boucle:done"],
+    description: "## Objective\nThe first request."}')
+  notes=$(jq -n '[{body: "Keep it blue.", author: {username: "alice"},
+    system: false, created_at: "2026-01-01T00:00:00Z"}]')
+  for view in ri_digest ri_full; do
+    run bash -c 'forge_init() { :; }; source bin/related-issues; "$1" "$2" "$3"' \
+      _ "$view" "$issue" "$notes"
+    assert_success
+    assert_line "Spec (validated): text not found"
+    assert_output --partial "Keep it blue."
+    assert_output --partial "The first request."
+  done
+  run bash -c 'forge_init() { :; }; source bin/related-issues; ri_digest "$1" "$2"' \
+    _ "$(jq -c '.labels = []' <<< "$issue")" "$notes"
+  refute_output --partial "Spec ("
 }
 
 @test "ri_full: keeps a delivery note hidden from the digest" {
@@ -1016,6 +1035,41 @@ digest_lines() {
   printf '%s' "$stderr" | grep -qF '123'
 }
 
+@test "auto: unknown and pull request numbers use none of the five places" {
+  new_series_issue
+  jq -n '[]' > "$STUB_DIR/window.json"
+  jq -n '{number: 123, title: "A pull request", state: "open",
+    pull_request: {url: "https://forge/pull/123"}}' > "$STUB_DIR/issue-123.json"
+  local n
+  for n in 401 402 403 404 405 406; do
+    issue_fixture "$n" "Open request $n" "Unrelated words entirely" open ""
+  done
+  jq -n '[{id: 1, body: "See #123, #998, #999, #401, #402, #403, #404, #405, #406.",
+    author: {username: "alice"}, system: false,
+    created_at: "2026-01-01T00:00:00Z"}]' > "$STUB_DIR/notes-519.json"
+
+  ri_cli 519
+
+  assert_success
+  [ "$(printf '%s\n' "$output" | head -n1)" = \
+    "[related] cited=401,402,403,404,405 similar=- window=0" ]
+}
+
+@test "auto: at most ten cited numbers are looked up" {
+  new_series_issue
+  jq -n '[]' > "$STUB_DIR/window.json"
+  issue_fixture 400 "Open feature request" "Unrelated words entirely" open ""
+  jq -n '[{id: 1, author: {username: "alice"}, system: false,
+    body: "#901 #902 #903 #904 #905 #906 #907 #908 #909 #910 #400",
+    created_at: "2026-01-01T00:00:00Z"}]' > "$STUB_DIR/notes-519.json"
+
+  ri_cli 519
+
+  assert_success
+  refute_output --partial "#400"
+  [ "$(printf '%s\n' "$stderr" | grep -c 'cannot read issue')" -eq 10 ]
+}
+
 @test "auto: a window failure keeps the cited issues" {
   new_series_issue
   echo '[]' > "$STUB_DIR/window.json"
@@ -1126,6 +1180,13 @@ digest_lines() {
   [ "$(printf '%s' "$digest" | LC_ALL=C.utf8 wc -m | tr -d ' ')" -le 2000 ]
   [[ "$digest" == *" […]"* ]]
   assert_output --partial "#777 — A very long history — closed — cited in this issue"
+}
+
+@test "ri_related_min_score: 0.30 when unset or invalid" {
+  run bash -c 'forge_init() { :; }; source bin/related-issues
+    ri_related_min_score; BOUCLE_RELATED_MIN_SCORE=x ri_related_min_score
+    BOUCLE_RELATED_MIN_SCORE=0.4 ri_related_min_score'
+  assert_output "$(printf '0.30\n0.30\n0.4')"
 }
 
 @test "auto: invalid MIN_SCORE and MAX fallbacks" {
