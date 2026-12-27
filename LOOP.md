@@ -1312,8 +1312,9 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_ONBOARD_LANG` | `en` | `en` or `fr`: language of the tutorial, of the documentation section and of the issue title. Any other value falls back to `en` with a `WARN`. |
 | `BOUCLE_ONBOARD_DOC` | `README.md` | Project documentation file, read on the default branch; the welcome issue links to it and quotes its beginning. A missing file produces a not-found sentence, never a failure. |
 | `BOUCLE_ONBOARD_EXCERPT_LINES` | `40` | Number of lines quoted from `BOUCLE_ONBOARD_DOC`. Clamped to `1..200`, and to 4000 bytes (cut at a line boundary). A non-numeric value falls back to the default. |
+| `BOUCLE_ONBOARD_MAX_PER_RUN` | `5` | Welcome issues one doctor pass creates, clamped `1..50` (a non-numeric value falls back to the default). The remaining candidates are left unrecorded, so a later pass welcomes them. Logs when it truncates. See §New-member onboarding. |
 | `BOUCLE_ONBOARD_USERS` | *(empty)* | Comma-separated logins to onboard once although they are already members (`BOUCLE_ONBOARD_USERS=fatme,samia`). Ignored once each login is recorded. |
-| `BOUCLE_ONBOARDED` | *(auto-managed)* | Logins already onboarded (`v1:login,login`), written by the doctor and read back after each write. An empty value means "never run": the next pass records the current members as the baseline and sends nothing. Do not set by hand. |
+| `BOUCLE_ONBOARDED` | *(auto-managed)* | Logins already onboarded (`v1:login,login`), written by the doctor and read back after each write. A **cache**, not the dedup authority: the `boucle:onboard` marker in the welcome issue decides. An empty value means "never run": the next pass records the current members as the baseline and sends nothing. Do not set by hand. Writing it needs the bot account to be **Maintainer** on GitLab. |
 | `BOUCLE_MAX_NOTE_CHARS` | `1500` | Per-note cap when a note thread is injected into a prompt. Every note survives — only its tail is elided. `0` disables trimming (escape hatch). |
 | `BOUCLE_MAX_PROMPT_CHARS` | `0` | Thread-level ceiling on the **assembled** prompt. `0` = disabled. See §Prompt budget. |
 | `BOUCLE_PROMPT_WARN_CHARS` | `0` | Log a warning above this assembled size without altering the prompt. `0` = never warn. |
@@ -1507,12 +1508,15 @@ flowchart TD
     E --> G
     F --> G{"Backfill logins in BOUCLE_ONBOARD_USERS"}
     G -- yes --> H["Add each once"]
-    G -- no --> I
-    H --> I["Create one welcome issue per newcomer"]
-    I --> J["Assign it to the newcomer"]
-    J --> K["Forge sends its assignment email"]
-    K --> L["Write the state, read it back"]
-    L -- differs --> M["WARN: may be sent again"]
+    G -- no --> Q{"At most BOUCLE_ONBOARD_MAX_PER_RUN candidates"}
+    H --> Q
+    Q --> M{"Welcome marker already on the forge for this login?"}
+    M -- yes --> N["Record the login, send nothing"]
+    M -- lookup failed --> O["WARN: create nothing, keep the state"]
+    M -- no --> P["Create one welcome issue, assign it"]
+    P --> R["Forge sends its assignment email"]
+    R --> S["Record the login, write the state, read it back"]
+    S -- differs --> T["WARN: bot lacks Maintainer, the state stays a cache"]
 ```
 
 - **Who is onboarded.** Human, active members whose access level is
@@ -1536,19 +1540,36 @@ flowchart TD
   `{{LOGIN}}`, `{{PROJECT_NAME}}`, `{{BOARD_URL}}` and `{{HARNESS_GUIDE_URL}}`
   placeholders (`{{LOOP_DOC_URL}}` is still substituted). `bin/update` never
   touches this file.
-- **No label, on purpose.** The welcome issue carries no `boucle:` label and
-  only a trailing `<!-- boucle:onboard v=1 user=<login> -->` marker. An
-  unlabelled issue is outside the loop, so a newcomer's reply on it can never
-  trigger triage or a worker.
-- **Once per member.** Onboarded logins are recorded in the forge variable
-  `BOUCLE_ONBOARDED`. The first pass on a project records the current
-  members as a baseline and sends nothing: an existing team is never
-  welcomed retroactively. To onboard members who are already present, list
-  their logins in `BOUCLE_ONBOARD_USERS`; each is onboarded once.
-- **Fail-open.** A failed member listing, issue creation or state write
-  logs a `WARN` and never fails the doctor pass. The state is read back
-  after each write: when the bot token cannot write forge variables, a
-  `WARN` says the welcome issue may be created again on the next pass.
+- **No label, on purpose — the marker is the dedup authority.** The welcome
+  issue carries no `boucle:` label and one trailing
+  `<!-- boucle:onboard v=1 user=<login> -->` marker. An unlabelled issue is
+  outside the loop, so a newcomer's reply on it can never trigger triage or a
+  worker. Before creating, every pass looks that marker up **on the forge, in
+  any state (open or closed)**, with the exact login: a marker for `@alice`
+  never matches `@alice2`. An existing issue is recorded, never re-sent.
+- **Once per member.** The forge marker is the source of truth and
+  `BOUCLE_ONBOARDED` is only its cache. The first pass on a project records
+  the current members as a baseline and sends nothing: an existing team is
+  never welcomed retroactively. To onboard members who are already present,
+  list their logins in `BOUCLE_ONBOARD_USERS`; each is onboarded once.
+- **Bounded per pass.** One pass creates at most `BOUCLE_ONBOARD_MAX_PER_RUN`
+  welcome issues (default `5`, clamped `1..50`). The leftover candidates stay
+  candidates — they are not recorded — so the next pass welcomes them, which
+  keeps a burst of new members from producing a burst of emails at once.
+- **The bot MUST be Maintainer on GitLab.** Writing `BOUCLE_ONBOARDED` is a
+  project CI/CD variable write, which needs the Maintainer role: a Developer
+  bot's write fails silently, so the state never persists and every pass
+  re-checks the whole member list. Onboard with Maintainer, or accept the
+  cache as best-effort — the forge marker still prevents a duplicate welcome.
+- **Fail closed on the lookup, fail open everywhere else.** A failed member
+  listing, issue creation or state write logs a `WARN` and never fails the
+  doctor pass. A failed *welcome lookup* is different: it creates nothing for
+  that login, names the login in a `WARN`, and leaves the state untouched so a
+  later pass retries — a duplicate email is worse than a late welcome. The
+  state is read back after each write: when it did not persist, the `WARN`
+  names the missing Maintainer role. `bin/doctor --audit` raises an advisory
+  when onboarding is on, `BOUCLE_ONBOARDED` is absent, and a welcome issue
+  already exists.
 
 On GitHub the workflow maps these variables into the job environment
 (`BOUCLE_ONBOARD_*` in `.github/workflows/boucle.yml`); on GitLab project
