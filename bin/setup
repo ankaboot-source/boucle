@@ -1413,6 +1413,20 @@ fi
 
 echo ""
 
+# gh_scopes_has SCOPE SCOPES — succeed when the comma-separated SCOPES list
+# carries SCOPE as one of its scopes.
+#
+# GitHub separates the scopes of a classic token with a comma AND a space
+# ("gist, read:org, repo, workflow"): the scope is preceded by a space, not
+# by a comma, so a match over the raw list must compare one trimmed scope at
+# a time. An empty list carries no scope (fine-grained tokens emit no
+# X-OAuth-Scopes header).
+gh_scopes_has() {
+  printf '%s\n' "$2" | tr ',' '\n' \
+    | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+    | grep -qx -- "$1"
+}
+
 # ── 1. CI Variables / Secrets ────────────────────────────────────────
 echo "=== CI Variables ==="
 
@@ -1677,21 +1691,18 @@ else
     # emit it (they carry permissions, not scopes) and are handled by the
     # fallback error below.
     _gh_scopes="$(gh api -i user 2> /dev/null | tr -d '\r' | sed -n 's/^x-oauth-scopes: *//Ip' | head -1)"
-    case ",${_gh_scopes}," in
-      *,workflow,*)
-        BOT_TOKEN="$_gh_tok"
-        log_pass "Adopted the authenticated gh CLI token as BOUCLE_TOKEN (scopes: ${_gh_scopes})"
-        ;;
-      *)
-        echo "Error: the authenticated gh CLI token lacks the 'workflow' scope." >&2
-        echo "  gh auth login grants repo, read:org, gist by default — NOT workflow." >&2
-        echo "  Run:  gh auth refresh -s workflow" >&2
-        echo "  then re-run setup. The loop's self-update pushes" >&2
-        echo "  .github/workflows/boucle.yml, and GitHub rejects any token" >&2
-        echo "  without the workflow scope. See README.md §The bot user." >&2
-        exit 1
-        ;;
-    esac
+    if gh_scopes_has workflow "$_gh_scopes"; then
+      BOT_TOKEN="$_gh_tok"
+      log_pass "Adopted the authenticated gh CLI token as BOUCLE_TOKEN (scopes: ${_gh_scopes})"
+    else
+      echo "Error: the authenticated gh CLI token lacks the 'workflow' scope." >&2
+      echo "  gh auth login grants repo, read:org, gist by default — NOT workflow." >&2
+      echo "  Run:  gh auth refresh -s workflow" >&2
+      echo "  then re-run setup. The loop's self-update pushes" >&2
+      echo "  .github/workflows/boucle.yml, and GitHub rejects any token" >&2
+      echo "  without the workflow scope. See README.md §The bot user." >&2
+      exit 1
+    fi
   else
     echo "Error: no auth token for GitHub. Either pass --bot-token <PAT with" >&2
     echo "  'repo' + 'workflow' scopes>, or authenticate the gh CLI first" >&2
