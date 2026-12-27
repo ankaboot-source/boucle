@@ -309,6 +309,41 @@ commit_default_branch() {
   grep -q 'head -n 100' "$BATS_TEST_TMPDIR/probe.sh"
 }
 
+@test "the probe reads the real Ubuntu 24.04 update-notifier wording and never turns an unknown count into 0" {
+  # Wording captured on a real Ubuntu 24.04 host: no "packages can be
+  # updated" line, no security count at all, and an ESM line that is NOT a
+  # pending security update of the installed system.
+  run bash -c '
+    source lib/boucle-ci/ops-common.sh
+    source lib/boucle-ci/ops-observe.sh
+    ops_observe_probe
+  '
+  assert_success
+  printf '%s\n' "$output" > "$BATS_TEST_TMPDIR/probe.sh"
+  cat > "$BATS_TEST_TMPDIR/updates-available" << 'UA'
+
+Expanded Security Maintenance for Applications is not enabled.
+
+100 updates can be applied immediately.
+To see these additional updates run: apt list --upgradable
+
+27 additional security updates can be applied with ESM Apps.
+Learn more about enabling ESM Apps service at https://ubuntu.com/esm
+
+UA
+  # apt-check absent from this host: only the world-readable file is read.
+  run env -i PATH="$PATH" sh -c '
+    ua=/var/lib/update-notifier/updates-available
+    ac=/usr/lib/update-notifier/apt-check
+    sed -e "s#^ua=.*#ua=$1#" -e "s#^apt_check=.*#apt_check=$2#" "$3" | sh
+  ' _ "$BATS_TEST_TMPDIR/updates-available" "$BATS_TEST_TMPDIR/no-apt-check" "$BATS_TEST_TMPDIR/probe.sh"
+  assert_success
+  # Everything the probe needs from the host it cannot find in env -i is
+  # absent here; only the two update lines matter.
+  assert_line "pending_updates=100"
+  assert_line "security_updates=-"
+}
+
 # ── Snapshot mode ─────────────────────────────────────────────────────────────
 
 @test "snapshot: three hosts, every field populated, one SSH session per host" {
