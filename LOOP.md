@@ -453,6 +453,38 @@ worker iterations on a gate that cannot change outcome.
   `boucle:human` with a structured diagnostic (`gate-failure` — side `model`;
   `gate-timeout` — side `unknown`).
 
+**A gated review is not the ungated review plus a fact.** With
+`BOUCLE_GATE_EVIDENCE` set, `build_prompt` REPLACES the instruction to test
+the deployed preview wholesale with the instruction to grade ONLY what the
+gate cannot check, each criterion at its primary source (the deployed
+preview for what the human sees, the MR diff and screenshots for the rest),
+and never to fetch a page to reproduce a gate check. What the gate cannot
+check is unchanged and still graded: conformance to the spec as amended by
+human comments, must-haves, non-goals, doc conformance and completeness,
+lessons validation, scope discipline, readability, and the
+insufficient-spec abstention. The reviewer MUST NOT re-run the gate command,
+MUST NOT fail a criterion on the gate's behalf (the gate is not an acceptance
+criterion and never appears in the checklist), and MUST NOT pass a verdict on
+the gate alone — a missing must-have, an unaddressed human amendment or a
+violated non-goal is still a FAIL. The agent file
+(`.jcode/agents/reviewer.md`) states the same two modes: its preview-testing
+step and `curl` recipes are for the ungated review; in a gated review they
+run only for a criterion the gate cannot check. Without
+`BOUCLE_GATE_EVIDENCE` the reviewer prompt is byte-for-byte the ungated one.
+
+**The diff-size result rides the gate.** When `BOUCLE_MAX_DIFF_LINES` is
+enabled, a gate PASS measures the diff with the worker gate's own yardstick
+(`bin/diff-size`, on the head the gate just checked out) and the reviewer
+prompt carries the measure as a second established fact
+(`BOUCLE_DIFF_SIZE_EVIDENCE` — the count and the configured limit; whether
+the diff is within the limit was decided by the worker stage under the
+effective limit, which this stage does not re-derive). The reviewer MUST NOT
+re-derive the line count and MUST NOT turn the size of the diff into a
+criterion. An ungated review is delivered no diff-size fact: nothing is
+checked out for it and its prompt stays unchanged — the limit still stops an
+oversized diff before review. A measurement problem (git failure, malformed
+limit) yields no fact and never blocks or reshapes a review.
+
 ```mermaid
 flowchart TD
     A[Reviewer stage] --> B{BOUCLE_GATE_COMMAND set?}
@@ -462,7 +494,11 @@ flowchart TD
     D -- no --> H[boucle:human — gate-unavailable]
     D -- yes --> E[Run gate command]
     E --> F{GATE_STATUS}
-    F -- PASS --> G[Post pass note<br/>reviewer runs with BOUCLE_GATE_EVIDENCE]
+    F -- PASS --> G[Post pass note<br/>reviewer runs gated — grades only what the gate cannot check]
+    G --> G2{diff-size limit enabled?}
+    G2 -- yes --> G3[Measure the diff<br/>hand the count as a second fact]
+    G2 -- no --> M[Reviewer prompt carries the gate fact only]
+    G3 --> M
     F -- FAIL or TIMEOUT --> I[Post block note with log tail]
     I --> J{"iteration < MAX?"}
     J -- yes --> K[Re-trigger worker with BOUCLE_GATE_FEEDBACK]
@@ -736,6 +772,7 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_GATE_COMMAND` | *(empty)* | Deterministic gate command run before the reviewer agent, on the MR head: exit `0` = PASS, any other exit blocks (reviewer never runs, issue returns to the worker with the log tail). Fail-closed. Empty = no gate. See §Deterministic gate. |
 | `BOUCLE_GATE_COMMAND_TIMEOUT` | `900` | Max seconds the gate command may run; exceeding it blocks (`TIMEOUT`, exit `124`). |
 | `BOUCLE_GATE_EVIDENCE` | *(empty)* | Auto-managed — the gate PASS fact injected into the reviewer prompt. Do not set manually. |
+| `BOUCLE_DIFF_SIZE_EVIDENCE` | *(empty)* | Auto-managed — the diff-size fact injected into a gated reviewer prompt (`BOUCLE_MAX_DIFF_LINES` > 0 and gate PASS: the count and the configured limit). Do not set manually. |
 | `BOUCLE_GATE_FEEDBACK` | *(empty)* | Auto-managed — the latest gate block note (marker + log tail) injected into the worker prompt. Do not set manually. |
 | `BOUCLE_AGENT_BROWSER` | *(empty)* | Explicit path to the `agent-browser` CLI, bypassing PATH discovery (used by the test suite to inject a stub). |
 | `BOUCLE_BUILD_CMD` | `npm ci && npm run build` | Build command. |
@@ -1674,6 +1711,16 @@ another (worker: committed/no-changes/build-fail; **reviewer/e2e:
 PASS/FAIL/UNCERTAIN**; merger: merged/conflict). The reviewer and e2e rows
 were documented but never written until now, which is why the escalation
 diagnostic's reviewer-FAIL count always read 0.
+
+**`gate` says which gate status the reviewer was given.** Reviewer rows carry
+`gate`: `pass` when the run was handed the established gate result
+(`BOUCLE_GATE_EVIDENCE`, see §Deterministic gate), `none` when it ran
+ungated. An explicit `none`, because an absent field cannot be told apart
+from a run that never reached its record. Every other role's row has no
+`gate` key — the gate is a fact about a review, not about a worker. The
+retro digest's per-issue rows carry `reviews` (reviewer runs) and
+`gated_reviews` (reviewer runs with `gate: pass`), so a window can tell the
+reviews that had a tool's verdict behind them from those that did not.
 
 `swarm_spawns` counts sub-agent spawns found in the transcript. Measurement
 only, and deliberately an undercount: a line carrying two spawns counts once,

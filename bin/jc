@@ -1402,7 +1402,18 @@ Add it to \`LESSONS.yml\` and validate with \`bin/check-lessons LESSONS.yml\` be
         esac
         mr_iid_ref=" The ${_mr_term} for this issue is ${_mr_ref} (number ${BOUCLE_MR_IID}). Post your verdict on THAT ${_mr_term} with \`bin/forge-note ${BOUCLE_MR_IID} --message ...\` — NEVER on the issue. A verdict posted on the issue is invisible to the loop."
       fi
-      prompt="Review the MR for issue #${ISSUE}.${mr_iid_ref} Test the deployed preview at \$BOUCLE_PREVIEW_URL. Post your verdict with the boucle:verdict marker.
+      # What the review is FOR (#346). Ungated: the wholesale preview review
+      # of today, unchanged. Gated (BOUCLE_GATE_EVIDENCE — a tool already
+      # verified this exact head): grade only what the gate cannot check.
+      # Asking the reviewer to test the preview wholesale on top of a gate is
+      # the duplicated work this prompt used to pay for.
+      local review_aim="Test the deployed preview at \$BOUCLE_PREVIEW_URL."
+      local gated=""
+      if [ -n "${BOUCLE_GATE_EVIDENCE:-}" ]; then
+        gated=1
+        review_aim="A deterministic gate already verified this exact head before you were invoked: grade ONLY what the gate cannot check, each criterion at its primary source, and never re-verify what the gate covers (see the Deterministic gate block below)."
+      fi
+      prompt="Review the MR for issue #${ISSUE}.${mr_iid_ref} ${review_aim} Post your verdict with the boucle:verdict marker.
 
 Verify content fidelity: the issue body below is the original spec. Check that the MR preserves the instructed content (URLs, citations, texts) verbatim — no placeholders, no rewrites, no substitutions. A MR that degrades instructed content is a FAIL even if it satisfies the latest amendments.
 
@@ -1450,8 +1461,18 @@ ${BOUCLE_PREEXISTING_FAILURES}
       fi
       if [ -n "${BOUCLE_GATE_EVIDENCE:-}" ]; then
         prompt="${prompt}
-Deterministic gate (BOUCLE_GATE_COMMAND — a consumer-supplied command CI ran on this exact head BEFORE you were invoked; its exit code, not a model, decided): ${BOUCLE_GATE_EVIDENCE}. This is an ESTABLISHED FACT — do NOT re-run the gate command, do NOT re-derive what it checked, and do NOT spend steps reproducing it. Cover only what it cannot check: conformance to the spec as amended by human comments, must-haves, non-goals, doc conformance and completeness, scope discipline, readability.
+Deterministic gate (BOUCLE_GATE_COMMAND — a consumer-supplied command CI ran on this exact head BEFORE you were invoked; its exit code, not a model, decided): ${BOUCLE_GATE_EVIDENCE}. This is an ESTABLISHED FACT delivered by CI:
+- Do NOT re-run the gate command, and do NOT re-derive what it checked (no curl run, test run or reproduction of its checks): a tool already did that verification on this exact head.
+- Do NOT fail a criterion on the gate's behalf: the gate is not an acceptance criterion and MUST NOT appear in your checklist. A criterion you believe the gate checked is MET, never re-judged.
+- Do NOT re-derive the line count of the diff, and do NOT treat the size of the diff as a criterion: CI enforces the diff-size limit (BOUCLE_MAX_DIFF_LINES) before review — an oversized diff is stopped by a tool, never by a verdict.
+- Grade ONLY what the gate cannot check: conformance to the spec as amended by human comments, must-haves, non-goals, doc conformance and completeness, lessons validation, scope discipline, readability, and the insufficient-spec abstention when a criterion has no verifiable target. Each is unchanged by the gate and is checked at its primary source — the deployed preview for what the human sees, the MR diff and screenshots for the rest. Fetch a preview page only for a criterion you are grading; never fetch to reproduce a gate check.
+- A gate PASS is never a reason on its own to PASS the verdict: a missing must-have, an unaddressed human amendment or a violated non-goal is still a FAIL.
 "
+        if [ -n "${BOUCLE_DIFF_SIZE_EVIDENCE:-}" ]; then
+          prompt="${prompt}
+Diff size (BOUCLE_MAX_DIFF_LINES — measured by CI on this exact head): ${BOUCLE_DIFF_SIZE_EVIDENCE}. Also an established fact, whether or not a human \`limit:\` note overrides the configured limit: do NOT re-derive the line count, and do NOT turn the size of the diff into a criterion.
+"
+        fi
       fi
       if [ -n "${BOUCLE_REVIEW_EVIDENCE:-}" ]; then
         prompt="${prompt}
@@ -2012,11 +2033,25 @@ emit_health_record() {
     echo "[boucle] ERROR: health row for issue ${ISSUE:-?} role ${ROLE:-?} carries NO measurement (skills, swarm, setup, evidence, lessons and tokens are all empty). This row MUST NOT be read as a healthy run — check that the trap runs after its extractors are defined." >&2
   fi
   echo "[boucle:metrics] role=$ROLE iteration=$ITERATION lessons_n=$lessons_n lessons_source=$lessons_source lessons=${lessons:-none}" >&2
+  # The gate status the REVIEWER was given: "pass" when CI handed it an
+  # established gate result (BOUCLE_GATE_EVIDENCE), "none" when it ran
+  # ungated. An explicit "none", because an absent field cannot be told
+  # apart from a run that never reached this trap. Every other role is given
+  # no gate at all and passes nothing — a worker row that said gate=none
+  # would read as a fact about the worker.
+  local gate_status=""
+  if [ "$ROLE" = "reviewer" ]; then
+    if [ -n "${BOUCLE_GATE_EVIDENCE:-}" ]; then
+      gate_status="pass"
+    else
+      gate_status="none"
+    fi
+  fi
   boucle_health_record "$ISSUE" "$ROLE" "$ITERATION" "${AGENT_EXIT:-$rc}" \
     "${prompt_total_chars:-0}" "${h_pt:-}" "${h_cost:-}" \
     "${h_model:-}" "${h_provider:-}" \
     "$skills" "$(boucle_experiment_arm "$ISSUE" 2> /dev/null || echo full)" \
-    "$setup_fail" "$swarm" "$evidence" "$lessons" "$lessons_source" || true
+    "$setup_fail" "$swarm" "$evidence" "$lessons" "$lessons_source" "$gate_status" || true
   return "$rc"
 }
 # ── 7c. Skill usage evidence (#49) ────────────────────────────────────
