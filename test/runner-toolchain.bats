@@ -8,10 +8,10 @@
 #   1. A job with NO `tags:` field is eligible for ANY runner, including a
 #      TAGGED SHELL EXECUTOR. A shell executor ignores `image:` entirely, so
 #      the agents image is simply not there — and the before_script installs
-#      glab/jcode/node but never chromium, agent-browser, mermaid/jsdom or
-#      python3. `triage` is the worst case: it calls bin/render-preview AND
-#      bin/check-mermaid, and check-mermaid's "parser unavailable" exit (3)
-#      is treated as a PASS, so the diagram gate silently stops gating.
+#      glab/jcode/node but never moli, mermaid/jsdom or python3. `triage` is
+#      the worst case: it calls bin/render-preview AND bin/check-mermaid, and
+#      check-mermaid's "parser unavailable" exit (3) is treated as a PASS, so
+#      the diagram gate silently stops gating.
 #      LESSONS.yml #74 is the same failure, fixed on `worker` only at the time.
 #
 #   2. A version pinned in docker/Dockerfile.agents that no longer matches the
@@ -100,6 +100,16 @@ PY
   assert_equal "$docker_jsdom" "$script_jsdom"
 }
 
+@test "moli: Dockerfile pin matches bin/lib/moli.sh default" {
+  local docker_pin script_pin
+  docker_pin="$(arg_of MOLI_VERSION)"
+  script_pin="$(sed -n 's/^BOUCLE_MOLI_VERSION="${BOUCLE_MOLI_VERSION:-\([^}]*\)}".*/\1/p' bin/lib/moli.sh)"
+
+  [ -n "$docker_pin" ] || fail "no ARG MOLI_VERSION in $DOCKERFILE"
+  [ -n "$script_pin" ] || fail "no BOUCLE_MOLI_VERSION default in bin/lib/moli.sh"
+  assert_equal "$docker_pin" "$script_pin"
+}
+
 # ── 3. the image carries what the scripts actually invoke ─────────────
 
 @test "image: apt installs every non-slim binary the scripts call" {
@@ -110,7 +120,6 @@ PY
   #   time       — /usr/bin/time, bin/jc peak RSS
   #   unzip      — bin/forge/github.sh artifact unpack
   #   python3    — worker screenshot server, bin/check-lessons
-  #   chromium   — bin/render-preview
   local installed
   # The package list is the indented, backslash-continued block under
   # `apt-get install`. Read it as tokens — a regex would have to escape both
@@ -118,7 +127,7 @@ PY
   installed="$(sed -n '/apt-get install/,/rm -rf \/var\/lib\/apt/p' "$DOCKERFILE" \
     | sed -n 's/^ \{4,\}\([a-z0-9+.-]*\) \\$/\1/p')"
 
-  for pkg in make g++ procps time unzip python3 chromium jq git curl; do
+  for pkg in make g++ procps time unzip python3 jq git curl; do
     printf '%s\n' "$installed" | grep -qxF "$pkg" \
       || fail "$DOCKERFILE does not apt-install '$pkg' (installs: $(printf '%s ' $installed))"
   done
@@ -133,7 +142,7 @@ PY
   # A shell executor prints a clean Environment block and then dies hundreds
   # of lines later on a binary the probe never looked for. Each of these must
   # be probed by name.
-  for tool in chromium agent-browser python3 make; do
+  for tool in moli python3 make; do
     run grep -q "_probe ${tool} " .gitlab-ci.yml
     assert_success "before_script does not probe '$tool'"
   done
@@ -187,6 +196,6 @@ PY
   assert_success
   run grep -q 'gh --version' "$DOCKERFILE"
   assert_success
-  run grep -q 'chromium agent-browser glab gh jcode' "$DOCKERFILE"
+  run grep -q 'moli glab gh jcode' "$DOCKERFILE"
   assert_success
 }

@@ -1,16 +1,21 @@
 #!/usr/bin/env sh
-# bin/render-preview — renders preview.html → one PNG per viewport via agent-browser.
+# bin/render-preview — renders preview.html → one PNG per viewport via Moli.
 # Called by the triage visual-preview block and by the worker's screenshot step.
 # Usage: bin/render-preview <input.html|http(s)://url> <output.png>
 #
-# Replaces render-preview.cjs (puppeteer-core + @sparticuz/chromium). That pair
-# installed 103 MB from npm and extracted a further 191 MB into /tmp on every
-# job — 9.2 s before the first pixel, measured on a cold cache — to obtain an
-# AWS-Lambda-targeted Chromium that both CI hosts already ship. It also forced
-# Lambda-only launch flags (--single-process, --no-zygote, swiftshader) that
-# cost 3.5x the CPU on a rich page, and its `headless` export disappeared in
-# v149, so the old script passed `headless: undefined` to puppeteer and worked
-# only because that happens to be puppeteer's default.
+# Replaces the agent-browser + Chromium path (issue #391), which itself
+# replaced render-preview.cjs (puppeteer-core + @sparticuz/chromium). Measured
+# on 2026-12-27, two viewports, full page, identical sweep schedule:
+#
+#                                     synthetic page        real consumer page
+#   agent-browser 0.37.1 + Chrome 159  20.35 s / 909 MB / 13  109.36 s / 898 MB / 13
+#   Moli 1.1.36 CLI, pure shell        11.05 s /  89 MB /  2   24.46 s / 326 MB /  2
+#
+# The win is not the engine — a cold one-shot Chromium capture takes 0.25 s —
+# it is dropping the Node daemon (13 processes, 909 MB peak) and bounding the
+# sweep schedule. There is NO daemon here: one `moli fetch` per viewport, one
+# process, which is why this script has no port allocation, no readiness probe
+# and no teardown trap.
 #
 # Contract kept identical to the script it replaces:
 #   - viewports from BOUCLE_PREVIEW_VIEWPORTS (comma-separated WxH,
@@ -21,8 +26,25 @@
 #   - each produced path is printed on stdout, one per line
 #   - one viewport failing must not lose the others; exit 1 only if all failed
 #
-# CLI and browser resolution live in bin/lib/agent-browser.sh — shared with
-# bin/nav-assert, which needs the same ladder. Documented there, once.
+# ONE addition to the contract: when a viewport had to be captured at a
+# reduced device scale factor (see "the decoded-image ceiling" below), a
+# sidecar file `<target>.dpr` is written next to the PNG holding the factor
+# used. Callers append it to the human-facing caption so nobody reviews a
+# half-resolution image believing it is pixel-exact. No sidecar means DPR 1.
+# The PNG name itself is unchanged — callers parse `-<W>x<H>` out of it.
+#
+# ── The decoded-image ceiling ────────────────────────────────────────────
+# Moli caps decoded images at 128 MiB and the cap is not configurable. A
+# full-page capture is `width × height × 4 × dpr²` bytes, so at DPR 1 the
+# ceiling is 134217728 / (4 × width): 23 301 px at 1440, 86 037 px at 390.
+# Over it, the capture fails outright with a message naming the budget.
+# `--force-device-scale-factor 0.5` quarters the bytes and lifts the ceiling
+# to 93 206 px at 1440 — verified on a 38 400 px page that produced nothing
+# at DPR 1 and a 720x19200 PNG at 0.5. Tiling was the first plan and is NOT
+# used: `moli fetch` has no `clip`, so a tile would cost one page load each.
+#
+# Moli resolution lives in bin/lib/moli.sh — shared with bin/nav-assert,
+# which needs the same ladder. Documented there, once.
 set -eu
 
 DEFAULT_VIEWPORTS='390x844,1440x900'
@@ -45,11 +67,11 @@ case "$INPUT" in
     ;;
 esac
 
-# ── agent-browser + browser ────────────────────────────────────────────
+# ── Moli ───────────────────────────────────────────────────────────────
 _RP_DIR="$(cd "$(dirname "$0")" && pwd)"
-# shellcheck source=bin/lib/agent-browser.sh
-. "$_RP_DIR/lib/agent-browser.sh"
-boucle_agent_browser_setup render-preview || exit 1
+# shellcheck source=bin/lib/moli.sh
+. "$_RP_DIR/lib/moli.sh"
+boucle_moli_setup render-preview || exit 1
 
 # ── target URL ─────────────────────────────────────────────────────────
 case "$INPUT" in
@@ -71,17 +93,104 @@ case "$OUT_BASE" in
     ;;
 esac
 
-SESSION="boucle-preview-$$"
-cleanup() {
-  "$AB" --session "$SESSION" close > /dev/null 2>&1 || true
+# ── the scroll sweep ───────────────────────────────────────────────────
+# A full-page capture extends the viewport to the document height AT CAPTURE
+# TIME, but IntersectionObserver callbacks fire only for content that
+# intersected the viewport during the page's life at the ORIGINAL viewport
+# size. Below-the-fold sections gated on scroll reveal never fired, and the
+# capture ships them invisible (opacity 0). Scrolling through the document
+# before capturing walks every section through the viewport, so every observer
+# fires and every reveal animation completes. Each position is held for the
+# settle delay, so a threshold-based observer (threshold: 0.5) gets a full
+# intersection sample rather than a blur past.
+#
+# BOUNDED IN TOTAL TIME, not in step count — this is issue #391 objective 7,
+# and it is a correctness requirement rather than an optimisation. Moli
+# evaluates `--eval` under an internal deadline that `--timeout-ms` does NOT
+# raise: a sweep of 30 steps × 1200 ms overruns it and the viewport fails
+# outright. The budget below keeps the whole sweep inside the deadline, and
+# the script trades settle time, then step count, to stay under it; when steps
+# are reduced, the stride grows so the document is still covered end to end.
+#
+# Top-level `await` is rejected (`ReferenceError: await is not defined`), so
+# the sweep is an async IIFE whose promise `--eval` awaits.
+SETTLE_MS="${BOUCLE_PREVIEW_SETTLE_MS:-1200}"
+SWEEP_BUDGET_MS="${BOUCLE_PREVIEW_SWEEP_BUDGET_MS:-10000}"
+SWEEP_MIN_SETTLE_MS="${BOUCLE_PREVIEW_SWEEP_MIN_SETTLE_MS:-120}"
+
+SWEEP="(async () => {
+  const budget = ${SWEEP_BUDGET_MS};
+  const want = ${SETTLE_MS};
+  const floor = ${SWEEP_MIN_SETTLE_MS};
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  const docH = () => Math.max(
+    document.documentElement.scrollHeight,
+    document.body ? document.body.scrollHeight : 0,
+    1);
+  const vh = window.innerHeight || 800;
+  let steps = Math.min(60, Math.max(1, Math.ceil(docH() / vh) + 1));
+  let settle = want;
+  if (steps * settle > budget) settle = Math.max(floor, Math.floor(budget / steps));
+  if (steps * settle > budget) steps = Math.max(1, Math.floor(budget / settle));
+  const stride = docH() / steps;
+  for (let i = 1; i <= steps; i++) {
+    window.scrollTo(0, Math.min(docH(), Math.round(stride * i)));
+    await pause(settle);
+  }
+  window.scrollTo(0, 0);
+  await pause(settle);
+  return 'sweep:' + steps + 'x' + settle;
+})()"
+
+# ── capture one viewport ───────────────────────────────────────────────
+# _rp_capture <width> <height> <target> <dpr> <with-sweep 1|0>
+# Writes stderr to $ERRLOG so the caller can tell the decoded-image ceiling
+# apart from an eval failure apart from a dead URL. Returns 0 only when a
+# NON-EMPTY file landed: Moli writes the PNG to stdout, and a redirect always
+# creates the file, so "the command exited 0" is not evidence of an image.
+_rp_capture() {
+  _rp_w="$1"
+  _rp_h="$2"
+  _rp_target="$3"
+  _rp_dpr="$4"
+  _rp_sweep="$5"
+
+  if [ "$_rp_sweep" = "1" ]; then
+    "$MOLI" fetch \
+      --lazy --resource \
+      --viewport "${_rp_w}x${_rp_h}" \
+      --force-device-scale-factor "$_rp_dpr" \
+      --wait 'done' \
+      --timeout-ms "${BOUCLE_PREVIEW_TIMEOUT_MS:-120000}" \
+      --eval "$SWEEP" \
+      --dump screenshot_full \
+      "$URL" > "$_rp_target" 2> "$ERRLOG"
+  else
+    "$MOLI" fetch \
+      --lazy --resource \
+      --viewport "${_rp_w}x${_rp_h}" \
+      --force-device-scale-factor "$_rp_dpr" \
+      --wait 'done' \
+      --timeout-ms "${BOUCLE_PREVIEW_TIMEOUT_MS:-120000}" \
+      --dump screenshot_full \
+      "$URL" > "$_rp_target" 2> "$ERRLOG"
+  fi || true
+
+  if [ -s "$_rp_target" ]; then
+    return 0
+  fi
+  rm -f "$_rp_target"
+  return 1
 }
-trap cleanup EXIT INT TERM
 
 # ── render each viewport ───────────────────────────────────────────────
 # PARSED and PRODUCED are deliberately separate. Falling back to the defaults
 # is right when the list was unusable, and wrong when a valid list simply
 # failed to render — retrying there would re-render an already-broken page
 # once per default viewport and bury the real error under repeats.
+ERRLOG="$(mktemp "${TMPDIR:-/tmp}/render-preview-err.XXXXXX")"
+trap 'rm -f "$ERRLOG"' EXIT INT TERM
+
 PRODUCED=""
 PARSED=0
 for entry in $(printf '%s' "${BOUCLE_PREVIEW_VIEWPORTS:-$DEFAULT_VIEWPORTS}" | tr ',' ' '); do
@@ -104,91 +213,53 @@ for entry in $(printf '%s' "${BOUCLE_PREVIEW_VIEWPORTS:-$DEFAULT_VIEWPORTS}" | t
 
   PARSED=$((PARSED + 1))
   TARGET="${OUT_DIR}/${STEM}-${W}x${H}${EXT}"
+  rm -f "${TARGET}.dpr"
 
-  if ! "$AB" --session "$SESSION" set viewport "$W" "$H" > /dev/null 2>&1; then
-    echo "render-preview: viewport ${W}x${H} could not be set" >&2
-    continue
-  fi
-  if ! "$AB" --session "$SESSION" open "$URL" > /dev/null 2>&1; then
-    echo "render-preview: viewport ${W}x${H} failed: navigation to $URL failed" >&2
-    continue
-  fi
-
-  # agent-browser exits 0 on a navigation that silently did not happen,
-  # leaving the page on about:blank and the capture blank. Assert the landed
-  # URL so that failure mode is loud instead of shipping an empty preview.
-  LANDED="$("$AB" --session "$SESSION" get url 2> /dev/null | tr -d '[:space:]' || true)"
-  case "$LANDED" in
-    *about:blank* | '')
-      echo "render-preview: viewport ${W}x${H} failed: page stayed on '${LANDED:-nothing}'" >&2
-      continue
-      ;;
-  esac
-
-  # Wait for the page to be capture-ready before screenshotting. Three phases:
-  #
-  #   1. networkidle — fonts, images, async chunks, and XHR have settled.
-  #      Catches the common "screenshot fired mid-load" failure where a
-  #      section is blank or unstyled because its assets hadn't arrived.
-  #      Best-effort: a timeout here does NOT fail the viewport (the page may
-  #      be a static file with no network activity to go idle on); the
-  #      screenshot still proceeds.
-  #
-  #   2. settle delay — CSS/JS entrance animations (fade-in, slide-up, etc.)
-  #      fire after load and run for a few hundred ms. Capturing during the
-  #      animation ships a half-rendered section (e.g. a "why boucle" block
-  #      that hasn't revealed yet). The delay lets those animations complete.
-  #      Configurable via BOUCLE_PREVIEW_SETTLE_MS; default 1200 ms covers
-  #      typical 300–800 ms entrance animations with headroom.
-  #
-  #   3. full-page scroll sweep — a full-page capture extends the viewport to
-  #      the document height AT CAPTURE TIME, but IntersectionObserver
-  #      callbacks fire only for content that intersected the viewport during
-  #      the page's life at the ORIGINAL viewport size. Below-the-fold
-  #      sections gated on scroll reveal (observers, scroll listeners) never
-  #      fired, and the capture ships them invisible (opacity 0). Scrolling
-  #      through the document step by step before capturing walks every
-  #      section through the viewport, so every observer fires and every
-  #      reveal animation has time to complete before the screenshot. This
-  #      is the IntersectionObserver counterpart of the settle delay — the
-  #      settle waits for time-driven animation, the sweep drives
-  #      scroll-driven animation. Best-effort: eval failures never fail the
-  #      viewport (a page may disable programmatic scroll or have no
-  #      observers at all); the screenshot still proceeds. The step is one
-  #      viewport height and each position is held for the settle delay so
-  #      threshold-based observers (e.g. threshold: 0.5) get a full
-  #      intersection sample rather than a blur past.
-  "$AB" --session "$SESSION" wait --load networkidle > /dev/null 2>&1 || true
-  SETTLE_MS="${BOUCLE_PREVIEW_SETTLE_MS:-1200}"
-  "$AB" --session "$SESSION" wait "$SETTLE_MS" > /dev/null 2>&1 || true
-
-  # Scroll sweep (phase 3): walk the document top-to-bottom, then return to
-  # the top so the capture starts from the natural scroll position. Steps:
-  # ceil(docHeight / viewportHeight) + 1 — the +1 covers a document whose
-  # height is not an exact multiple of the viewport.
-  "$AB" --session "$SESSION" eval 'window.__boucleSweep=(()=>{const h=document.documentElement;return Math.max(1,Math.ceil(Math.max(h.scrollHeight,document.body?document.body.scrollHeight:0)/(window.innerHeight||800))+1)})()' > /dev/null 2>&1 || true
-  sweep_steps="$("$AB" --session "$SESSION" eval 'window.__boucleSweep' 2> /dev/null | tr -dc '0-9' || true)"
-  case "$sweep_steps" in '' | *[!0-9]*) sweep_steps=6 ;; esac
-  [ "$sweep_steps" -gt 30 ] && sweep_steps=30
-  _i=1
-  while [ "$_i" -le "$sweep_steps" ]; do
-    "$AB" --session "$SESSION" eval "window.scrollTo(0, Math.min(document.documentElement.scrollHeight, window.innerHeight * $_i))" > /dev/null 2>&1 || true
-    "$AB" --session "$SESSION" wait "$SETTLE_MS" > /dev/null 2>&1 || true
-    _i=$((_i + 1))
-  done
-  "$AB" --session "$SESSION" eval 'window.scrollTo(0, 0)' > /dev/null 2>&1 || true
-  "$AB" --session "$SESSION" wait "$SETTLE_MS" > /dev/null 2>&1 || true
-
-  if ! "$AB" --session "$SESSION" screenshot --full "$TARGET" > /dev/null 2>&1; then
-    echo "render-preview: viewport ${W}x${H} failed: screenshot error" >&2
-    continue
-  fi
-  if [ ! -s "$TARGET" ]; then
-    echo "render-preview: viewport ${W}x${H} failed: no file produced" >&2
-    continue
-  fi
-  PRODUCED="${PRODUCED}${TARGET}
+  if _rp_capture "$W" "$H" "$TARGET" 1 1; then
+    PRODUCED="${PRODUCED}${TARGET}
 "
+    continue
+  fi
+
+  # Over the decoded-image ceiling: retry at a lower device scale factor
+  # instead of losing the viewport. 0.5 quarters the bytes (ceiling ×4),
+  # 0.25 sixteenths them (×16). The sidecar tells the caller to say so in
+  # the caption.
+  if grep -q 'decoded image budget' "$ERRLOG" 2> /dev/null; then
+    _rp_done=0
+    for _rp_try in 0.5 0.25; do
+      echo "render-preview: viewport ${W}x${H} exceeds Moli's 128 MiB decoded-image budget — retrying at device scale factor ${_rp_try}" >&2
+      if _rp_capture "$W" "$H" "$TARGET" "$_rp_try" 1; then
+        printf '%s\n' "$_rp_try" > "${TARGET}.dpr"
+        PRODUCED="${PRODUCED}${TARGET}
+"
+        _rp_done=1
+        break
+      fi
+    done
+    [ "$_rp_done" = "1" ] && continue
+    # Still over the budget at 0.25 (a page past 372 827 px at 1440). The
+    # sweep retry below cannot help — it changes what the page contains, not
+    # how many bytes the image needs — and running it would spend another
+    # page load to print a misleading "sweep failed". Report and move on.
+    echo "render-preview: viewport ${W}x${H} failed: over the decoded-image budget even at device scale factor 0.25" >&2
+    continue
+  fi
+
+  # The sweep is best-effort, as it was under agent-browser — but Moli fails
+  # the WHOLE fetch when `--eval` throws, so "best-effort" has to be a retry
+  # rather than an ignored exit code. A page that blocks programmatic scroll
+  # still gets an image; it may simply show unrevealed sections.
+  if grep -q -i -E 'JavaScript|evaluat|awaitPromise' "$ERRLOG" 2> /dev/null; then
+    echo "render-preview: viewport ${W}x${H} sweep failed — retrying without it" >&2
+    if _rp_capture "$W" "$H" "$TARGET" 1 0; then
+      PRODUCED="${PRODUCED}${TARGET}
+"
+      continue
+    fi
+  fi
+
+  echo "render-preview: viewport ${W}x${H} failed: $(tr '\n' ' ' < "$ERRLOG" 2> /dev/null | cut -c1-300)" >&2
 done
 
 # A viewport list that was entirely malformed falls back to the defaults,
@@ -196,6 +267,9 @@ done
 # list that failed to render must surface that failure, not be retried.
 if [ "$PARSED" -eq 0 ] && [ "${BOUCLE_PREVIEW_VIEWPORTS:-$DEFAULT_VIEWPORTS}" != "$DEFAULT_VIEWPORTS" ]; then
   echo "render-preview: no usable viewport in BOUCLE_PREVIEW_VIEWPORTS — retrying with defaults" >&2
+  # `exec` replaces this process, so the EXIT trap never fires and the error
+  # log would be left in TMPDIR for the life of the runner. Clean up here.
+  rm -f "$ERRLOG"
   BOUCLE_PREVIEW_VIEWPORTS="$DEFAULT_VIEWPORTS" exec "$0" "$INPUT" "$OUTPUT"
 fi
 

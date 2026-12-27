@@ -127,6 +127,25 @@ esac
 # See ensure_jcode_config() below.
 PROVIDER_PROFILE="${BOUCLE_PROVIDER_PROFILE:-boucle}"
 
+# ── LLM key names — ONE source for config.toml and the child env gate ──
+# ensure_jcode_config() writes these names into the generated config.toml as
+# `api_key_env`; jc_agent_env() (#202) passes their VALUES to jcode, because
+# jcode resolves each key from its own process environment. Building the list
+# once here means adding a provider to lib/freeride.sh extends both the
+# generated profiles and the environment allowlist — never hand-copy it.
+# Index 0/1 are the legacy pair (BOUCLE_LLM_API_KEY/BOUCLE_FALLBACK_API_KEY);
+# the context-free fallbacks live in ensure_jcode_config, kept in sync by
+# test/jc-env-allowlist.bats.
+JC_LLM_KEY_ENVS=(
+  BOUCLE_LLM_API_KEY
+  BOUCLE_FALLBACK_API_KEY
+)
+while IFS='|' read -r _fr_cat_name _fr_cat_url _fr_cat_key_env _fr_cat_code _fr_cat_reasoning _fr_cat_thinking; do
+  [ -n "$_fr_cat_key_env" ] || continue
+  JC_LLM_KEY_ENVS+=("$_fr_cat_key_env")
+done < <(freeride_catalog)
+unset _fr_cat_name _fr_cat_url _fr_cat_key_env _fr_cat_code _fr_cat_reasoning _fr_cat_thinking
+
 # ── Generate jcode config from env vars (no runner-host config file) ──
 # jcode needs ~/.jcode/config.toml with a [providers.<profile>] section.
 # Instead of shipping a config file on the runner (security risk + provider
@@ -138,6 +157,14 @@ PROVIDER_PROFILE="${BOUCLE_PROVIDER_PROFILE:-boucle}"
 ensure_jcode_config() {
   local config_dir="${JCODE_HOME:-$HOME/.jcode}"
   local config_file="$config_dir/config.toml"
+  # The key NAMES come from the single list built at the top of this script
+  # (JC_LLM_KEY_ENVS, #202) so the generated config.toml and the child
+  # environment gate can never disagree about which names exist. The literals
+  # after `:-` are the fallback for test/jc.bats, which extracts this function
+  # alone and has no top-level context; test/jc-env-allowlist.bats asserts they
+  # still match the list.
+  local primary_key_env="${JC_LLM_KEY_ENVS[0]:-BOUCLE_LLM_API_KEY}"
+  local fallback_key_env="${JC_LLM_KEY_ENVS[1]:-BOUCLE_FALLBACK_API_KEY}"
   if [ -n "${BOUCLE_LLM_BASE_URL:-}" ] && [ -n "${BOUCLE_LLM_API_KEY:-}" ]; then
     mkdir -p "$config_dir"
     # Write the config with the generic profile name. The API key is
@@ -150,7 +177,7 @@ default_provider = "$PROVIDER_PROFILE"
 type = "openai-compatible"
 base_url = "$BOUCLE_LLM_BASE_URL"
 auth = "bearer"
-api_key_env = "BOUCLE_LLM_API_KEY"
+api_key_env = "$primary_key_env"
 default_model = "$MODEL"
 requires_api_key = true
 TOML
@@ -168,7 +195,7 @@ TOML
 type = "openai-compatible"
 base_url = "$BOUCLE_FALLBACK_BASE_URL"
 auth = "bearer"
-api_key_env = "BOUCLE_FALLBACK_API_KEY"
+api_key_env = "$fallback_key_env"
 default_model = "$FALLBACK_MODEL"
 requires_api_key = true
 TOML
@@ -484,6 +511,208 @@ else
   export BOUCLE_DND_ACTIVE=0
 fi
 
+# ── Agent environment allowlist (#202) ─────────────────────────────────
+# Every jcode launch runs under `env -i` plus the explicit assignments built
+# by jc_agent_env() below. Before #202 the child inherited the whole CI job
+# environment and a hand-maintained unset list was the only protection: any
+# secret set in the job for an unrelated purpose reached the agent and every
+# shell its tools open. The gate is now allow-by-exception — the child sees
+# what is named here and nothing else.
+#
+# The list is ENUMERATED — no `BOUCLE_*`/`JCODE_*` wildcard passthrough. Each
+# name has a reader that consumes it:
+#   * LLM keys: the api_key_env names ensure_jcode_config() writes into the
+#     generated config.toml (JC_LLM_KEY_ENVS above, fed by the same
+#     lib/freeride.sh catalog — one source, never a hand-copied second list);
+#   * runtime: jcode itself needs PATH to be found and to run its tools, HOME
+#     for the runner-host config when no config is generated, TMPDIR for its
+#     scratch files;
+#   * JCODE_*: the non-secret runtime block this script exports above
+#     (MCP/auto-poke/update/telemetry off, idle timeout, reasoning effort and
+#     the temperature body), read by jcode at startup;
+#   * forge tokens: BOUCLE_TOKEN (and BOUCLE_BOT_TOKEN where CI sets it), the
+#     credential the agent's `bin/forge-note` tool shell uses for API calls.
+#     Secrets by necessity; they stay on the log-scrub list in 5a0;
+#   * non-secret BOUCLE_* config: bin/jc's own role/model/workspace/state and
+#     prompt-context reads, the forge identity read by bin/forge/common.sh and
+#     the backends, bin/retro-post → lib/boucle-ci/retro.sh, and the
+#     bin/nav-assert / bin/render-preview / bin/check-* tools the `.jcode/`
+#     prompts tell the agent to run. The `$BOUCLE_…` names referenced by
+#     `.jcode/agents/*.md` and `.jcode/skills/boucle/SKILL.md` are all here.
+# The consumer contract and the migration note live in LOOP.md § "Agent
+# environment allowlist (#202)".
+#
+# Deliberately NOT here:
+#   * secrets the agent never needs: BOUCLE_UPSTREAM_TOKEN (a CI-stage
+#     credential), CLOUDFLARE_API_TOKEN (the deploy wrapper's), and the
+#     runner-only BOUCLE_TRIGGER_TOKEN / BOUCLE_GITHUB_TOKEN / GITHUB_TOKEN;
+#   * parent-process control knobs read by bin/jc before the launch and never
+#     by the child: BOUCLE_DRY_RUN, BOUCLE_AGENT_TIMEOUT,
+#     BOUCLE_LLM_MAX_RETRIES, BOUCLE_LLM_RETRY_BASE_DELAY, BOUCLE_QUOTA_PROBE,
+#     BOUCLE_QUOTA_PROBE_TTL, BOUCLE_MAX_PARALLEL_ISSUES, BOUCLE_EXPERIMENT,
+#     BOUCLE_MAX_NOTE_CHARS, BOUCLE_BOT_NOTE_CHARS, BOUCLE_MAX_PROMPT_CHARS,
+#     BOUCLE_PROMPT_WARN_CHARS and BOUCLE_HEALTH_WRITTEN;
+#   * anything not named here. BOUCLE_AGENT_ENV is the one extension point: a
+#     whitespace-separated list of variable NAMES (never values), each
+#     matching [A-Za-z_][A-Za-z0-9_]*; a listed name passes its value only
+#     when the job environment set it, and an invalid name refuses the launch.
+JC_RUNTIME_ENV_NAMES=(
+  PATH
+  HOME
+  TMPDIR
+)
+JC_FORGE_TOKEN_ENV_NAMES=(
+  BOUCLE_TOKEN
+  BOUCLE_BOT_TOKEN
+)
+JC_JCODE_ENV_NAMES=(
+  JCODE_HOME
+  JCODE_RUN_MCP
+  JCODE_RUN_AUTO_POKE
+  JCODE_STREAM_IDLE_TIMEOUT_SECS
+  JCODE_NO_AUTO_UPDATE
+  JCODE_NO_UPDATE
+  JCODE_NO_SELFDEV
+  JCODE_NO_EMOJI
+  JCODE_NO_TELEMETRY
+  JCODE_OPENAI_EXTRA_BODY
+  JCODE_OPENAI_REASONING_EFFORT
+)
+JC_BOUCLE_CONFIG_ENV_NAMES=(
+  # bin/jc — role, provider/model selection, workspace/state paths.
+  BOUCLE_HOME
+  BOUCLE_WORKSPACE
+  BOUCLE_ISSUE
+  BOUCLE_ITERATION
+  BOUCLE_MAX_ITERATIONS
+  BOUCLE_ROLE
+  BOUCLE_PROVIDER_PROFILE
+  BOUCLE_LLM_BASE_URL
+  BOUCLE_FALLBACK_PROVIDER
+  BOUCLE_FALLBACK_BASE_URL
+  BOUCLE_CLOUDFLARE_ACCOUNT_ID
+  BOUCLE_MODEL_TRIAGE
+  BOUCLE_MODEL_WORKER
+  BOUCLE_MODEL_REVIEWER
+  BOUCLE_MODEL_E2E
+  BOUCLE_MODEL_RETRO
+  BOUCLE_MODEL_RETRO_IMPL
+  BOUCLE_FALLBACK_MODEL_TRIAGE
+  BOUCLE_FALLBACK_MODEL_WORKER
+  BOUCLE_FALLBACK_MODEL_REVIEWER
+  BOUCLE_FALLBACK_MODEL_E2E
+  BOUCLE_FALLBACK_MODEL_RETRO
+  BOUCLE_FALLBACK_MODEL_RETRO_IMPL
+  BOUCLE_VERDICT_FILE
+  BOUCLE_STATE_CACHE
+  BOUCLE_DEPLOY_MODE
+  BOUCLE_REVIEW_MODE
+  BOUCLE_SPEC_PROFILE
+  BOUCLE_DND_ACTIVE
+  # bin/forge/common.sh + bin/forge/{github,gitlab}.sh (agent tool shell).
+  BOUCLE_FORGE
+  BOUCLE_FORGE_HOST
+  BOUCLE_PROJECT_ID
+  BOUCLE_PROJECT_PATH
+  BOUCLE_CI_PROJECT_ID
+  BOUCLE_DEFAULT_BRANCH
+  BOUCLE_BOT_ID
+  BOUCLE_BOT_USERNAME
+  BOUCLE_MONO_USER
+  BOUCLE_MR_IID
+  BOUCLE_JOB_ID
+  BOUCLE_PIPELINE_SOURCE
+  BOUCLE_VERSION
+  # Prompt context and feedback bin/jc hands to the agent.
+  BOUCLE_ISSUE_BODY
+  BOUCLE_ISSUE_NOTES
+  BOUCLE_ISSUE_ATTACHMENTS
+  BOUCLE_MR_ATTACHMENTS
+  BOUCLE_MR_DIFF
+  BOUCLE_MR_CHECKS
+  BOUCLE_PREVIEW_URL
+  BOUCLE_LIVE_URL
+  BOUCLE_PREEXISTING_FAILURES
+  BOUCLE_REVIEWER_FEEDBACK
+  BOUCLE_REVIEW_EVIDENCE
+  BOUCLE_GATE_EVIDENCE
+  BOUCLE_GATE_FEEDBACK
+  BOUCLE_GATE_COMMAND
+  BOUCLE_BUILD_FEEDBACK
+  BOUCLE_CONFLICT_FEEDBACK
+  BOUCLE_IMAGE_DESCRIPTIONS
+  BOUCLE_SIBLINGS
+  BOUCLE_RECURRING_REFS
+  BOUCLE_EVIDENCE_PACK
+  # bin/nav-assert, bin/lib/agent-browser.sh, bin/render-preview,
+  # bin/check-design-charter and bin/check-mermaid (agent tool shell).
+  BOUCLE_E2E_COMMAND
+  BOUCLE_REVIEW_COMMAND
+  BOUCLE_PREVIEW_VIEWPORTS
+  BOUCLE_PREVIEW_SETTLE_MS
+  BOUCLE_AGENT_BROWSER
+  BOUCLE_CHROME
+  BOUCLE_CHARTER
+  BOUCLE_MERMAID_VERSION
+  BOUCLE_JSDOM_VERSION
+  BOUCLE_MERMAID_CACHE
+  BOUCLE_MERMAID_NODE_PATH
+  BOUCLE_MERMAID_INSTALL
+  # bin/related-issues (the triage agent's own show/search calls, #385).
+  BOUCLE_RELATED_MIN_SCORE
+  # bin/retro-post → lib/boucle-ci/retro.sh (retro and retro-impl tools).
+  BOUCLE_RETRO_DRY_RUN
+  BOUCLE_RETRO_BRANCH
+  BOUCLE_RETRO_UPSTREAM_ISSUE
+  BOUCLE_RETRO_PROPOSAL
+  BOUCLE_RETRO_DIGEST
+  BOUCLE_UPSTREAM_REPO
+)
+# Filled by jc_agent_env(); every launch line uses this array verbatim.
+JC_AGENT_ENV=()
+
+# jc_agent_env — build the jcode child environment. Call once immediately
+# before each launch (the primary launch, the dry-run launch, the freeride
+# provider rotation and the legacy fallback). Emits ONE structured line per
+# launch: a count of assigned names, never a value and never the full list.
+jc_agent_env() {
+  JC_AGENT_ENV=(env -i)
+  local name seen=" "
+  for name in \
+    "${JC_RUNTIME_ENV_NAMES[@]}" \
+    "${JC_LLM_KEY_ENVS[@]}" \
+    "${JC_FORGE_TOKEN_ENV_NAMES[@]}" \
+    "${JC_JCODE_ENV_NAMES[@]}" \
+    "${JC_BOUCLE_CONFIG_ENV_NAMES[@]}"; do
+    case "$seen" in
+      *" $name "*) continue ;;
+    esac
+    # Permitted, not required: an unset (or empty) allowlisted name leaves
+    # nothing behind and jcode still starts.
+    [ -n "${!name:-}" ] || continue
+    JC_AGENT_ENV+=("$name=${!name}")
+    seen="$seen$name "
+  done
+  local -a extra_names=()
+  read -r -a extra_names <<< "${BOUCLE_AGENT_ENV:-}"
+  if [ "${#extra_names[@]}" -gt 0 ]; then
+    for name in "${extra_names[@]}"; do
+      if ! [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+        echo "[boucle:env-allowlist] ERROR: BOUCLE_AGENT_ENV entry '$name' is not a valid environment variable name (expected [A-Za-z_][A-Za-z0-9_]*). Refusing to launch the agent." >&2
+        return 1
+      fi
+      case "$seen" in
+        *" $name "*) continue ;;
+      esac
+      [ -n "${!name:-}" ] || continue
+      JC_AGENT_ENV+=("$name=${!name}")
+      seen="$seen$name "
+    done
+  fi
+  echo "[boucle:env-allowlist] names=$((${#JC_AGENT_ENV[@]} - 1))" >&2
+  return 0
+}
+
 # ── Observability (lightweight, non-breaking) ──────────────────────────
 # Emit a single structured [boucle:metrics] line to stderr after each
 # jcode run so we can diagnose runner memory bottlenecks in CI.
@@ -687,12 +916,15 @@ write_prompt_overlay() {
 
 # ── 1. Session isolation (jcode run is ephemeral by default) ─────────
 
-# ── 2. Scrub deploy secrets before invoking agent ─────────────────────
-SCRUBBED_CF_TOKEN=""
-if [ -n "${CLOUDFLARE_API_TOKEN:-}" ]; then
-  SCRUBBED_CF_TOKEN="$CLOUDFLARE_API_TOKEN"
-  unset CLOUDFLARE_API_TOKEN
-fi
+# ── 2. The agent environment gate supersedes the old unset dance ───────
+# Until #202 this section removed CLOUDFLARE_API_TOKEN from the process
+# environment before the agent ran (and section 6 restored it). jc_agent_env()
+# now launches jcode under `env -i` with an explicit allowlist, and
+# CLOUDFLARE_API_TOKEN is not on it — so the child never sees it whether or
+# not the parent still holds it. Nothing else in this script needs the value,
+# so the unset/restore pair is gone. Log CONTENT remains a separate guarantee:
+# scrub_agent_log() (5a0) still redacts the variable's value from the
+# transcript, and its name list is unchanged.
 
 # ── 3. Prepare state directory ────────────────────────────────────────
 mkdir -p "$STATE_DIR"
@@ -1426,7 +1658,18 @@ Add it to \`LESSONS.yml\` and validate with \`bin/check-lessons LESSONS.yml\` be
         esac
         mr_iid_ref=" The ${_mr_term} for this issue is ${_mr_ref} (number ${BOUCLE_MR_IID}). Post your verdict on THAT ${_mr_term} with \`bin/forge-note ${BOUCLE_MR_IID} --message ...\` — NEVER on the issue. A verdict posted on the issue is invisible to the loop."
       fi
-      prompt="Review the MR for issue #${ISSUE}.${mr_iid_ref} Test the deployed preview at \$BOUCLE_PREVIEW_URL. Post your verdict with the boucle:verdict marker.
+      # What the review is FOR (#346). Ungated: the wholesale preview review
+      # of today, unchanged. Gated (BOUCLE_GATE_EVIDENCE — a tool already
+      # verified this exact head): grade only what the gate cannot check.
+      # Asking the reviewer to test the preview wholesale on top of a gate is
+      # the duplicated work this prompt used to pay for.
+      local review_aim="Test the deployed preview at \$BOUCLE_PREVIEW_URL."
+      local gated=""
+      if [ -n "${BOUCLE_GATE_EVIDENCE:-}" ]; then
+        gated=1
+        review_aim="A deterministic gate already verified this exact head before you were invoked: grade ONLY what the gate cannot check, each criterion at its primary source, and never re-verify what the gate covers (see the Deterministic gate block below)."
+      fi
+      prompt="Review the MR for issue #${ISSUE}.${mr_iid_ref} ${review_aim} Post your verdict with the boucle:verdict marker.
 
 Verify content fidelity: the issue body below is the original spec. Check that the MR preserves the instructed content (URLs, citations, texts) verbatim — no placeholders, no rewrites, no substitutions. A MR that degrades instructed content is a FAIL even if it satisfies the latest amendments.
 
@@ -1477,8 +1720,18 @@ ${BOUCLE_PREEXISTING_FAILURES}
       fi
       if [ -n "${BOUCLE_GATE_EVIDENCE:-}" ]; then
         prompt="${prompt}
-Deterministic gate (BOUCLE_GATE_COMMAND — a consumer-supplied command CI ran on this exact head BEFORE you were invoked; its exit code, not a model, decided): ${BOUCLE_GATE_EVIDENCE}. This is an ESTABLISHED FACT — do NOT re-run the gate command, do NOT re-derive what it checked, and do NOT spend steps reproducing it. Cover only what it cannot check: conformance to the spec as amended by human comments, must-haves, non-goals, doc conformance and completeness, scope discipline, readability.
+Deterministic gate (BOUCLE_GATE_COMMAND — a consumer-supplied command CI ran on this exact head BEFORE you were invoked; its exit code, not a model, decided): ${BOUCLE_GATE_EVIDENCE}. This is an ESTABLISHED FACT delivered by CI:
+- Do NOT re-run the gate command, and do NOT re-derive what it checked (no curl run, test run or reproduction of its checks): a tool already did that verification on this exact head.
+- Do NOT fail a criterion on the gate's behalf: the gate is not an acceptance criterion and MUST NOT appear in your checklist. A criterion you believe the gate checked is MET, never re-judged.
+- Do NOT re-derive the line count of the diff, and do NOT treat the size of the diff as a criterion: CI enforces the diff-size limit (BOUCLE_MAX_DIFF_LINES) before review — an oversized diff is stopped by a tool, never by a verdict.
+- Grade ONLY what the gate cannot check: conformance to the spec as amended by human comments, must-haves, non-goals, doc conformance and completeness, lessons validation, scope discipline, readability, and the insufficient-spec abstention when a criterion has no verifiable target. Each is unchanged by the gate and is checked at its primary source — the deployed preview for what the human sees, the MR diff and screenshots for the rest. Fetch a preview page only for a criterion you are grading; never fetch to reproduce a gate check.
+- A gate PASS is never a reason on its own to PASS the verdict: a missing must-have, an unaddressed human amendment or a violated non-goal is still a FAIL.
 "
+        if [ -n "${BOUCLE_DIFF_SIZE_EVIDENCE:-}" ]; then
+          prompt="${prompt}
+Diff size (BOUCLE_MAX_DIFF_LINES — measured by CI on this exact head): ${BOUCLE_DIFF_SIZE_EVIDENCE}. Also an established fact, whether or not a human \`limit:\` note overrides the configured limit: do NOT re-derive the line count, and do NOT turn the size of the diff into a criterion.
+"
+        fi
       fi
       if [ -n "${BOUCLE_REVIEW_EVIDENCE:-}" ]; then
         prompt="${prompt}
@@ -2039,11 +2292,25 @@ emit_health_record() {
     echo "[boucle] ERROR: health row for issue ${ISSUE:-?} role ${ROLE:-?} carries NO measurement (skills, swarm, setup, evidence, lessons and tokens are all empty). This row MUST NOT be read as a healthy run — check that the trap runs after its extractors are defined." >&2
   fi
   echo "[boucle:metrics] role=$ROLE iteration=$ITERATION lessons_n=$lessons_n lessons_source=$lessons_source lessons=${lessons:-none}" >&2
+  # The gate status the REVIEWER was given: "pass" when CI handed it an
+  # established gate result (BOUCLE_GATE_EVIDENCE), "none" when it ran
+  # ungated. An explicit "none", because an absent field cannot be told
+  # apart from a run that never reached this trap. Every other role is given
+  # no gate at all and passes nothing — a worker row that said gate=none
+  # would read as a fact about the worker.
+  local gate_status=""
+  if [ "$ROLE" = "reviewer" ]; then
+    if [ -n "${BOUCLE_GATE_EVIDENCE:-}" ]; then
+      gate_status="pass"
+    else
+      gate_status="none"
+    fi
+  fi
   boucle_health_record "$ISSUE" "$ROLE" "$ITERATION" "${AGENT_EXIT:-$rc}" \
     "${prompt_total_chars:-0}" "${h_pt:-}" "${h_cost:-}" \
     "${h_model:-}" "${h_provider:-}" \
     "$skills" "$(boucle_experiment_arm "$ISSUE" 2> /dev/null || echo full)" \
-    "$setup_fail" "$swarm" "$evidence" "$lessons" "$lessons_source" || true
+    "$setup_fail" "$swarm" "$evidence" "$lessons" "$lessons_source" "$gate_status" || true
   return "$rc"
 }
 # ── 7c. Skill usage evidence (#49) ────────────────────────────────────
@@ -2327,13 +2594,18 @@ fi
 
 if [ "$DRY_RUN" = "true" ]; then
   echo "[boucle] DRY RUN — agent output goes to log only, nothing pushed"
+  # #202: build the allowlisted child environment once for this launch.
+  # Build it BEFORE starting any background helper: an invalid
+  # BOUCLE_AGENT_ENV entry refuses the launch, and a started sampler would
+  # otherwise outlive the abort and hold the caller's output pipe open.
+  jc_agent_env
   # Start RSS sampler; /usr/bin/time wrapper is skipped in dry-run to keep
   # output untouched. Sampler will be stopped below.
   start_rss_sampler 2> /dev/null || true
   # Agent stdout+stderr → $AGENT_LOG (for CI log-scraping fallback), then
   # echoed to the job log. AGENT_EXIT is set by run_with_retry in this
   # shell (no pipe → no subshell → global propagates). Final exit ignored.
-  run_with_retry -- jcode --provider-profile "$PROVIDER_PROFILE" --model "$MODEL" --tools '*' --no-update --no-selfdev run --quiet "$PROMPT" > "$AGENT_LOG" 2>&1 || echo "WARN: jcode dry-run exited non-zero (crash or step limit) — see $AGENT_LOG" >&2
+  run_with_retry -- "${JC_AGENT_ENV[@]}" jcode --provider-profile "$PROVIDER_PROFILE" --model "$MODEL" --tools '*' --no-update --no-selfdev run --quiet "$PROMPT" > "$AGENT_LOG" 2>&1 || echo "WARN: jcode dry-run exited non-zero (crash or step limit) — see $AGENT_LOG" >&2
   cat "$AGENT_LOG"
   # Stop the RSS sampler so it stops writing to the tmp file.
   if [ -n "$RSS_SAMPLER_PID" ] && kill -0 "$RSS_SAMPLER_PID" 2> /dev/null; then
@@ -2352,13 +2624,16 @@ AGENT_EXIT=0
 # (no pipe → no subshell).
 # Agent stdout+stderr → $AGENT_LOG (for CI log-scraping fallback), then
 # echoed to the job log for human debugging.
+# #202: one builder call feeds both primary branches (GNU time and /proc
+# poller) — the child environment cannot depend on which timing wrapper ran.
+jc_agent_env
 if [ "$HAVE_GNU_TIME" = "1" ] && [ -n "$METRICS_TMP" ]; then
   run_with_retry -- /usr/bin/time -v -o "$METRICS_TMP" \
-    jcode --provider-profile "$PROVIDER_PROFILE" --model "$MODEL" --tools '*' --no-update --no-selfdev run --quiet "$PROMPT" > "$AGENT_LOG" 2>&1
+    "${JC_AGENT_ENV[@]}" jcode --provider-profile "$PROVIDER_PROFILE" --model "$MODEL" --tools '*' --no-update --no-selfdev run --quiet "$PROMPT" > "$AGENT_LOG" 2>&1
 else
   # Fall back to /proc poller if /usr/bin/time is missing.
   start_rss_sampler 2> /dev/null || true
-  run_with_retry -- jcode --provider-profile "$PROVIDER_PROFILE" --model "$MODEL" --tools '*' --no-update --no-selfdev run --quiet "$PROMPT" > "$AGENT_LOG" 2>&1
+  run_with_retry -- "${JC_AGENT_ENV[@]}" jcode --provider-profile "$PROVIDER_PROFILE" --model "$MODEL" --tools '*' --no-update --no-selfdev run --quiet "$PROMPT" > "$AGENT_LOG" 2>&1
   if [ -n "$RSS_SAMPLER_PID" ] && kill -0 "$RSS_SAMPLER_PID" 2> /dev/null; then
     kill "$RSS_SAMPLER_PID" 2> /dev/null || true
     wait "$RSS_SAMPLER_PID" 2> /dev/null || true
@@ -2408,7 +2683,10 @@ if [ "$FREERIDE_MODE" = "1" ] && [ -n "$FREERIDE_ROTATION_LIST" ] && [ -n "$FALL
     MODEL="$rot_model"
     FR_NAME="$rot_name"
     inject_freeride_thinking "$rot_thinking"
-    run_with_retry -- jcode --provider-profile "$PROVIDER_PROFILE" --model "$MODEL" --tools '*' --no-update --no-selfdev run --quiet "$PROMPT" > "$AGENT_LOG" 2>&1
+    # #202: rebuild the child environment for this provider — the freeride
+    # thinking hint changes JCODE_OPENAI_* between attempts.
+    jc_agent_env
+    run_with_retry -- "${JC_AGENT_ENV[@]}" jcode --provider-profile "$PROVIDER_PROFILE" --model "$MODEL" --tools '*' --no-update --no-selfdev run --quiet "$PROMPT" > "$AGENT_LOG" 2>&1
     cat "$AGENT_LOG"
     print_metrics_line
     if ! is_api_down "$AGENT_LOG" \
@@ -2443,7 +2721,9 @@ elif [ -n "$FALLBACK_PROVIDER" ] && [ -n "$FALLBACK_REASON" ]; then
   # Preserve the primary log for diagnosis, start fresh for the fallback.
   cp "$AGENT_LOG" "${AGENT_LOG}.primary" 2> /dev/null || true
   : > "$AGENT_LOG"
-  run_with_retry -- jcode --provider-profile "$FALLBACK_PROVIDER" --model "$FALLBACK_MODEL" --tools '*' --no-update --no-selfdev run --quiet "$PROMPT" > "$AGENT_LOG" 2>&1
+  # #202: the fallback launch goes through the same builder as the primary.
+  jc_agent_env
+  run_with_retry -- "${JC_AGENT_ENV[@]}" jcode --provider-profile "$FALLBACK_PROVIDER" --model "$FALLBACK_MODEL" --tools '*' --no-update --no-selfdev run --quiet "$PROMPT" > "$AGENT_LOG" 2>&1
   cat "$AGENT_LOG"
   print_metrics_line
   if is_api_down "$AGENT_LOG" || { [ "$AGENT_EXIT" -ne 0 ] && is_quota_exhausted "$AGENT_LOG"; }; then
@@ -2480,10 +2760,12 @@ fi
 # the agent echoed — an env dump, a curl invocation, a provider error body
 # quoting the key back — would otherwise ship with it.
 #
-# Section 2 removes CLOUDFLARE_API_TOKEN from the agent's *environment*;
-# that is a different guarantee and does not cover log *content*. The LLM
-# key in particular CANNOT be unset (jcode reads it via api_key_env), so
-# redaction here is the only thing standing between it and the artifact.
+# The environment gate (jc_agent_env, #202) keeps CLOUDFLARE_API_TOKEN and
+# every other unlisted variable out of the child's *environment*; that is a
+# different guarantee and does not cover log *content*. The LLM key in
+# particular MUST cross (jcode reads it via api_key_env), so redaction here is
+# the only thing standing between it and the artifact. The name list below is
+# deliberately unchanged by #202 — the gate and the scrub are two layers.
 #
 # Runs BEFORE every exit path below: a failed run is exactly the one whose
 # log gets read, so scrubbing only on success would protect nothing.
@@ -2493,7 +2775,7 @@ scrub_agent_log() {
   # Literal replacement (not regex) for known values: a key containing a
   # regex metacharacter must still be redacted. Values shorter than 8 chars
   # are skipped — redacting a short string would shred unrelated output.
-  BOUCLE_SCRUB_CF="${SCRUBBED_CF_TOKEN:-}" awk '
+  awk '
     function lit_replace(s, find, repl,   out, p) {
       out = ""
       while ((p = index(s, find)) > 0) {
@@ -2635,10 +2917,8 @@ case "$ROLE" in
     ;;
 esac
 
-# ── 6. Restore scrubbed secrets ───────────────────────────────────────
-if [ -n "$SCRUBBED_CF_TOKEN" ]; then
-  export CLOUDFLARE_API_TOKEN="$SCRUBBED_CF_TOKEN"
-fi
+# ── 6. (removed) The CLOUDFLARE_API_TOKEN restore is gone with the unset:
+#    the agent environment gate in section 2 makes the dance unnecessary.
 
 # ── 7. Append to iterations.md ────────────────────────────────────────
 TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")

@@ -18,9 +18,9 @@
 #       infrastructure, and infrastructure never blocks the loop
 #       (CONTEXT.md §7).
 #
-# Module resolution (first hit wins) — mirrors bin/render-preview's
-# agent-browser order, for the same reason: the agents image pre-bakes the
-# modules, and the npm install is the fallback for a bare node runner.
+# Module resolution (first hit wins) — mirrors bin/lib/moli.sh's binary
+# ladder, for the same reason: the agents image pre-bakes the modules, and
+# the npm install is the fallback for a bare node runner.
 #   1. $BOUCLE_MERMAID_NODE_PATH   — explicit override (a node_modules dir)
 #   2. `npm root -g`               — baked into docker/Dockerfile.agents
 #   3. ./node_modules              — a consumer repo that already depends on it

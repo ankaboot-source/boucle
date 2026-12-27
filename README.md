@@ -29,6 +29,7 @@ never touch the engine itself.
   - [Running without a bot account (mono-user)](#running-without-a-bot-account-mono-user)
   - [Advanced — dedicated runners](#advanced--dedicated-runners)
   - [Advanced — non-site installs](#advanced--non-site-installs)
+  - [Advanced — ops installs](#advanced--ops-installs)
 - [🗺️ Roadmap](#-roadmap)
 - [⚖️ License](#-license)
 - [📚 Docs](#-docs)
@@ -504,8 +505,8 @@ BOUCLE_RUNS_ON = ["self-hosted", "linux", "x64"]
 ```
 
 **GitLab.** Agent jobs run on the pre-baked
-`docker.io/ankabootops/boucle-agents` image (node 22, glab, jcode, chromium,
-agent-browser, mermaid/jsdom, python3, make/g++, codebase-memory-mcp), so
+`docker.io/ankabootops/boucle-agents` image (node 22, glab, jcode, moli,
+mermaid/jsdom, python3, make/g++, codebase-memory-mcp), so
 docker executors skip the toolchain download. Every job pins `tags: []` to
 stay on a docker runner: a shell executor ignores `image:` entirely, and the
 `before_script` reinstalls glab/jcode/node but *not* the browser and diagram
@@ -554,10 +555,49 @@ evidence and the exact variables it will set), waits for a 👍/👎 reaction or
 run is burned while it waits. See [LOOP.md](LOOP.md) §First-issue profile
 determination (#186).
 
+### Advanced — ops installs
+
+An ops consumer runs boucle against a real fleet over SSH. The `ops` profile
+is the `infra` preset plus forge hardening: protected release tags, a
+Maintainer-only default branch, three environment-scoped SSH identities and
+pinned host keys.
+
+```bash
+.boucle/bin/setup --profile ops \
+  --ops-runner-tag <dedicated-runner-label> \
+  --ops-runner-ip <stable-egress-ip> \
+  --ops-hosts host1.example.org,host2.example.org \
+  --ops-accept-fingerprints
+```
+
+The install refuses before provisioning when `BOUCLE_OPS_RUNS_ON` is unset,
+when `BOUCLE_AUTOMERGE_ENABLED=true`, when the release-tag pattern would also
+match the worker's `boucle/*/discarded-*` tags, or when the GitHub plan
+cannot scope a secret to an environment. It names every violated gate and
+changes nothing.
+
+Setup prints the two public keys as complete `authorized_keys` lines and
+publishes them as the ordinary variables `BOUCLE_OPS_OBSERVE_PUBKEY` and
+`BOUCLE_OPS_APPLY_PUBKEY`. Install those lines on the fleet hosts; the private
+keys exist only as environment-scoped secrets and are never printed. The
+collector and apply jobs use them to tell the human exactly what is missing.
+
+Re-run setup to refresh the public variables in place; the private keys are
+never regenerated unless you pass `--ops-observe-key-path` or
+`--ops-apply-key-path`. Verify the tag guard with
+`.boucle/bin/setup --profile ops --verify` and audit the whole contract with
+`.boucle/bin/doctor --audit`. See [LOOP.md](LOOP.md) §Ops setup and forge
+protection (`bin/setup --profile ops`, #203).
+
 ## 🗺️ Roadmap
 
-- [ ] **servo rendering** — migrate preview rendering from Puppeteer to
-      [servo](https://github.com/servo/servo) (Rust-native, no Chromium)
+- [x] **Rust-native rendering** — preview rendering and the functional
+      parcours run on [Moli](https://github.com/lexmount/moli) (V8 +
+      Servo/Stylo + Taffy + Parley in one binary). No Chromium, no Node on
+      the browser path: one `moli fetch` per viewport for a capture, and
+      WebDriver Classic over `curl` + `jq` for the parcours. Measured at
+      11.05 s / 89 MB / 2 processes against 20.35 s / 909 MB / 13 for the
+      Chromium + `agent-browser` path it replaced (#391).
 - [ ] **cost estimate** — per-issue token-cost estimate and tracking
 
 ## ⚖️ License
