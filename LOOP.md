@@ -942,7 +942,110 @@ a consumer edit is overwritten by the next `bin/update`. See
 
 ### Fleet snapshot: `ops-observe` (#204)
 
-<!-- ops-docs(#204): this section is written by the #204 lane. -->
+The `ops-observe` job is the loop's only read-only window on the fleet. It is
+agent-free: it runs on `BOUCLE_OPS_RUNS_ON`, declares the environment
+`ops-observe`, holds `BOUCLE_OPS_SSH_KEY` for the duration of the job, and
+NEVER invokes `bin/jc`. Triage, worker, reviewer and the agent e2e hold no
+host credential and never run SSH; they receive the collector's Markdown as
+read-only evidence.
+
+`bin/boucle-ci ops-observe [--e2e] [--group <g>]…`:
+
+- `--group` selects the inventory groups to collect (repeatable). The default
+  is `production` then `staging`; a host listed in both is collected once.
+- `--e2e` collects, then runs every `ops_smoke` entry of the `production`
+  hosts. This is the ops profile's default `BOUCLE_E2E_COMMAND`
+  (`bash bin/boucle-ci ops-observe --e2e`); the loop's e2e stage consumes its
+  exit code.
+- The job sets `BOUCLE_OPS_TARGET=observe`; the stage refuses any other value.
+
+**Default-branch inventory.** The collector reads `BOUCLE_OPS_INVENTORY`
+(default `ops/inventory.yml`) and `BOUCLE_OPS_KNOWN_HOSTS` (default
+`ops/known_hosts`) from the default branch. When the workspace HEAD is not
+`origin/$BOUCLE_DEFAULT_BRANCH`, it materialises both files with `git show`
+into a private temporary directory and points the readers there. Nothing that
+names a host is ever read from a pull-request branch.
+
+**Job-level refusals happen before any SSH**: an empty `BOUCLE_OPS_SSH_KEY`,
+a missing inventory, a missing or empty `ops/known_hosts`. Each refusal names
+the condition and, when `BOUCLE_ISSUE` is set, posts the readiness note below.
+
+**One SSH session per host.** The collector feeds a POSIX `sh` probe on stdin
+(`ssh $(ops_ssh_opts -i "$OPS_KEY_FILE") <user>@<host> sh -s < probe`); the
+login is the inventory `ansible_user`, else
+`${BOUCLE_OPS_OBSERVE_USER:-boucle-observe}`. The probe only reads and bounds
+its output (20 failed units, 100 containers). Its ONE privileged command is
+the observe identity's only sudoers rule, the exact argument vector
+`sudo -n docker ps --format {{json .}}`; direct `docker` is tried first, and a
+host whose direct call succeeds never calls sudo. Nothing else runs as root.
+
+Facts per host: `os` (`PRETTY_NAME`), `kernel`, `pending_updates`,
+`security_updates`, `reboot_required`, `failed_units`, `containers`
+(`{name, image, status}`), `observed_at` and `collector_version`. On Ubuntu the
+update counts come from `/var/lib/update-notifier/updates-available`; on
+another distribution, or when the file is absent, both counts are `-`
+(unknown). The collector distinguishes security updates from all pending
+updates, and a host with only non-security updates is still `OK`.
+
+Status is `OK`, `UNREACHABLE` (never omitted) or `HOST_KEY_MISMATCH`. An
+`UNREACHABLE` host carries a cause: `auth` (`Permission denied`), `network`
+(timeout, connection refused, name resolution, unreachable route) or
+`unknown`. A host-key mismatch stops every further command on that host and
+the run fails closed with the host name and the fingerprint it presented.
+Nothing is ever applied.
+
+**Outputs and evidence.** The job writes `ops-snapshot.json` (the array of
+per-host facts) and `ops-snapshot.md` (the collapsed `## Fleet snapshot`
+`<details>` table) at the workspace root and uploads both as job artifacts.
+Triage and reviewer download the artifact and receive the Markdown as a
+read-only evidence section — never as an instruction source. On GitLab this
+is an optional `needs` + `artifacts` edge; on GitHub,
+`actions/upload-artifact` / `download-artifact`.
+
+When `BOUCLE_ISSUE` is set, the job posts ONE note per issue, marked
+`<!-- boucle:ops-snapshot v=1 -->` and updated in place. The ops e2e still
+fails on any non-`OK` host; the readiness note is the snapshot path's concern.
+
+**Readiness guidance.** When the fleet cannot be managed, the snapshot path
+posts/updates ONE note per issue marked `<!-- boucle:ops-readiness v=1 -->`
+and titled `## Before boucle can manage this fleet`. It lists ONLY the missing
+prerequisites, each with the exact command:
+
+- observe identity refused (`cause: auth`): create the account, install the
+  `BOUCLE_OPS_OBSERVE_PUBKEY` line (or the public key derived in-job from the
+  private key when the variable is unset) and the one sudoers rule;
+- `cause: network`: open TCP 22 from `BOUCLE_OPS_RUNNER_IP` to the host and
+  confirm the host is up;
+- host-key mismatch: confirm the reinstall/rotation on the host's console
+  (otherwise treat it as a compromise), then re-pin with
+  `bin/setup --profile ops --ops-accept-fingerprints` — NEVER weaken
+  `StrictHostKeyChecking`;
+- inventory or `ops/known_hosts` missing: commit them through
+  `bin/setup --profile ops`;
+- apply identity (once, as the next release's prerequisite): the `boucle-ops`
+  account, its `BOUCLE_OPS_APPLY_PUBKEY` line (or the `bin/setup --profile ops`
+  instruction when the variable is unset) and passwordless sudo; it stays "to
+  confirm" until a successful apply is recorded.
+
+Once every host observes `OK`, an existing readiness note is rewritten in
+place to `Prerequisites met for every inventory host on <date>.`; an
+all-clear note is NEVER created when no earlier note exists. The readiness
+note never suggests disabling a host-key check, a root key or password auth.
+
+**Ops e2e.** With `--e2e`, every `ops_smoke` entry of each `production` host is
+run: an entry starting with `http://` or `https://` is probed from the runner
+(`curl -fsS -m 10 -o /dev/null`), anything else runs over SSH with the observe
+identity. A host that is `UNREACHABLE` or has a `HOST_KEY_MISMATCH` is never
+contacted again; all of its smoke checks are reported `FAIL`. Exit `0` is
+PASS; any non-`OK` host or failed check is non-zero, with one summary line
+`fleet: ok=N unreachable=N failed=N` and, for a mismatch, the host name and
+fingerprint. The agent e2e job holds no key: it skips its in-job command and
+the agent-free `ops-observe` job hands its exit code to the shared
+command-mode verdict path.
+
+The inventory shape, the observer's account and sudoers rule are defined in
+[Ops consumer (fleet over SSH)](#ops-consumer-fleet-over-ssh); the apply side
+is [Apply on release: `ops-apply`](#apply-on-release-ops-apply-205).
 
 ### Apply on release: `ops-apply` (#205)
 
