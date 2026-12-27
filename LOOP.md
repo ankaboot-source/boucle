@@ -830,7 +830,62 @@ release-tag pattern guard. The variables of this lane:
 
 ### Ops setup and forge protection (`bin/setup --profile ops`, #203)
 
-<!-- ops-docs(#203): this section is written by the #203 lane. -->
+`bin/setup --profile ops` installs the exact `infra` preset and then hardens
+the forge before the first issue runs. It MUST be idempotent: every step is
+create-or-verify, and a re-run refreshes values in place instead of creating a
+second environment, tag rule, key or variable.
+
+Run it non-interactively with the two values setup cannot discover:
+
+```bash
+.boucle/bin/setup --profile ops \
+  --ops-runner-tag <dedicated-runner-label> \
+  --ops-runner-ip <stable-egress-ip> \
+  --ops-hosts host1.example.org,host2.example.org \
+  --ops-accept-fingerprints
+```
+
+The installer REFUSES before provisioning, names every violated gate, and
+leaves an existing install untouched: `BOUCLE_OPS_RUNS_ON` unset,
+`BOUCLE_AUTOMERGE_ENABLED=true`, a release-tag pattern that also matches
+`boucle/*/discarded-*`, or a GitHub plan that cannot scope a secret to an
+environment (private repository on Free — use GitHub Team, or make the
+repository public). It never degrades to a weaker mode.
+
+Provisioning creates or verifies:
+
+- protected release tags matching `BOUCLE_RELEASE_TAG_PATTERN` (default `v*`)
+  with creation limited to Maintainers, so the bot cannot create a release
+  tag. On GitHub this is a tag-target ruleset with the `creation` rule and no
+  bypass actor.
+- default-branch push access limited to Maintainer (`push_access_level=40`),
+  while merge access stays Developer (`30`) so the bot's MR merges keep
+  working.
+- the environments `ops-observe`, `ops-apply-staging` and
+  `ops-apply-production`, and `BOUCLE_OPS_SSH_KEY` scoped to each. On GitHub
+  the deployment policies are default branch for observe/staging and release
+  tags for production.
+- two ed25519 keypairs. The private keys are written only to the
+  environment-scoped secret store, never printed. The public keys are printed
+  as the exact `authorized_keys` lines of the ops contract.
+- `ops/known_hosts` (from `ssh-keyscan`) and, when absent, the plain Ansible
+  inventory `ops/inventory.yml`, committed with the OPERATOR's git credential
+  — never the bot token.
+
+`BOUCLE_DEPLOY_TRIGGER=release` is written by this preset, but the release
+semantics (`boucle:awaiting-release`, release e2e fan-out) belong to #196 and
+are NOT implemented in this layer.
+
+Re-check the invariants with `bin/doctor --audit` (BLOCKER for each violated
+gate) and prove tag protection with:
+
+```bash
+.boucle/bin/setup --profile ops --verify
+```
+
+`--verify` pushes a throwaway tag matching the pattern with the bot token.
+A rejection by the forge is a PASS; any other failure is a FAIL. If the tag
+slipped through, setup deletes it immediately and fails.
 
 ### Agent environment allowlist (#202)
 
