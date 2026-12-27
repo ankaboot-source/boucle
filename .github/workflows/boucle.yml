@@ -1829,3 +1829,126 @@ jobs:
           export BOUCLE_PROJECT_ID="${{ github.repository }}"
           [ -d .boucle ] && export BOUCLE_HOME="$PWD/.boucle"
           "$BOUCLE_HOME/bin/boucle-ci" ops-apply
+
+  # ── agents-image: keep docker.io/ankabootops/boucle-agents equal to
+  # docker/Dockerfile.agents ────────────────────────────────────────────────
+  # The image is a cache: every tool it bakes in is one a job would otherwise
+  # download. Nothing rebuilt it, so a pin bumped on the default branch left
+  # the published image on the previous tool until a human rebuilt it by hand,
+  # and every job re-downloaded the binary without anything saying so.
+  #
+  # This job rebuilds and pushes the image when an input of the image changes
+  # on the default branch — the Dockerfile itself, or a file whose pin it must
+  # match. Not on release: a release-only rebuild leaves the image stale
+  # between the bump and the release, which is the failure this job exists to
+  # remove.
+  #
+  # Secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (a token with write scope
+  # on the ankabootops namespace) are required to push. Without them the job
+  # still builds the image and verifies it against the Dockerfile, then FAILS
+  # naming the missing secret: an image nobody can update is a state a human
+  # must see, never a quiet skip.
+  #
+  # Own concurrency group: the workflow-level group belongs to the loop's
+  # event jobs; two image pushes for the same commit must not race `latest`.
+  agents-image:
+    name: agents-image
+    if: >-
+      vars.BOUCLE_ENABLED != 'false' &&
+      github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: agents-image
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The change detector diffs the pushed range; a shallow clone of
+          # one commit cannot.
+          fetch-depth: 0
+      - name: Decide whether an input of the image changed
+        id: changed
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+        run: |
+          set -eu
+          # The Dockerfile, and every file whose pin it must match (see the
+          # comment at the top of docker/Dockerfile.agents).
+          inputs='docker/Dockerfile.agents .gitlab-ci.yml bin/lib/moli.sh bin/check-mermaid'
+          if [ -z "${BEFORE}" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] \
+            || ! git cat-file -e "${BEFORE}^{commit}" 2> /dev/null; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "before-commit unavailable (new branch or force-push): building" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          for f in $inputs; do
+            if ! git diff --quiet "$BEFORE" "$AFTER" -- "$f"; then
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+              echo "image input changed: $f" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          done
+          echo "changed=false" >> "$GITHUB_OUTPUT"
+          echo "no image input changed in $AFTER: nothing to rebuild" >> "$GITHUB_STEP_SUMMARY"
+      # One env for every step that names the local tag, so the three cannot
+      # disagree on how the commit is abbreviated.
+      - name: Build the image from the Dockerfile
+        if: steps.changed.outputs.changed == 'true'
+        env:
+          SHA12: ${{ github.sha }}
+        run: docker build --file docker/Dockerfile.agents --tag "boucle-agents:${SHA12:0:12}" .
+      - name: Verify the built image against the Dockerfile's pins
+        if: steps.changed.outputs.changed == 'true'
+        env:
+          SHA12: ${{ github.sha }}
+        run: bin/check-agents-image --no-pull "boucle-agents:${SHA12:0:12}"
+      - name: Push to Docker Hub
+        if: steps.changed.outputs.changed == 'true'
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          SHA12: ${{ github.sha }}
+        run: |
+          set -eu
+          # A secret that does not exist is an unset variable here. Read it with
+          # a default: a bare expansion would kill the step before it can say
+          # WHICH secret is missing — and that message is the point of failing.
+          username="${DOCKERHUB_USERNAME:-}"
+          token="${DOCKERHUB_TOKEN:-}"
+          missing=
+          [ -n "$username" ] || missing="$missing DOCKERHUB_USERNAME"
+          [ -n "$token" ] || missing="$missing DOCKERHUB_TOKEN"
+          if [ -n "$missing" ]; then
+            {
+              echo "## agents-image: BUILT, NOT PUSHED"
+              echo ""
+              echo "The image was built from this commit and verified against"
+              echo "\`docker/Dockerfile.agents\`, but it is **not published**: this"
+              echo "repository has no secret$missing."
+              echo ""
+              echo "Until they exist, \`docker.io/ankabootops/boucle-agents:latest\` keeps the"
+              echo "tools of the last manual build and every agent job re-downloads what"
+              echo "the image should have provided."
+              echo ""
+              echo "To fix: add the two repository secrets (Settings → Secrets and variables →"
+              echo "Actions), then re-run this job. The token needs write scope on the"
+              echo "\`ankabootops\` namespace."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=agents-image not published::missing repository secret(s):$missing — the built image was not pushed; docker.io/ankabootops/boucle-agents:latest is stale"
+            exit 1
+          fi
+          short="${SHA12:0:12}"
+          echo "$token" | docker login --username "$username" --password-stdin
+          docker tag "boucle-agents:${short}" "docker.io/ankabootops/boucle-agents:${short}"
+          docker tag "boucle-agents:${short}" "docker.io/ankabootops/boucle-agents:latest"
+          docker push "docker.io/ankabootops/boucle-agents:${short}"
+          docker push "docker.io/ankabootops/boucle-agents:latest"
+          docker logout
+          {
+            echo "## agents-image: published"
+            echo ""
+            echo "- \`docker.io/ankabootops/boucle-agents:${short}\` (this commit, immutable)"
+            echo "- \`docker.io/ankabootops/boucle-agents:latest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
