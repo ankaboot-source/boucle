@@ -22,8 +22,8 @@
 # source=<matched|none|disabled|error> and refs=<iids in output order> for the
 # triage job's measurement file.
 #
-# This file only defines functions when sourced; ri_main runs only when the
-# script is executed directly.
+# Sourcing this file defines functions and turns on `set -euo pipefail`;
+# ri_main runs only when the script is executed directly.
 set -euo pipefail
 
 # Fixed limits shared by the modes.
@@ -31,6 +31,15 @@ RI_DIGEST_CAP=2000
 RI_FULL_CAP=20000
 RI_TITLE_CAP=120
 RI_MAX_ISSUES=5
+
+# jq definitions shared by several programs.
+#   cap($limit): the text when it is at most $limit characters long, else its
+#     first $limit - 5 characters followed by " […]". Characters, never bytes.
+#     (Never name the parameter $max: jq would shadow the max builtin.)
+#   flat: tabs, CR and LF become spaces, so a ri_rank line stays well formed.
+RI_JQ_CAP='def cap($limit):
+  if length <= $limit then . else .[0:([$limit - 5, 0] | max)] + " […]" end;'
+RI_JQ_FLAT='def flat: tostring | gsub("[\\t\\r\\n]+"; " ");'
 # Automatic mode keeps a similar issue only when it shares at least this many
 # distinct query words. Search keeps ri_rank's default (1): a short free-text
 # query must still find its issue.
@@ -271,22 +280,12 @@ ri_cited_refs() {
   '
 }
 
-# ri_cap <text> <max_chars> — bound text to max_chars characters.
-#
-# Prints the text unchanged when it is at most max_chars characters long;
-# otherwise prints its first max_chars - 5 characters followed by " […]".
-# Length and slicing are character based (jq), never bytes.
+# ri_cap <text> <max_chars> — bound text to max_chars characters (see cap in
+# RI_JQ_CAP).
 ri_cap() {
   local text="${1:-}"
   local max="${2:?ri_cap: max is required}"
-  printf '%s' "$text" \
-    | jq -Rrs --argjson max "$max" '
-      if length <= $max then .
-      else
-        ([($max - 5), 0] | max) as $n
-        | .[0:$n] + " […]"
-      end
-    '
+  printf '%s' "$text" | jq -Rrs --argjson max "$max" "$RI_JQ_CAP"' cap($max)'
 }
 
 # ri_plan <issue_json> <notes_json> — one normalized plan for every renderer.
@@ -294,7 +293,7 @@ ri_cap() {
 # A single jq program owns the definitions that the digest, the full view and
 # the citation collector must agree on: who is human, which note is the triage
 # spec, and what "validated" means. It returns:
-#   mr, has_spec, validated, tldr, non_goals, exchange, body_label, body_text
+#   mr, has_spec, spec_status, tldr, non_goals, exchange, body_label, body_text
 #     — the digest fields (exchange pairs each human note with the questions
 #       it answers);
 #   body_full, spec_full, humans_full
@@ -494,7 +493,7 @@ ri_plan() {
       | {
           mr: $mr,
           has_spec: ($spec != null),
-          validated: $validated,
+          spec_status: (if $validated then "validated" else "not confirmed as validated" end),
           tldr: $tldr,
           non_goals: $non_goals,
           exchange: $exchange.items,
@@ -518,92 +517,26 @@ ri_plan() {
 # body). Empty blocks are omitted; a spec's status line is kept even without
 # a TL;DR. HTML comments and details/summary lines never reach the output.
 #
-# Every character cap goes through ri_cap; the section extraction is a
-# line-oriented state machine on ^## / ^### headers and details lines. An
-# asked line splits its Questions section into items, caps each item at 110
+# An asked line splits its Questions section into items, caps each item at 110
 # characters, then caps the joined items at 600 / the number of asked lines,
 # so every question of every round keeps its beginning visible.
 ri_digest() {
-  local plan
-  plan=$(ri_plan "${1:-}" "${2:-}" 2> /dev/null) || plan='{}'
-  local -a lines=()
-  local mr
-  mr=$(jq -r '.mr // ""' <<< "$plan")
-  if [ -n "$mr" ]; then
-    lines+=("MR: $mr")
-  fi
-
-  local has_spec
-  has_spec=$(jq -r '.has_spec' <<< "$plan")
-  if [ "$has_spec" = true ]; then
-    local status="not confirmed as validated"
-    if [ "$(jq -r '.validated' <<< "$plan")" = true ]; then
-      status="validated"
-    fi
-    local spec_block="Spec ($status):"
-    local tldr
-    tldr=$(jq -r '.tldr // ""' <<< "$plan")
-    if [ -n "$tldr" ]; then
-      spec_block+=$'\n'"$(ri_cap "$tldr" 400)"
-    fi
-    lines+=("$spec_block")
-  fi
-
-  local count asked_count ask_limit i kind user text item n_items j questions
-  count=$(jq -r '.exchange | length' <<< "$plan")
-  # Each asked line gets an equal share of the 600-character budget, so a
-  # reader still sees the beginning of every question of every round.
-  asked_count=$(jq -r '[.exchange[] | select(.kind == "asked")] | length' <<< "$plan")
-  ask_limit=600
-  if [ "$asked_count" -gt 0 ]; then
-    ask_limit=$((600 / asked_count))
-  fi
-  if [ "$count" -gt 0 ]; then
-    lines+=("Exchange:")
-    i=0
-    while [ "$i" -lt "$count" ]; do
-      kind=$(jq -r ".exchange[$i].kind // \"\"" <<< "$plan")
-      if [ "$kind" = "asked" ]; then
-        n_items=$(jq -r ".exchange[$i].items | length" <<< "$plan")
-        questions=""
-        j=0
-        while [ "$j" -lt "$n_items" ]; do
-          item=$(jq -r ".exchange[$i].items[$j] // \"\"" <<< "$plan")
-          if [ -z "$questions" ]; then
-            questions=$(ri_cap "$item" 110)
-          else
-            questions="$questions $(ri_cap "$item" 110)"
-          fi
-          j=$((j + 1))
-        done
-        lines+=("[triage asked] $(ri_cap "$questions" "$ask_limit")")
-      else
-        user=$(jq -r ".exchange[$i].user // \"\"" <<< "$plan")
-        text=$(jq -r ".exchange[$i].text // \"\"" <<< "$plan")
-        lines+=("[$user] $(ri_cap "$text" 250)")
-      fi
-      i=$((i + 1))
-    done
-  fi
-
-  if [ "$has_spec" = true ]; then
-    local non_goals
-    non_goals=$(jq -r '.non_goals // ""' <<< "$plan")
-    if [ -n "$non_goals" ]; then
-      lines+=("Non-goals:"$'\n'"$(ri_cap "$non_goals" 350)")
-    fi
-  else
-    local body_label body_text
-    body_label=$(jq -r '.body_label // ""' <<< "$plan")
-    body_text=$(jq -r '.body_text // ""' <<< "$plan")
-    if [ -n "$body_label" ] && [ -n "$body_text" ]; then
-      lines+=("$body_label:"$'\n'"$(ri_cap "$body_text" 600)")
-    fi
-  fi
-
-  if [ "${#lines[@]}" -gt 0 ]; then
-    printf '%s\n' "${lines[@]}"
-  fi
+  ri_plan "${1:-}" "${2:-}" 2> /dev/null | jq -r "$RI_JQ_CAP"'
+    ([.exchange[] | select(.kind == "asked")] | length) as $asked
+    | (if .mr != "" then "MR: " + .mr else empty end),
+      (if .has_spec then
+         "Spec (\(.spec_status)):" + (if .tldr != "" then "\n" + (.tldr | cap(400)) else "" end)
+       else empty end),
+      (if (.exchange | length) > 0 then "Exchange:" else empty end),
+      (.exchange[]
+       | if .kind == "asked" then
+           "[triage asked] " + (.items | map(cap(110)) | join(" ") | cap(600 / $asked | floor))
+         else "[\(.user)] " + (.text | cap(250)) end),
+      (if .has_spec and .non_goals != "" then "Non-goals:\n" + (.non_goals | cap(350)) else empty end),
+      (if .body_label != "" and .body_text != "" then
+         .body_label + ":\n" + (.body_text | cap(600))
+       else empty end)
+  ' || true
 }
 
 # ri_full <issue_json> <notes_json> — the unbounded view behind show --full:
@@ -611,58 +544,17 @@ ri_digest() {
 # human note in full, oldest first. HTML comments are removed; line breaks are
 # kept. Empty blocks are omitted with their label.
 ri_full() {
-  local plan
-  plan=$(ri_plan "${1:-}" "${2:-}" 2> /dev/null) || plan='{}'
-  local -a blocks=()
-  local body spec has_spec status count i user text exchange
-
-  body=$(jq -r '.body_full // ""' <<< "$plan")
-  if [ -n "$body" ]; then
-    blocks+=("Request:"$'\n'"$body")
-  fi
-
-  has_spec=$(jq -r '.has_spec // false' <<< "$plan")
-  if [ "$has_spec" = true ]; then
-    status="not confirmed as validated"
-    if [ "$(jq -r '.validated // false' <<< "$plan")" = true ]; then
-      status="validated"
-    fi
-    spec=$(jq -r '.spec_full // ""' <<< "$plan")
-    if [ -n "$spec" ]; then
-      blocks+=("Spec ($status):"$'\n'"$spec")
-    else
-      blocks+=("Spec ($status):")
-    fi
-  fi
-
-  count=$(jq -r '.humans_full | if type == "array" then length else 0 end' <<< "$plan")
-  if [ "$count" -gt 0 ]; then
-    exchange="Exchange:"
-    i=0
-    while [ "$i" -lt "$count" ]; do
-      user=$(jq -r ".humans_full[$i].user // \"\"" <<< "$plan")
-      text=$(jq -r ".humans_full[$i].text // \"\"" <<< "$plan")
-      if [ "$i" -eq 0 ]; then
-        exchange+=$'\n'"[${user}] ${text}"
-      else
-        exchange+=$'\n\n'"[${user}] ${text}"
-      fi
-      i=$((i + 1))
-    done
-    blocks+=("$exchange")
-  fi
-
-  local out="" block
-  for block in ${blocks[@]+"${blocks[@]}"}; do
-    if [ -z "$out" ]; then
-      out="$block"
-    else
-      out+=$'\n\n'"$block"
-    fi
-  done
-  if [ -n "$out" ]; then
-    printf '%s\n' "$out"
-  fi
+  ri_plan "${1:-}" "${2:-}" 2> /dev/null | jq -r '
+    [ (if .body_full != "" then "Request:\n" + .body_full else empty end),
+      (if .has_spec then
+         "Spec (\(.spec_status)):" + (if .spec_full != "" then "\n" + .spec_full else "" end)
+       else empty end),
+      (if (.humans_full | length) > 0 then
+         "Exchange:\n" + (.humans_full | map("[\(.user)] \(.text)") | join("\n\n"))
+       else empty end)
+    ]
+    | if length > 0 then join("\n\n") else empty end
+  ' || true
 }
 
 # ── Forge bootstrap ───────────────────────────────────────────────────────
@@ -785,8 +677,7 @@ ri_rank_line() {
   local iid="$2"
   local json="${3:-}"
   if [ -z "$json" ]; then json='{}'; fi
-  printf '%s' "$json" | jq -r --arg kind "$kind" --arg iid "$iid" '
-    def flat: tostring | gsub("[\\t\\r\\n]+"; " ");
+  printf '%s' "$json" | jq -r --arg kind "$kind" --arg iid "$iid" "$RI_JQ_FLAT"'
     "\($kind)\t\($iid)\t\((.title // "") | flat)\t\((.description // .body // "") | flat)"
   ' 2> /dev/null
 }
@@ -797,8 +688,7 @@ ri_rank_window() {
   local window="${1:-}"
   local skip="${2:-,}"
   if [ -z "$window" ]; then window='[]'; fi
-  printf '%s' "$window" | jq -r --arg skip "$skip" '
-    def flat: tostring | gsub("[\\t\\r\\n]+"; " ");
+  printf '%s' "$window" | jq -r --arg skip "$skip" "$RI_JQ_FLAT"'
     .[]
     | select(type == "object")
     | (.iid // null) as $i
@@ -834,34 +724,29 @@ ri_cited_from_issue() {
 # ri_search_line <query> — the Q line of a free-text search.
 ri_search_line() {
   local query="${1:-}"
-  jq -rn --arg query "$query" '
-    def flat: gsub("[\\t\\r\\n]+"; " ");
+  jq -rn --arg query "$query" "$RI_JQ_FLAT"'
     "Q\t0\t\($query | flat)\t"
   ' 2> /dev/null
 }
 
-# ri_render_digest / ri_render_full — header plus body, capped at the digest
-# or full-view budget.
-ri_render_digest() {
-  local header="$3"
-  local body text
-  body=$(ri_digest "${1:-}" "${2:-}")
-  text="$header"
+# ri_render_issue <digest|full> <iid> <issue_json> [suffix] — header plus body
+# of one issue, its notes fetched here, capped at the view's budget.
+ri_render_issue() {
+  local view="$1" iid="$2" json="$3" suffix="${4:-}"
+  local notes text body max="$RI_DIGEST_CAP"
+  notes=$(forge_issue_notes "$iid" 2> /dev/null) || notes="[]"
+  notes=$(ri_normalize_notes "$notes")
+  text=$(ri_issue_header "$iid" "$json" "$suffix")
+  if [ "$view" = full ]; then
+    max="$RI_FULL_CAP"
+    body=$(ri_full "$json" "$notes")
+  else
+    body=$(ri_digest "$json" "$notes")
+  fi
   if [ -n "$body" ]; then
     text+=$'\n'"$body"
   fi
-  ri_cap "$text" "$RI_DIGEST_CAP"
-}
-
-ri_render_full() {
-  local header="$3"
-  local body text
-  body=$(ri_full "${1:-}" "${2:-}")
-  text="$header"
-  if [ -n "$body" ]; then
-    text+=$'\n'"$body"
-  fi
-  ri_cap "$text" "$RI_FULL_CAP"
+  ri_cap "$text" "$max"
 }
 
 # ri_write_state <path> <source> <refs_csv> — the measurement file. A state
@@ -980,7 +865,7 @@ ri_auto() {
 
   local -a out_blocks=()
   local refs_csv="" cited_csv="" similar_csv=""
-  local json kind suffix header block
+  local json kind suffix
   idx=0
   while [ "$idx" -lt "${#out_ids[@]}" ]; do
     ref="${out_ids[$idx]}"
@@ -994,16 +879,12 @@ ri_auto() {
         continue
       fi
     fi
-    notes_json=$(forge_issue_notes "$ref" 2> /dev/null) || notes_json="[]"
-    notes_json=$(ri_normalize_notes "$notes_json")
     if [ "$kind" = "cited" ]; then
       suffix="cited in this issue"
     else
       suffix="similarity ${out_scores[$idx]}"
     fi
-    header=$(ri_issue_header "$ref" "$json" "$suffix")
-    block=$(ri_render_digest "$json" "$notes_json" "$header")
-    out_blocks+=("$block")
+    out_blocks+=("$(ri_render_issue digest "$ref" "$json" "$suffix")")
     if [ -n "$refs_csv" ]; then refs_csv+=","; fi
     refs_csv+="$ref"
     if [ "$kind" = "cited" ]; then
@@ -1043,38 +924,21 @@ ri_auto() {
   printf '%s' "$out"
 }
 
-# ri_show <full:true|false> <iid>... — the digest (or full view) of each
-# named issue. An unknown IID is an error on stderr and a non-zero status,
-# after the valid ones have been printed.
+# ri_show <digest|full> <iid>... — each named issue. An unknown IID is an error
+# on stderr and a non-zero status, after the valid ones have been printed.
 ri_show() {
-  local full="$1"
+  local view="$1"
   shift
-  local -a iids=("$@")
-  local rc=0 first=1 idx=0
-  local iid issue_json notes_json header block
-  while [ "$idx" -lt "${#iids[@]}" ]; do
-    iid="${iids[$idx]}"
+  local rc=0 separator="" iid issue_json
+  for iid in "$@"; do
     issue_json=$(forge_issue_get "$iid" 2> /dev/null) || issue_json=""
     if ! ri_issue_valid "$issue_json"; then
       echo "related-issues: issue #$iid not found" >&2
       rc=1
-      idx=$((idx + 1))
       continue
     fi
-    notes_json=$(forge_issue_notes "$iid" 2> /dev/null) || notes_json="[]"
-    notes_json=$(ri_normalize_notes "$notes_json")
-    header=$(ri_issue_header "$iid" "$issue_json" "")
-    if [ "$full" = true ]; then
-      block=$(ri_render_full "$issue_json" "$notes_json" "$header")
-    else
-      block=$(ri_render_digest "$issue_json" "$notes_json" "$header")
-    fi
-    if [ "$first" -eq 0 ]; then
-      printf '\n'
-    fi
-    printf '%s\n' "$block"
-    first=0
-    idx=$((idx + 1))
+    printf '%s%s\n' "$separator" "$(ri_render_issue "$view" "$iid" "$issue_json")"
+    separator=$'\n'
   done
   return "$rc"
 }
@@ -1105,33 +969,12 @@ ri_search() {
     return 0
   fi
 
-  local -a ids=() scores=()
-  local score sid
-  while IFS=$'\t' read -r score sid; do
-    if [ -z "$sid" ]; then continue; fi
-    ids+=("$sid")
-    scores+=("$score")
+  local score iid separator=""
+  while IFS=$'\t' read -r score iid; do
+    printf '%s%s\n' "$separator" \
+      "$(ri_render_issue digest "$iid" "$(ri_window_lookup "$window_json" "$iid")" "similarity $score" < /dev/null)"
+    separator=$'\n'
   done <<< "$rank_out"
-
-  local first=1 idx=0 notes_json json header block
-  while [ "$idx" -lt "${#ids[@]}" ]; do
-    json=$(ri_window_lookup "$window_json" "${ids[$idx]}") || json=""
-    if [ -z "$json" ]; then
-      idx=$((idx + 1))
-      continue
-    fi
-    notes_json=$(forge_issue_notes "${ids[$idx]}" 2> /dev/null) || notes_json="[]"
-    notes_json=$(ri_normalize_notes "$notes_json")
-    header=$(ri_issue_header "${ids[$idx]}" "$json" "similarity ${scores[$idx]}")
-    block=$(ri_render_digest "$json" "$notes_json" "$header")
-    if [ "$first" -eq 0 ]; then
-      printf '\n'
-    fi
-    printf '%s\n' "$block"
-    first=0
-    idx=$((idx + 1))
-  done
-  return 0
 }
 
 # ri_main — command-line entry point.
@@ -1152,12 +995,12 @@ ri_main() {
   case "$1" in
     show)
       shift
-      local full=false
+      local view=digest
       local -a iids=()
       local arg
       for arg in "$@"; do
         case "$arg" in
-          --full) full=true ;;
+          --full) view=full ;;
           -*) ri_usage && return 2 ;;
           '' | *[!0-9]*) ri_usage && return 2 ;;
           *) iids+=("$arg") ;;
@@ -1168,7 +1011,7 @@ ri_main() {
         return 2
       fi
       ri_forge_init
-      ri_show "$full" "${iids[@]}"
+      ri_show "$view" "${iids[@]}"
       ;;
     search)
       shift

@@ -239,47 +239,23 @@ forge_issue_list_all() {
 # returns non-zero; a failure on page 2 or 3 keeps what was gathered and
 # returns 0.
 forge_issue_list_closed_recent() {
-  local repo="${BOUCLE_PROJECT_ID:-}"
-  local page=1 raw rc raw_len page_json merged collected="[]" collected_len
-  while [ "$page" -le 3 ]; do
-    rc=0
+  local page raw merged collected="[]"
+  for page in 1 2 3; do
     raw=$(GH_TOKEN="${BOUCLE_TOKEN:-}" gh api \
-      "/repos/${repo}/issues?state=closed&per_page=100&page=${page}&sort=created&direction=desc" 2> /dev/null) || rc=$?
-    if [ "$rc" -ne 0 ] || [ -z "$raw" ]; then
-      if [ "$page" -eq 1 ]; then
-        echo "[]"
-        return 1
-      fi
-      break
-    fi
-    raw_len=$(printf '%s' "$raw" | jq -r 'if type == "array" then length else empty end' 2> /dev/null) || raw_len=""
-    case "$raw_len" in
-      '' | *[!0-9]*)
-        if [ "$page" -eq 1 ]; then
-          echo "[]"
-          return 1
-        fi
-        break
-        ;;
-      *) ;;
-    esac
-    page_json=$(printf '%s' "$raw" | jq -c '
-      [.[] | select(type == "object") | select(has("pull_request") | not) | {
-        iid: .number,
-        title: (.title // ""),
-        description: (.body // ""),
-        state: (.state // ""),
-        labels: (.labels // []),
-        closed_at: (.closed_at // null)
-      }]' 2> /dev/null) || page_json=""
-    if [ -z "$page_json" ]; then
-      if [ "$page" -eq 1 ]; then
-        echo "[]"
-        return 1
-      fi
-      break
-    fi
-    merged=$(printf '%s\n%s\n' "$collected" "$page_json" | jq -c -s 'add | .[0:100]' 2> /dev/null) || merged=""
+      "/repos/${BOUCLE_PROJECT_ID:-}/issues?state=closed&per_page=100&page=${page}&sort=created&direction=desc" 2> /dev/null) || raw=""
+    # An API failure, an empty answer and a non-array answer all end up here
+    # with an empty $merged.
+    merged=$(printf '%s\n%s\n' "$collected" "$raw" | jq -c -s '
+      if length == 2 and (.[1] | type) == "array" then
+        .[0] + [.[1][] | select(type == "object") | select(has("pull_request") | not) | {
+          iid: .number,
+          title: (.title // ""),
+          description: (.body // ""),
+          state: (.state // ""),
+          labels: (.labels // []),
+          closed_at: (.closed_at // null)
+        }] | .[0:100]
+      else empty end' 2> /dev/null) || merged=""
     if [ -z "$merged" ]; then
       if [ "$page" -eq 1 ]; then
         echo "[]"
@@ -288,18 +264,12 @@ forge_issue_list_closed_recent() {
       break
     fi
     collected="$merged"
-    collected_len=$(printf '%s' "$collected" | jq -r 'length' 2> /dev/null) || collected_len=0
-    case "$collected_len" in
-      '' | *[!0-9]*) collected_len=0 ;;
-      *) ;;
-    esac
-    if [ "$raw_len" -lt 100 ] || [ "$collected_len" -ge 100 ]; then
+    if printf '%s\n%s\n' "$collected" "$raw" \
+      | jq -e -s '(.[0] | length) >= 100 or (.[1] | length) < 100' > /dev/null 2>&1; then
       break
     fi
-    page=$((page + 1))
   done
   printf '%s\n' "$collected"
-  return 0
 }
 
 forge_issue_count_by_label() {
