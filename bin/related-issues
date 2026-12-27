@@ -299,14 +299,15 @@ ri_cap() {
 #   mr, has_spec, validated, spec_status, tldr, non_goals, exchange, body_label, body_text
 #     — the digest fields (exchange pairs each human note with the questions
 #       it answers);
-#   body_full, spec_full, humans_full
+#   body_full, spec_full, exchange_full
 #     — the full view: the sanitized body, the sanitized newest spec note and
-#       every human note oldest first, line breaks kept; also the citation
+#       every human note oldest first, line breaks kept, each after the
+#       questions it answers; its notes are also the citation
 #       source, so the human filter is never duplicated.
 #
 # The digest exchange drops a delivery record: a human note posted at or after
 # the issue's closed_at minus 10 minutes whose body carries an MR or commit
-# reference (see is_delivery_ref). humans_full keeps it, so show --full and
+# reference (see is_delivery_ref). exchange_full keeps it, so show --full and
 # the citation collector still see every human note, and the MR line is taken
 # from all notes, dropped ones included. An unparseable timestamp keeps the
 # note.
@@ -472,7 +473,7 @@ ri_plan() {
              }
          ]) as $human_notes
       | ($human_notes | map(select(.delivery | not)) | .[-3:]) as $humans
-      | (reduce $humans[] as $h (
+      | def with_questions: . as $answers | reduce $answers[] as $h (
            {items: [], asked: []};
            ([ $triage[] | select(.chrono < $h.chrono) ] | .[-1]) as $t
            | (if $t == null then .
@@ -481,8 +482,9 @@ ri_plan() {
               else .items += [{kind: "asked", items: $t.questions}]
                 | .asked += [$t.chrono]
               end)
-           | .items += [{kind: "note", user: $h.user, text: $h.text}]
-         )) as $exchange
+           | .items += [{kind: "note", user: $h.user, text: $h.text, full: $h.full}]
+         ) | .items;
+      ($humans | with_questions) as $exchange
       | ($issue.description // $issue.body // "" | tostring) as $body
       | ($body | sanitize) as $body_clean
       | ($body | section(["Objective", "Objectif"])) as $objective
@@ -500,12 +502,12 @@ ri_plan() {
           spec_status: (if $validated then "validated" else "not confirmed as validated" end),
           tldr: $tldr,
           non_goals: $non_goals,
-          exchange: $exchange.items,
+          exchange: $exchange,
           body_label: $body_label,
           body_text: $body_text,
           body_full: $body_clean,
           spec_full: (if $spec == null then "" else (($spec.body // "") | sanitize) end),
-          humans_full: ($human_notes | map({user: .user, text: .full}))
+          exchange_full: ($human_notes | with_questions)
         }
     '
 }
@@ -546,8 +548,9 @@ ri_digest() {
 
 # ri_full <issue_json> <notes_json> — the unbounded view behind show --full:
 # the request body, the whole newest triage note when there is one, and every
-# human note in full, oldest first. HTML comments are removed; line breaks are
-# kept. Empty blocks are omitted with their label.
+# human note in full, oldest first, after the triage questions it answers.
+# HTML comments are removed; line breaks are kept. Empty blocks are omitted
+# with their label.
 ri_full() {
   ri_plan "${1:-}" "${2:-}" 2> /dev/null | jq -r '
     [ (if .body_full != "" then "Request:\n" + .body_full else empty end),
@@ -555,8 +558,11 @@ ri_full() {
          "Spec (\(.spec_status)):" + (if .spec_full != "" then "\n" + .spec_full else "" end)
        elif .validated then "Spec (validated): text not found"
        else empty end),
-      (if (.humans_full | length) > 0 then
-         "Exchange:\n" + (.humans_full | map("[\(.user)] \(.text)") | join("\n\n"))
+      (if (.exchange_full | length) > 0 then
+         "Exchange:\n" + (.exchange_full
+           | map(if .kind == "asked" then "[triage asked]\n" + (.items | join("\n"))
+                 else "[\(.user)] \(.full)" end)
+           | join("\n\n"))
        else empty end)
     ]
     | if length > 0 then join("\n\n") else empty end
@@ -731,7 +737,7 @@ ri_cited_from_issue() {
   plan=$(ri_plan "${1:-}" "${2:-}" 2> /dev/null) || plan='{}'
   {
     jq -r '.body_full // ""' <<< "$plan"
-    jq -r '.humans_full[]? | .text // ""' <<< "$plan"
+    jq -r '.exchange_full[]? | select(.kind == "note") | .full' <<< "$plan"
   } | ri_cited_refs
 }
 
