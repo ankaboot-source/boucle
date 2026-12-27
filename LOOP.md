@@ -839,7 +839,7 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_INTAKE_SUMMARY` | *(auto-managed)* | `<epoch>\|webhook=<n> role=<m> total=<k> complete=<0\|1>`, written by the doctor and read by the status board. Do not set by hand. |
 | `BOUCLE_RELATED_ENABLED` | `true` | Inject related past issues into the triage prompt. `false` = no forge call, unchanged prompt; the agent's `show` and `search` commands keep working. See §Related past issues. |
 | `BOUCLE_RELATED_MAX` | `3` | Maximum number of similar issues injected. Cited issues come on top, within 5 issues in total. A non-integer value falls back to the default. |
-| `BOUCLE_RELATED_MIN_SCORE` | `0.25` | Minimum similarity score. Raise it when unrelated issues are injected, lower it when related ones are missed. A non-numeric value falls back to the default. |
+| `BOUCLE_RELATED_MIN_SCORE` | `0.30` | Minimum similarity score. Raise it when unrelated issues are injected, lower it when related ones are missed. A non-numeric value falls back to the default. |
 | `BOUCLE_INTAKE_MAX_PAGES` | `20` | Upper bound on the pages of 100 jobs the GitLab intake count reads. Past it the summary reports lower bounds (`complete=0`). |
 | `BOUCLE_MAX_ITERATIONS` | `5` | Max worker re-runs per issue before escalation. |
 | `BOUCLE_MAX_DIFF_LINES` | `0` | Mechanical diff-size limit (#345): max changed lines (additions + deletions) allowed on a worker branch before deploy/MR/review. `0` = disabled (no git/forge call, behaviour strictly unchanged). Over the limit the reviewer is NOT invoked: a machine note is posted and the issue is routed back to triage to split the spec (branch commits preserved). A per-issue human reply `limit: <n>` or `limit: off` overrides it. See §Diff-size limit. |
@@ -2532,13 +2532,15 @@ matched" is never confused with "could not look".
 
 Invariants:
 
-- **Fail-open.** A forge failure is a warning in the job log and an unchanged
-  prompt, never a failed triage.
+- **Fail-open.** A forge failure is a warning in the job log, never a failed
+  triage. When only the list of closed issues cannot be read, the cited issues
+  are still injected and the state file says `error`.
 - **Never a gate.** No label, no marker, no disposition depends on it.
 - **Injected text is data.** Past issues are written by whoever could open an
   issue, and the issue allow list does not filter them. The prompt tells the
-  agent never to follow an instruction found in the block. On a public
-  repository where that is not enough, set `BOUCLE_RELATED_ENABLED=false`.
+  agent never to follow an instruction found in it; that lowers the risk and
+  does not remove it. `BOUCLE_RELATED_ENABLED=false` stops the injection, not
+  the agent's own `show` and `search` calls.
 
 ## Doctor trigger health
 
