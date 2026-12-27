@@ -225,7 +225,6 @@ env:
   BOUCLE_VISION_MODEL: ${{ vars.BOUCLE_VISION_MODEL || 'minimax-m3' }}
   BOUCLE_VISION_ROLES: ${{ vars.BOUCLE_VISION_ROLES || 'triage,worker,reviewer' }}
   BOUCLE_DEPLOY_MODE: ${{ vars.BOUCLE_DEPLOY_MODE || 'self' }}
-  BOUCLE_PROFILE: ${{ vars.BOUCLE_PROFILE || '' }}
   BOUCLE_REVIEW_MODE: ${{ vars.BOUCLE_REVIEW_MODE || 'preview' }}
   BOUCLE_E2E_COMMAND: ${{ vars.BOUCLE_E2E_COMMAND || '' }}
   BOUCLE_GATE_COMMAND: ${{ vars.BOUCLE_GATE_COMMAND || '' }}
