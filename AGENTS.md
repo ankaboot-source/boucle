@@ -161,7 +161,8 @@ boucle workflow adapted for interactive execution:
    a `LESSONS.yml` entry (running the four-point admission test, stating
    the justification on stdout/inline).
  4. **Review** — the harness reviews its own work against the acceptance
-    criteria. For UI changes, it MUST produce a **preview screenshot**
+    criteria. When `bin/boucle front-impact` exits `0` (front impact proven
+    or undetermined, see step 5), it MUST produce a **preview screenshot**
     (browser screenshot of the rendered page) and embed it in the MR
     description as an uploaded image (`![description](/uploads/…)` via the
     forge `/uploads` API) — the loop's tooling (`bin/fetch-mr-attachments`,
@@ -169,11 +170,20 @@ boucle workflow adapted for interactive execution:
     screenshot that lives ONLY in an issue note is invisible to the
     pipeline. The review verdict follows the SHA-anchored format:
     `<!-- boucle:verdict v=1 role=reviewer sha=<hex> -->`.
+    The mechanical diff-size limit (`BOUCLE_MAX_DIFF_LINES`, default `0` =
+    disabled) applies to harness MRs too: before opening or updating the MR,
+    run `bin/diff-size origin/<default> HEAD` and compare to the configured
+    limit; over it, split the issue (`NEEDS-SPLIT` spec) instead of opening
+    an oversized MR — the same deterministic oracle the worker stage
+    enforces.
  5. **MR/PR** — the harness creates the MR/PR with a description following
-    the boucle MR format: TL;DR, What changed (per file), Preview URL or
-    screenshot — when there is no preview URL (screenshot/auto-fallback
-    mode), the EMBEDDED screenshots go in the MR description itself, never
-    as "see issue #N for captures" cross-references —, Cost (if tracked),
+    the boucle MR format: TL;DR, What changed (per file), Preview — the
+    slot follows `bin/boucle front-impact`, never the harness's own judgment
+    (see [LOOP.md](LOOP.md) §Front-impact gate): exit `1` → paste the
+    `Preview: none …` line it prints; exit `0` → the MR carries a preview
+    URL, or — when there is no preview URL (screenshot/auto-fallback mode)
+    — the EMBEDDED screenshots in the MR description itself, never as "see
+    issue #N for captures" cross-references —, Cost (if tracked),
     Acceptance criteria checklist.
 6. **Docs** — the harness updates impacted charter docs (AGENTS.md,
    DESIGN.md, LOOP.md, CONTEXT.md) in the same MR as the code.
@@ -224,6 +234,11 @@ the retro.
 - **NEVER** assign an issue to the boucle bot unless dispatching the loop.
 - **NEVER** skip the review step (preview screenshot + SHA-anchored
   verdict) for UI changes.
+- **NEVER** decide by yourself whether a change touches the front: the
+  Preview slot of an MR description follows `bin/boucle front-impact`
+  (exit `1` → its `Preview: none …` line; exit `0` → preview URL or
+  embedded screenshot). "No UI change" written without running it is a
+  judgment the loop cannot reproduce.
 - **NEVER** bury UI evidence outside the MR: screenshots MUST be embedded
   IN the MR description (`![…](/uploads/…)`), never stored only in an
   issue note or replaced by a "see issue #N" cross-reference — the loop's

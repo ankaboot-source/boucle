@@ -1162,6 +1162,15 @@ ${notes}
           prompt="${prompt}
 ${related_block}"
         fi
+        # The worker stage's diff-size gate routes an oversized branch back
+        # to triage with a machine note (#345). Surface it deterministically:
+        # the model must answer NEEDS-SPLIT without relying on noticing the
+        # note in a long thread (and without the marker being trimmed).
+        if printf '%s' "${BOUCLE_ISSUE_NOTES:-}" | grep -q 'boucle:diff-size v=1 status=overflow'; then
+          prompt="${prompt}
+**Diff-size overflow — mandatory NEEDS-SPLIT.** A \`boucle:diff-size\` overflow note is present in the Prior discussion: the worker branch exceeded the configured line limit and the reviewer was not invoked. Your Disposition MUST be NEEDS-SPLIT — partition the existing spec in the Prior discussion into 2-4 Size S/M sub-issues. Do NOT re-ask answered questions and do NOT re-analyze from scratch.
+"
+        fi
         prompt="${prompt}
 Spec-validation policy in force: BOUCLE_SPEC_PROFILE=${BOUCLE_SPEC_PROFILE:-product}. Apply it as your default when you emit the \`Validation\` field of \`## Metadata\`, and override it toward author-required when you had to make a product decision the author did not state.
 
@@ -1444,7 +1453,10 @@ CI rejects any verdict whose marker SHA does not match the MR head."
       # (MET/NOT MET/UNCLEAR) in .image-descriptions.md. The reviewer
       # grades against those text descriptions, not a deployed URL.
       if [ -z "${BOUCLE_PREVIEW_URL:-}" ]; then
-        if [ "$(boucle_review_mode)" = "screenshot" ]; then
+        # BOUCLE_FRONT_IMPACT_NONE=1 (reviewer stage): the worker skipped the
+        # preview and the screenshots because the change has no front impact
+        # (#386). There is nothing visual to grade, whatever the review mode.
+        if [ "$(boucle_review_mode)" = "screenshot" ] && [ "${BOUCLE_FRONT_IMPACT_NONE:-}" != 1 ]; then
           prompt="${prompt}
 SCREENSHOT review mode (no deployed preview URL). The worker captured screenshots of the impacted pages and uploaded them to the MR. The vision model has reviewed each screenshot against the acceptance criteria — its per-criterion verdicts (MET/NOT MET/UNCLEAR with justifications) are in the image descriptions section below. Grade each acceptance criterion against those descriptions. Also review the MR diff (\$BOUCLE_MR_DIFF) for code quality. Note in your verdict that this was a screenshot review (no deployed preview).
 "

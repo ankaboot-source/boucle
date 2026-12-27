@@ -17,6 +17,8 @@
 #   boucle log <iid>          # agent-output.log (last run trace)
 #   boucle takeover <iid>     # print jcode --resume command for interactive takeover (#54 item 2)
 #   boucle done <iid>         # interactive mode: close an issue whose work has landed
+#   boucle front-impact [branch]
+#                             # deterministic front-impact verdict for this branch
 
 set -euo pipefail
 
@@ -637,6 +639,122 @@ cmd_list() {
   echo "Total: $count open boucle issue(s)"
 }
 
+# ── front-impact [branch] ────────────────────────────────────────────────
+#
+#   The deterministic front-impact verdict for the current branch (#386): the
+#   rule the worker applies before publishing a preview (boucle_front_impact
+#   in lib/boucle.sh), so a harness never decides by itself whether a change
+#   touches the front. Exit 1 prints the `Preview: none` line to paste in the
+#   MR description. Exit 0 prints the reason the MR must carry a preview URL
+#   or an embedded screenshot.
+#
+#   The rule's inputs come from the environment first; a variable that is not
+#   exported is read from the project's CI variables (forge_ci_var_get) and
+#   then from the top-level `variables:` block of the root .gitlab-ci.yml — the
+#   places bin/setup and the operator declare them. An absent source is
+#   skipped; a value that is declared but cannot be read keeps the preview,
+#   because the worker may read a front path in it.
+#
+#   <branch> is the default branch to compare against (default: the ref
+#   boucle_default_ref resolves); a branch origin does not have locally is
+#   fetched, best effort.
+
+# shim_variable <key>
+#   Print the value of a top-level variable of the root .gitlab-ci.yml, a
+#   one-line scalar: bare, single- or double-quoted, with or without a trailing
+#   comment. Print nothing when the file, the block or the key is absent, or
+#   the value is empty. Return 2 when the key is declared in a form this does
+#   not read (block or multi-line scalar, value/description mapping, anchor,
+#   escape, reference to another variable).
+shim_variable() {
+  local key="$1" root
+  root=$(git rev-parse --show-toplevel 2> /dev/null) || return 0
+  [ -f "$root/.gitlab-ci.yml" ] || return 0
+  awk -v k="$key" '
+    function depth(line) { match(line, /^[ \t]*/); return RLENGTH }
+    { sub(/\r$/, "") }
+    found && /^[ \t]*(#.*)?$/ { next }
+    found { if (depth($0) > indent) bad = 1; exit }
+    /^variables:/ { in_block = 1; next }
+    in_block && /^[^ \t#]/ { in_block = 0 }
+    in_block && $0 ~ "^[ \t]+" k ":([ \t]|$)" {
+      found = 1
+      indent = depth($0)
+      value = $0
+      sub(/^[ \t]*[A-Za-z0-9_]+:[ \t]*/, "", value)
+      q = substr(value, 1, 1)
+      if (q == "\"" || q == "\047") {
+        value = substr(value, 2)
+        end = index(value, q)
+        rest = substr(value, end + 1)
+        if (end == 0 || rest !~ /^[ \t]*$|^[ \t]+#/) bad = 1
+        value = substr(value, 1, end - 1)
+        if (q == "\"" && value ~ /\\/) bad = 1
+      } else {
+        sub(/(^|[ \t]+)#.*$/, "", value)
+        sub(/[ \t]+$/, "", value)
+        if (value ~ /^[>|&!*{[]/) bad = 1
+      }
+      if (value ~ /[$]/) bad = 1
+    }
+    END {
+      if (bad) exit 2
+      if (found) print value
+    }' "$root/.gitlab-ci.yml"
+}
+
+cmd_front_impact() {
+  local base="${1:-}" name picked hint="" unreadable=""
+  case "$base" in
+    -h | --help)
+      cmd_help
+      return 0
+      ;;
+    -*)
+      echo "Unknown option: '$base' (usage: boucle front-impact [branch])" >&2
+      return 2
+      ;;
+  esac
+  if [ -n "$base" ]; then
+    base="${base#origin/}"
+    if ! git rev-parse --verify -q "refs/remotes/origin/$base" > /dev/null 2>&1; then
+      git fetch --quiet origin "$base" 2> /dev/null || true
+    fi
+    # An explicit base is strict: boucle_default_ref would silently fall back
+    # to another branch, and the verdict would describe the wrong diff.
+    if ! git rev-parse --verify -q "refs/remotes/origin/$base" > /dev/null 2>&1; then
+      echo "[boucle] front-impact rule: origin has no branch ${base}" >&2
+      printf 'front-impact: undetermined — origin has no branch %s to compare against. The MR MUST carry a preview URL or an embedded screenshot.\n' "$base"
+      return 0
+    fi
+    export BOUCLE_DEFAULT_BRANCH="$base"
+  fi
+  for name in BOUCLE_PROFILE BOUCLE_FRONT_PATHS BOUCLE_NONFRONT_PATHS; do
+    [ -n "${!name:-}" ] && continue
+    picked=$(forge_ci_var_get "$name" 2> /dev/null || true)
+    if [ -z "$picked" ] && ! picked=$(shim_variable "$name"); then
+      unreadable="${unreadable:+$unreadable, }$name"
+      picked=""
+    fi
+    if [ -n "$picked" ]; then
+      export "${name}=${picked}"
+    fi
+  done
+  echo "[boucle] front-impact rule: BOUCLE_PROFILE=${BOUCLE_PROFILE:-unset} BOUCLE_FRONT_PATHS=${BOUCLE_FRONT_PATHS:-unset} BOUCLE_NONFRONT_PATHS=${BOUCLE_NONFRONT_PATHS:-unset}" >&2
+  if [ -n "$unreadable" ]; then
+    printf 'front-impact: undetermined — cannot read the value of %s in .gitlab-ci.yml; write it as a one-line string or export it. The MR MUST carry a preview URL or an embedded screenshot.\n' "$unreadable"
+    return 0
+  fi
+  if boucle_front_impact; then
+    [ -z "${BOUCLE_FRONT_IMPACT_FILES:-}" ] || hint=" Declaring the path in BOUCLE_FRONT_PATHS or BOUCLE_NONFRONT_PATHS settles future changes."
+    printf 'front-impact: %s — %s. The MR MUST carry a preview URL or an embedded screenshot.%s\n' "$BOUCLE_FRONT_IMPACT" "$BOUCLE_FRONT_IMPACT_REASON" "$hint"
+    return 0
+  fi
+  boucle_front_impact_preview_line
+  printf '\n'
+  return 1
+}
+
 # ── help ─────────────────────────────────────────────────────────────────
 #
 # Print usage with a one-line description per command.
@@ -659,6 +777,11 @@ COMMANDS
   restart <iid>      Loop takes the issue from scratch (boucle:todo)
   done <iid>         Interactive mode: close an issue whose work has landed
                      (posts the evidence, deletes its branches, then closes)
+  front-impact [branch]
+                      Deterministic front-impact verdict for this branch.
+                      Exit 1: no front impact, prints the "Preview: none" line
+                      to paste in the MR. Exit 0: prints why the MR must carry
+                      a preview URL or an embedded screenshot.
   help               Show this help
 
 EXAMPLES
@@ -715,6 +838,10 @@ case "${1:-}" in
   done)
     shift
     cmd_done "$@"
+    ;;
+  front-impact)
+    shift
+    cmd_front_impact "$@"
     ;;
   list | ls)
     shift

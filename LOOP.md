@@ -108,6 +108,9 @@ label to the issue — the spec gate is skipped for that issue only.
 ## Caps
 
 - **Iteration cap:** 3 worker runs per issue.
+- **Diff-size cap (opt-in):** `BOUCLE_MAX_DIFF_LINES` changed lines per
+  worker branch (`0` = disabled). An oversized branch is never reviewed: the
+  issue returns to triage to be split. See §Diff-size limit.
 - **Budget cap:** not set at MVP — token-cost logging deferred to post-MVP.
 
 ## Escalation
@@ -280,7 +283,9 @@ The loop adapts automatically:
   Production (`gh-pages`) is **NOT overwritten during review** — the
   post-merge deploy pushes the merged build. When `BOUCLE_REVIEW_MODE=diff`,
   the worker pushes the build to `gh-pages` and the MR description carries
-  `Site (github-pages): <url> — reviewed via diff`.
+  `Site (github-pages): <url> — reviewed via diff`. A change with no front
+  impact ([front-impact gate](#front-impact-gate-boucle_front_paths-boucle_nonfront_paths))
+  skips the push and carries the `Preview: none` line instead.
 - **Reviewer** — in screenshot mode (auto or explicit), grades the
   screenshots via `bin/describe-images --criteria`. In `diff` mode, falls
   back to code review of the MR diff + check suites.
@@ -298,9 +303,91 @@ branch (Settings → Pages → Source: Deploy from a branch → `gh-pages` / roo
 
 | Mode | Behavior |
 |------|----------|
-| `preview` (default) | Worker deploys preview, reviewer tests against `BOUCLE_PREVIEW_URL` extracted from MR description via `BOUCLE_DEPLOY_URL_REGEX`. SHA-anchored freshness assertion. **Auto-fallback:** when the deploy provider has no per-branch preview (`github-pages`, `gitlab-pages`), screenshot mode is auto-activated — the worker captures screenshots locally (no production clobber) and the reviewer grades from those screenshots. A screenshot failure degrades to diff review. |
+| `preview` (default) | Worker deploys a preview when the change may touch the front ([front-impact gate](#front-impact-gate-boucle_front_paths-boucle_nonfront_paths)), reviewer tests against `BOUCLE_PREVIEW_URL` extracted from MR description via `BOUCLE_DEPLOY_URL_REGEX`. SHA-anchored freshness assertion. **Auto-fallback:** when the deploy provider has no per-branch preview (`github-pages`, `gitlab-pages`), screenshot mode is auto-activated — the worker captures screenshots locally (no production clobber) and the reviewer grades from those screenshots. A screenshot failure degrades to diff review. |
 | `diff` | Worker skips preview deploy. Reviewer runs code-review mode: fetches PR diff via `forge_mr_diff`, waits for PR check suites via `forge_mr_check_suites` (bounded by `BOUCLE_REVIEW_CHECKS_WAIT`, default 900s), plus instructed-content fidelity checks. Verdict stays SHA-anchored. Raster images **added or modified by the PR itself** (`.png .jpg .jpeg .gif .webp .avif .bmp`, SVG excluded — text/XML) are extracted from the MR head (`git show "$MR_HEAD:<path>"`) into `.boucle-state/$ISSUE/repo-images/` and described by the vision model like any attachment, so the text-only reviewer never needs to Read a binary image (observed on a consumer: a reviewer Read `public/og-image.png` and the run 400'd). Caps: 8 images, 8 MB each; skips are logged. Fail-open: any git error yields an empty set — the review proceeds. |
 | `screenshot` | Worker builds the site, serves it locally (`python3 -m http.server` — zero dependencies), captures screenshots of impacted pages via a browser (reusing `bin/render-preview` with HTTP URL support), uploads them as MR attachments. Reviewer receives the screenshots as text descriptions via `bin/describe-images --criteria` — the vision model answers each acceptance criterion (MET/NOT MET/UNCLEAR) from `state.md`, and the reviewer grades against those text descriptions. No deploy command, no token, no CDN propagation wait. Ideal for GitLab CE (no per-branch Pages) or any token-less setup where visual review still matters. Fail-open: a screenshot failure degrades to diff review, never blocks the loop. |
+
+### Front-impact gate (`BOUCLE_FRONT_PATHS`, `BOUCLE_NONFRONT_PATHS`)
+
+A preview is published only when the change may touch the front. The verdict
+is a rule over the changed paths — no agent judges it — so the worker and
+`bin/boucle front-impact` (an interactive harness, see
+[SKILL.md](SKILL.md) §8) give the same answer for the same diff
+(`boucle_front_impact` in `lib/boucle.sh`).
+
+The changed paths are the three-dot diff against the default branch with
+rename detection off (both sides of a rename count), plus the uncommitted
+modifications and the untracked files. Each path is one of three kinds:
+
+| Kind | A path is… | Effect |
+|------|-----------|--------|
+| front | matched by a `BOUCLE_FRONT_PATHS` glob, whatever the other lists say | A front impact is **proven**: preview URL or screenshots. |
+| non-front | matched by a `BOUCLE_NONFRONT_PATHS` glob or a built-in default | No front impact once every changed path is non-front. |
+| unknown | anything else | **Undetermined**: the preview stays. |
+
+| Verdict | When | What the loop does |
+|---------|------|--------------------|
+| `yes` | a changed path is front | Deploys the preview or captures the screenshots; the MR description carries it. |
+| `none` | every changed path is non-front, or `BOUCLE_PROFILE=infra` | No preview deploy, no screenshot. The MR description carries `Preview: none — no front-end impact: … Reviewed via diff.` followed by the marker `<!-- boucle:front-impact v=1 result=none -->`; the reviewer grades the MR diff. |
+| `undetermined` | a path is unknown, no file changed, or git could not list the paths | Same as `yes`. A preview that may be useless is never traded for a preview that is missing. |
+
+```mermaid
+flowchart TD
+    A["Changed paths of the MR"] --> B{"BOUCLE_PROFILE=infra?"}
+    B -- yes --> N["none — no preview, diff review"]
+    B -- no --> C{"A path matches BOUCLE_FRONT_PATHS?"}
+    C -- yes --> Y["yes — preview URL or screenshots"]
+    C -- no --> D{"Every path matches BOUCLE_NONFRONT_PATHS or a built-in default?"}
+    D -- yes --> N
+    D -- no --> U["undetermined — preview kept"]
+```
+
+**Glob grammar** (both variables hold space-separated globs): `*` matches
+inside one path segment, `**` across segments, `?` one character. A glob
+matches the whole path from the repository root — `*.md` is a root-level file,
+`src/**` everything under `src/`, `**` every path. Every other character is
+literal.
+
+**Built-in non-front defaults** are the paths the usual site generators do not
+build from; `BOUCLE_FRONT_NONFRONT_BUILTIN` in `lib/boucle.sh` is the list of
+record:
+
+- root-level repository files: `*.md`, `LICENSE*`, `NOTICE*`, `.gitignore`,
+  `.editorconfig`, `.pre-commit-config.yaml`…;
+- forge and CI configuration: `.gitlab-ci.yml`, `.github/**`, `.circleci/**`,
+  `renovate.json`…;
+- agent and engine tooling: `.boucle/**`, `.jcode/**`, `.claude/**`,
+  `.cursor/**`…;
+- tests: `test/**`, `tests/**`, `spec/**`, `cypress/**`, `playwright/**`, and
+  `**/*.test.*`, `**/*.spec.*` at any depth.
+
+Some generators read pages from the repository root: Jekyll (`_config.yml`,
+`_config.yaml`, `_config.toml`), Eleventy (`.eleventy.js`, `eleventy.config.*`,
+or `@11ty/eleventy` in `package.json`), VitePress (`.vitepress/`) and Quarto
+(`_quarto.yml`). When one of these files exists, `*.md` leaves the defaults.
+`docs/**` and component stories (`*.stories.*`) are not defaults: on a
+documentation site or a Storybook they are the content.
+
+**Declare what the defaults cannot know.**
+
+- Your own non-site code — `BOUCLE_NONFRONT_PATHS="scripts/** supabase/**"`.
+  A path in neither list is unknown and keeps its preview, so an undeclared
+  build input never loses its review.
+- A path a default gets wrong for your site — `BOUCLE_FRONT_PATHS="docs/**"`
+  on a documentation site. A file that feeds the build but lives among scripts
+  belongs here too: on a consumer whose build runs `scripts/generate-*.mjs`,
+  `BOUCLE_FRONT_PATHS="scripts/generate-*"` keeps those changes front while
+  `BOUCLE_NONFRONT_PATHS="scripts/**"` covers the rest.
+- `BOUCLE_FRONT_PATHS="**"` restores a preview for every change.
+
+`bin/boucle front-impact` reads the three inputs from the environment first,
+then from the project's CI variables, then from the top-level `variables:`
+block of the root `.gitlab-ci.yml`. An absent source is skipped. In
+`.gitlab-ci.yml`, write each value as a one-line string without a `$VAR`
+reference: the command answers `undetermined` for a form it cannot read. The
+CI variables need a forge login allowed to read them (Maintainer on GitLab);
+without it the command judges on the other two sources, and prints the inputs
+it used on stderr.
 
 ### Per-provider URL regex defaults
 
@@ -636,10 +723,10 @@ shim variable — `bin/setup --profile site|infra`, or `auto` from
 
 GitLab: project CI/CD variables override the root shim's `variables:` block,
 so the preset takes effect on the next job without editing the shim. GitHub: a
-repo Variable only reaches a job when the workflow maps it in `env:` — the
-preset variables are mapped, but `BOUCLE_PROFILE` is not, so the determination
-comment prints the exact `gh variable set` commands (fail-open, documented
-deviation).
+repo Variable only reaches a job when the workflow maps it in `env:` — every
+preset variable is mapped. The write is best effort (the token may lack the
+variables scope), so the determination comment also prints the exact
+`gh variable set` commands.
 
 **What is NOT applied automatically.** The variables cannot neutralize the
 engine's inherited `default:` (`boucle-agents` image + its ~200-line
@@ -708,6 +795,8 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_DEPLOY_MODE` | `self` | Deploy mode: `self` (boucle runs `BOUCLE_DEPLOY_CMD`) or `external` (consumer's own CI/CD deploys). A repo that publishes nothing MUST use `external` — see [Non-static-site consumers](#non-static-site-consumers). |
 | `BOUCLE_DEPLOY_INLINE` | `false` | **GitLab only.** `true` builds inside the `deploy` job and excludes `build-site`, removing the `$BOUCLE_BUILD_OUTPUT` artifact upload/download (the slow part on slow runners). Ignored with `BOUCLE_DEPLOY_PROVIDER=gitlab-pages` — the `pages` job needs `build-site`'s artifact. See [Inline deploy](#inline-deploy-gitlab-only). |
 | `BOUCLE_REVIEW_MODE` | `preview` | Review mode: `preview` (tests deployed preview), `diff` (reviews PR diff + check suites), or `screenshot` (builds locally, captures screenshots of impacted pages, reviewer grades via vision-model descriptions guided by acceptance criteria). **Auto-fallback:** `preview` mode auto-activates `screenshot` when the deploy provider has no per-branch preview (`github-pages`, `gitlab-pages`) — the worker captures screenshots locally instead of overwriting production, and the reviewer grades from those screenshots. A screenshot failure degrades to `diff` review. |
+| `BOUCLE_FRONT_PATHS` | *(empty)* | Space-separated globs of paths whose change **proves** a front impact, whatever `BOUCLE_NONFRONT_PATHS` and the built-in defaults say. Declare the paths a default gets wrong for your site (`docs/**` on a documentation site, the scripts your build runs). `**` restores a preview for every change. See [Front-impact gate](#front-impact-gate-boucle_front_paths-boucle_nonfront_paths). |
+| `BOUCLE_NONFRONT_PATHS` | *(empty)* | Space-separated globs of paths that never touch the front, added to the built-in defaults: your own non-site code (`scripts/**`, `supabase/**`…). A path in neither list is undetermined and keeps its preview. See [Front-impact gate](#front-impact-gate-boucle_front_paths-boucle_nonfront_paths). |
 | `BOUCLE_DEPLOY_PROVIDER` | *(empty)* | Deploy provider profile: `gitlab-pages` (declarative, token-less — leave `BOUCLE_DEPLOY_CMD` empty, live URL = `$CI_PAGES_URL`) or `github-pages` (declarative, token-less — worker pushes `$BOUCLE_BUILD_OUTPUT` to `gh-pages`, live URL = `https://<owner>.github.io/<repo>/`). Empty = deploy via `BOUCLE_DEPLOY_CMD`. |
 | `BOUCLE_DEPLOY_CMD` | `npx wrangler pages deploy ...` | Deploy command (self mode). |
 | `BOUCLE_DEPLOY_URL_REGEX` | `https://[a-z0-9.-]+\.pages\.dev` | Regex to extract URL from deploy output. |
@@ -753,6 +842,8 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_RELATED_MIN_SCORE` | `0.25` | Minimum similarity score. Raise it when unrelated issues are injected, lower it when related ones are missed. A non-numeric value falls back to the default. |
 | `BOUCLE_INTAKE_MAX_PAGES` | `20` | Upper bound on the pages of 100 jobs the GitLab intake count reads. Past it the summary reports lower bounds (`complete=0`). |
 | `BOUCLE_MAX_ITERATIONS` | `5` | Max worker re-runs per issue before escalation. |
+| `BOUCLE_MAX_DIFF_LINES` | `0` | Mechanical diff-size limit (#345): max changed lines (additions + deletions) allowed on a worker branch before deploy/MR/review. `0` = disabled (no git/forge call, behaviour strictly unchanged). Over the limit the reviewer is NOT invoked: a machine note is posted and the issue is routed back to triage to split the spec (branch commits preserved). A per-issue human reply `limit: <n>` or `limit: off` overrides it. See §Diff-size limit. |
+| `BOUCLE_MAX_DIFF_EXCLUDE` | lockfiles + generated | Comma-separated globs excluded from the diff-size count (matched against the relative path or basename). Empty = `package-lock.json,yarn.lock,pnpm-lock.yaml,*.min.js,*.lock`; `none`/`off` = exclude nothing. See §Diff-size limit. |
 | `BOUCLE_STALENESS_THRESHOLD` | `2400` | Seconds before a stuck issue is re-triggered (must exceed max job timeout, 30 min). |
 | `BOUCLE_SCHEDULES_ENABLED` | `false` | Opt-in: create issues from `.boucle/schedules/*.md` when their cron is due. |
 | `BOUCLE_AUTOMERGE_ENABLED` | `false` | Bot-PR auto-merge master switch: merge dependency-bot PRs (patch/minor) + security bumps at ANY version + `chore(boucle):` sync MRs, once their checks are green. Opt-in. See §Bot-PR auto-merge. |
@@ -2297,6 +2388,80 @@ A second gate at worker startup (iter 2+) runs `git merge-tree --write-tree
 prediction drift (a file the marker missed that actually conflicts). Deferred
 until MR 1's residual conflict rate justifies it; the existing conflict-retry
 budget (`BOUCLE_CONFLICT_RETRIES`) backstops drift until then.
+
+## Diff-size limit
+
+A large MR gets rubber-stamped rather than reviewed. `BOUCLE_MAX_DIFF_LINES`
+is the deterministic oracle: the worker stage counts the changed lines of the
+branch it is about to hand to review, and an oversized branch never reaches
+the reviewer agent.
+
+```mermaid
+flowchart LR
+  W[Worker commits + pushes branch] --> G{"BOUCLE_MAX_DIFF_LINES > 0?"}
+  G -- no --> R[Deploy, MR, reviewer as today]
+  G -- yes --> C["Count changed lines<br/>git diff --numstat base...HEAD"]
+  C --> X["Drop excluded paths<br/>BOUCLE_MAX_DIFF_EXCLUDE"]
+  X --> L{"Human override<br/>limit: n / off?"}
+  L -- lifted or within limit --> R
+  L -- over limit --> N["Post machine note<br/>count, limit, per-file breakdown"]
+  N --> T["Label boucle:triage + chain triage"]
+  T --> Q{"A human limit: note is newer<br/>than the overflow note?"}
+  Q -- yes --> W2[Re-queue the worker<br/>gate applies the override]
+  Q -- no --> S["Triage answers NEEDS-SPLIT<br/>2-4 Size S/M sub-issues"]
+  S --> B[Branch and commits preserved]
+```
+
+### How it works
+
+- **Where it runs:** in the worker stage, immediately after the branch is
+  pushed and before deploy/MR/review. With the default `0` the gate makes no
+  git or forge call at all.
+- **Count:** `git diff --no-renames --numstat <base>...<head>` (three-dot =
+  the merge-base view of the MR). Additions + deletions are summed. Binary
+  files count `0` lines. Renames are not detected: a moved file counts as
+  its old lines deleted + its new lines added, each path matched against the
+  excludes.
+- **Exclusions:** `BOUCLE_MAX_DIFF_EXCLUDE` is a comma-separated glob list;
+  each glob matches the full relative path or the basename (`*.lock` excludes
+  `sub/dir/yarn.lock`). Unset or empty uses the default
+  `package-lock.json,yarn.lock,pnpm-lock.yaml,*.min.js,*.lock`; `none` or
+  `off` excludes nothing.
+- **Overflow:** posts one machine note on the issue carrying the count, the
+  limit, the top files and the full per-file breakdown
+  (`<!-- boucle:diff-size v=1 status=overflow lines=N limit=N -->`), then
+  labels `boucle:triage` and chains triage. The reviewer is **not** invoked
+  and no MR is opened on the first iteration; the branch and its commits are
+  preserved on the forge. Triage reads the overflow note in its Prior
+  discussion and **MUST** answer `NEEDS-SPLIT`, partitioning the spec into
+  Size S/M sub-issues — splitting, not shrinking, because a worker told to
+  shrink a diff deletes tests first. An MR an earlier iteration opened stays
+  open on the preserved branch and is never auto-closed; closing it is
+  housekeeping (the `boucle:split` parent is terminal for the MR-close
+  route), not a rejection that re-queues the worker.
+- **Human override:** a human comment whose **first line** is `limit: <n>` or
+  `limit: off` raises or lifts the limit for that issue (agent notes carrying
+  `<!-- boucle:agent -->` are ignored; the newest matching human note wins).
+  An override can only raise or lift an enabled global limit — it never
+  enables the feature when `BOUCLE_MAX_DIFF_LINES=0`. `limit: 0` behaves like
+  `limit: off`. The worker gate applies an override written before it runs;
+  an override written **after** an overflow note makes the next triage run
+  re-queue the worker instead of splitting the spec (no agent runs on that
+  pass) — the author's size decision always wins over the automatic split.
+- **Inspect without running the loop:** `bin/diff-size <base> <head>` prints
+  the total then one `<lines>\t<path>` line per file, sorted by size
+  descending. Exit `2` = usage error, `1` = git failure.
+- **Fail-open:** a git diff failure or a malformed `BOUCLE_MAX_DIFF_LINES`
+  disables the check with a warning; infrastructure never blocks the loop.
+  A failure to post the overflow note fails the job loudly — never a silent
+  reroute.
+
+### Interactive harnesses
+
+The same rule applies to an interactive harness's MR: before opening the MR
+with the limit enabled, run `bin/diff-size origin/<default-branch> HEAD` and
+split the issue rather than shipping an oversized MR (see
+[AGENTS.md](AGENTS.md) §Interactive workflow).
 
 ## Recurring-theme detection
 

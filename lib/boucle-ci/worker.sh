@@ -45,6 +45,73 @@ spec_criteria_block() {
   printf '%s\n' "$out"
 }
 
+# ── Front-impact gate (#386) ──────────────────────────────────────────────
+# A preview is published only when the change may touch the front. The
+# verdict comes from boucle_front_impact (lib/boucle.sh): a rule over the
+# changed paths, never a judgment. It is computed once per run, right after
+# the rebase (worker_front_impact_gate), and read through the two predicates
+# below — the deploy, the freshness marker, the screenshots and the MR
+# description all follow the same answer. Only `none` skips the preview;
+# `yes`, `undetermined` and an unset verdict keep it, so a failure of the
+# gate can never remove a preview.
+
+# worker_deploys_preview — return 0 when this run must deploy a preview.
+worker_deploys_preview() {
+  boucle_worker_should_deploy || return 1
+  [ "${BOUCLE_FRONT_IMPACT:-yes}" != none ]
+}
+
+# worker_captures_screenshots — return 0 when this run must capture
+# screenshots of the built site.
+worker_captures_screenshots() {
+  boucle_is_screenshot_review_effective || return 1
+  [ "${BOUCLE_FRONT_IMPACT:-yes}" != none ]
+}
+
+# worker_front_impact_gate — compute the verdict once and log it. Sets
+# BOUCLE_FRONT_IMPACT, BOUCLE_FRONT_IMPACT_REASON and
+# BOUCLE_FRONT_IMPACT_FILES (see boucle_front_impact).
+worker_front_impact_gate() {
+  local skipped="the preview deploy and the screenshots are kept"
+  boucle_front_impact || true
+  [ "${BOUCLE_FRONT_IMPACT:-undetermined}" = none ] && skipped="no preview deploy and no screenshot"
+  echo "[boucle] front-impact: ${BOUCLE_FRONT_IMPACT:-undetermined} — ${BOUCLE_FRONT_IMPACT_REASON:-not evaluated}; ${skipped}"
+}
+
+# worker_set_preview_line <preview_url> <screenshot_urls>
+#   Set preview_line, the preview slot of the MR description, from what
+#   this run published: the deployed preview, else the embedded
+#   screenshots, else — when the change has no front impact — the line
+#   saying so, else the declarative Pages site URL or the diff-review
+#   notice. Must run in the caller's shell (it sets the variable).
+worker_set_preview_line() {
+  local preview_url="$1" screenshot_urls="$2"
+  if [ -n "$preview_url" ]; then
+    preview_line="Preview: $preview_url"
+  elif [ -n "$screenshot_urls" ]; then
+    # Screenshot review mode: screenshots were captured and uploaded.
+    # Embed them directly in the MR description so the human and the
+    # reviewer see them inline.
+    preview_line="### Screenshots (screenshot review mode)
+
+${screenshot_urls}"
+  elif [ "${BOUCLE_FRONT_IMPACT:-}" = none ]; then
+    # The change has no front impact: say why there is nothing to look at.
+    preview_line=$(boucle_front_impact_preview_line)
+  elif [ -n "${boucle_site_url:-}" ]; then
+    # Declarative forge Pages (GitLab CE or GitHub Pages): no per-branch
+    # preview — display the real site URL so the MR does not look like a
+    # broken duplicate.
+    preview_line="Site (${BOUCLE_DEPLOY_PROVIDER:-pages}): $boucle_site_url — no per-branch preview; reviewed via diff"
+  else
+    # Diff-review mode (no deploy command — e.g. GitLab Pages): state it
+    # plainly so the MR does not look like a broken duplicate (a blank
+    # Preview: line reads as an unfinished deploy to a human scanning
+    # the MR list).
+    preview_line="Diff review (no preview deploy — BOUCLE_DEPLOY_CMD empty)"
+  fi
+}
+
 boucle_ci_worker() {
   set +o pipefail
   export BOUCLE_ISSUE="${BOUCLE_ISSUE:?BOUCLE_ISSUE must be set}"
@@ -625,6 +692,11 @@ EOF
     boucle_worker_rebase_conflict "🔄 Master advanced since this branch was created, causing a rebase conflict. Re-running the worker on fresh $BOUCLE_DEFAULT_BRANCH (iteration {ITER})."
   fi
 
+  # ── Front-impact gate ────────────────────────────────────────────
+  # After the rebase (the diff against the default branch is final) and
+  # before the build (the build dirties the tree).
+  worker_front_impact_gate
+
   # ── Build gate (#53): fail fast on build errors, feed back to next iter ──
   # BOUCLE_BUILD_CMD is empty for projects without a build → skip entirely.
   if [ -n "${BOUCLE_BUILD_CMD:-}" ]; then
@@ -694,7 +766,7 @@ issue instead of churning code."
     # deploy follows (the marker + deploy need it); clean it only when no
     # deploy is planned, so it does not dirty the tree on non-deploy runs.
     rm -f ".boucle-state/$BOUCLE_ISSUE/build-feedback.md" 2> /dev/null || true
-    if ! boucle_worker_should_deploy && ! boucle_is_screenshot_review_effective; then
+    if ! worker_deploys_preview && ! worker_captures_screenshots; then
       [ -n "${BOUCLE_BUILD_OUTPUT:-}" ] && [ -d "$BOUCLE_BUILD_OUTPUT" ] && rm -rf "$BOUCLE_BUILD_OUTPUT" 2> /dev/null || true
     fi
   else
@@ -708,7 +780,7 @@ issue instead of churning code."
   BOUCLE_BUILD_OUTPUT="${BOUCLE_BUILD_OUTPUT:-public}"
   local head_sha marker_html marker_txt
   head_sha=$(git rev-parse HEAD)
-  if boucle_worker_should_deploy; then
+  if worker_deploys_preview; then
     marker_html="<!-- boucle:commit sha=${head_sha} -->"
     marker_txt="boucle:commit sha=${head_sha}"
     if [ -f "$BOUCLE_BUILD_OUTPUT/index.html" ]; then
@@ -755,11 +827,27 @@ issue instead of churning code."
   # ── Push branch ──────────────────────────────────────────────────
   git push --force origin "$BRANCH"
 
+  # ── Diff-size limit (#345) ───────────────────────────────────────
+  # Mechanical size gate, after the commits are pushed (branch preserved
+  # either way) and before deploy/MR/review. With the default
+  # BOUCLE_MAX_DIFF_LINES=0 this is a no-op (no git/forge call). On
+  # overflow the gate posts the machine note, labels boucle:triage and
+  # chains triage to split the spec; the reviewer is NOT chained.
+  local diff_size_rc=0
+  boucle_diff_size_gate "origin/$BOUCLE_DEFAULT_BRANCH" "HEAD" "$ITERATION" || diff_size_rc=$?
+  if [ "$diff_size_rc" -eq 1 ]; then
+    echo "[boucle] Diff-size overflow — issue #$BOUCLE_ISSUE routed back to triage; stopping before deploy/review. Commits preserved on $BRANCH."
+    return 0
+  elif [ "$diff_size_rc" -ne 0 ]; then
+    echo "FAIL: diff-size gate could not post its overflow note — stopping (never a silent reroute)." >&2
+    exit 1
+  fi
+
   # ── Deploy (gated by deploy/review mode) ─────────────────────────
   local deploy_log deploy_rc preview_url
   preview_url=""
 
-  if boucle_worker_should_deploy; then
+  if worker_deploys_preview; then
     # GitHub Actions does not pass BOUCLE_DEPLOY_PROJECT (cf. GitLab
     # .gitlab-ci.yml:49 which exports it empty); the deploy command
     # references it, so default it here or the eval subshell dies on an
@@ -813,7 +901,7 @@ issue instead of churning code."
   # Fail-open: a screenshot failure degrades to diff review, never blocks
   # the loop.
   local screenshot_urls=""
-  if boucle_is_screenshot_review_effective && [ -d "$BOUCLE_BUILD_OUTPUT" ]; then
+  if worker_captures_screenshots && [ -d "$BOUCLE_BUILD_OUTPUT" ]; then
     echo "[boucle] Screenshot review mode — capturing impacted pages..."
     local server_pid server_port server_ready
     server_port=8099
@@ -966,27 +1054,7 @@ issue instead of churning code."
   fi
 
   local preview_line=""
-  if [ -n "$preview_url" ]; then
-    preview_line="Preview: $preview_url"
-  elif [ -n "$screenshot_urls" ]; then
-    # Screenshot review mode: screenshots were captured and uploaded.
-    # Embed them directly in the MR description so the human and the
-    # reviewer see them inline.
-    preview_line="### Screenshots (screenshot review mode)
-
-${screenshot_urls}"
-  elif [ -n "${boucle_site_url:-}" ]; then
-    # Declarative forge Pages (GitLab CE or GitHub Pages): no per-branch
-    # preview — display the real site URL so the MR does not look like a
-    # broken duplicate.
-    preview_line="Site (${BOUCLE_DEPLOY_PROVIDER:-pages}): $boucle_site_url — no per-branch preview; reviewed via diff"
-  else
-    # Diff-review mode (no deploy command — e.g. GitLab Pages): state it
-    # plainly so the MR does not look like a broken duplicate (a blank
-    # Preview: line reads as an unfinished deploy to a human scanning
-    # the MR list).
-    preview_line="Diff review (no preview deploy — BOUCLE_DEPLOY_CMD empty)"
-  fi
+  worker_set_preview_line "$preview_url" "$screenshot_urls"
   # Cost breakdown (#35): empty until an agent run reported usage, so the
   # description is unchanged on providers that report none. Only added on
   # runs that ship code — lesson #24 keeps no-changes runs from clobbering

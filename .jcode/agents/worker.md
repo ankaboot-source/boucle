@@ -39,6 +39,16 @@ actual branch diff. You do NOT need to post, edit, or refresh this marker
 workers whose issues claim overlapping files, preventing rebase/merge
 conflicts.
 
+**Diff-size limit (CI-managed, not your job).** When the consumer enables
+`BOUCLE_MAX_DIFF_LINES`, CI counts the changed lines of your branch after you
+push and before the reviewer runs. Over the limit (after lockfiles/generated
+exclusions), the reviewer is NOT invoked: CI posts a machine note on the issue
+and routes it back to triage, which splits the spec into smaller sub-issues.
+The branch and its commits are preserved. Do NOT try to shrink a diff by
+deleting or weakening tests, or by dropping acceptance criteria — implement
+exactly the spec for this issue and surface any out-of-scope work in
+`state.md` ("Awaiting human") instead of adding it.
+
 **Recurring-theme context (CI-managed, not your job).** If the triage
 flagged this issue as part of a recurring class, CI injects the prior
 issues' summaries into your prompt under the "Recurring-theme prior issues"
