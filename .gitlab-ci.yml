@@ -430,7 +430,7 @@ default:
       # Install or upgrade: the shell executor caches $HOME/.local/bin across
       # runs, so a pinned old version would otherwise never update. Reinstall
       # when the cached version differs from GLAB_VER (cheap, ~3MB tarball).
-      GLAB_VER="1.118.0"
+      GLAB_VER="1.141.0"
       _GLAB_INSTALLED="$(glab version 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
       if [ -z "$_GLAB_INSTALLED" ] || [ "$_GLAB_INSTALLED" != "$GLAB_VER" ]; then
         echo "Installing glab v${GLAB_VER} (was: ${_GLAB_INSTALLED:-MISSING})..."
@@ -456,7 +456,7 @@ default:
       # tar — every job of a consumer warned "gzip: stdin: not in gzip
       # format". The magic check rejects the page, the retries ride out
       # transient 504s, and the fail-open contract is unchanged.
-      GH_VER="2.89.0"
+      GH_VER="2.108.0"
       _GH_INSTALLED="$(gh --version 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
       if [ -z "$_GH_INSTALLED" ] || [ "$_GH_INSTALLED" != "$GH_VER" ]; then
         echo "Installing gh v${GH_VER} (was: ${_GH_INSTALLED:-MISSING})..."
@@ -611,7 +611,7 @@ default:
       # is present at all: the agent has nothing to run.
       case "$CI_JOB_NAME" in
         triage|worker|reviewer|e2e|retro)
-          JCODE_VER="${JCODE_VERSION:-v0.84.0}"
+          JCODE_VER="${JCODE_VERSION:-v1.12.0}"
           if ! command -v jcode &>/dev/null || ! jcode --version 2>/dev/null | grep -q "$JCODE_VER"; then
             echo "Installing jcode coding agent (standalone binary, $JCODE_VER)..."
             mkdir -p "$HOME/.local/bin"

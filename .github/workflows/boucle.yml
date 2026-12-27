@@ -446,7 +446,7 @@ jobs:
           apt-get update -qq && apt-get install -y -qq curl jq git
           npm install -g glab 2>/dev/null || true
           # Install jcode coding agent (standalone Rust binary)
-          JCODE_VER="${JCODE_VERSION:-v0.84.0}"
+          JCODE_VER="${JCODE_VERSION:-v1.12.0}"
           if ! command -v jcode &>/dev/null || ! jcode --version 2>/dev/null | grep -q "$JCODE_VER"; then
             echo "Installing jcode coding agent (standalone binary, $JCODE_VER)..."
             mkdir -p "$HOME/.local/bin"
@@ -553,7 +553,7 @@ jobs:
           apt-get update -qq && apt-get install -y -qq curl jq git
           npm install -g glab 2>/dev/null || true
           # Install jcode coding agent (standalone Rust binary)
-          JCODE_VER="${JCODE_VERSION:-v0.84.0}"
+          JCODE_VER="${JCODE_VERSION:-v1.12.0}"
           if ! command -v jcode &>/dev/null || ! jcode --version 2>/dev/null | grep -q "$JCODE_VER"; then
             echo "Installing jcode coding agent (standalone binary, $JCODE_VER)..."
             mkdir -p "$HOME/.local/bin"
@@ -687,7 +687,7 @@ jobs:
           apt-get update -qq && apt-get install -y -qq curl jq git
           npm install -g glab 2>/dev/null || true
           # Install jcode coding agent (standalone Rust binary)
-          JCODE_VER="${JCODE_VERSION:-v0.84.0}"
+          JCODE_VER="${JCODE_VERSION:-v1.12.0}"
           if ! command -v jcode &>/dev/null || ! jcode --version 2>/dev/null | grep -q "$JCODE_VER"; then
             echo "Installing jcode coding agent (standalone binary, $JCODE_VER)..."
             mkdir -p "$HOME/.local/bin"
@@ -815,7 +815,7 @@ jobs:
           apt-get update -qq && apt-get install -y -qq curl jq git
           npm install -g glab 2>/dev/null || true
           # Install jcode coding agent (standalone Rust binary)
-          JCODE_VER="${JCODE_VERSION:-v0.84.0}"
+          JCODE_VER="${JCODE_VERSION:-v1.12.0}"
           if ! command -v jcode &>/dev/null || ! jcode --version 2>/dev/null | grep -q "$JCODE_VER"; then
             echo "Installing jcode coding agent (standalone binary, $JCODE_VER)..."
             mkdir -p "$HOME/.local/bin"
@@ -917,7 +917,7 @@ jobs:
           apt-get update -qq && apt-get install -y -qq curl jq git
           npm install -g glab 2>/dev/null || true
           # Install jcode coding agent (standalone Rust binary)
-          JCODE_VER="${JCODE_VERSION:-v0.84.0}"
+          JCODE_VER="${JCODE_VERSION:-v1.12.0}"
           if ! command -v jcode &>/dev/null || ! jcode --version 2>/dev/null | grep -q "$JCODE_VER"; then
             echo "Installing jcode coding agent (standalone binary, $JCODE_VER)..."
             mkdir -p "$HOME/.local/bin"
@@ -1042,7 +1042,7 @@ jobs:
           apt-get update -qq && apt-get install -y -qq curl jq git
           npm install -g glab 2>/dev/null || true
           # Install jcode coding agent (standalone Rust binary)
-          JCODE_VER="${JCODE_VERSION:-v0.84.0}"
+          JCODE_VER="${JCODE_VERSION:-v1.12.0}"
           if ! command -v jcode &>/dev/null || ! jcode --version 2>/dev/null | grep -q "$JCODE_VER"; then
             echo "Installing jcode coding agent (standalone binary, $JCODE_VER)..."
             mkdir -p "$HOME/.local/bin"
@@ -1126,7 +1126,7 @@ jobs:
           apt-get update -qq && apt-get install -y -qq curl jq git
           npm install -g glab 2>/dev/null || true
           # Install jcode coding agent (standalone Rust binary)
-          JCODE_VER="${JCODE_VERSION:-v0.84.0}"
+          JCODE_VER="${JCODE_VERSION:-v1.12.0}"
           if ! command -v jcode &>/dev/null || ! jcode --version 2>/dev/null | grep -q "$JCODE_VER"; then
             echo "Installing jcode coding agent (standalone binary, $JCODE_VER)..."
             mkdir -p "$HOME/.local/bin"
@@ -1310,7 +1310,7 @@ jobs:
           apt-get update -qq && apt-get install -y -qq curl jq git
           npm install -g glab 2>/dev/null || true
           # Install jcode coding agent (standalone Rust binary)
-          JCODE_VER="${JCODE_VERSION:-v0.84.0}"
+          JCODE_VER="${JCODE_VERSION:-v1.12.0}"
           if ! command -v jcode &>/dev/null || ! jcode --version 2>/dev/null | grep -q "$JCODE_VER"; then
             echo "Installing jcode coding agent (standalone binary, $JCODE_VER)..."
             mkdir -p "$HOME/.local/bin"
@@ -1498,7 +1498,7 @@ jobs:
           apt-get update -qq && apt-get install -y -qq curl jq git
           npm install -g glab 2>/dev/null || true
           # Install jcode coding agent (standalone Rust binary)
-          JCODE_VER="${JCODE_VERSION:-v0.84.0}"
+          JCODE_VER="${JCODE_VERSION:-v1.12.0}"
           if ! command -v jcode &>/dev/null || ! jcode --version 2>/dev/null | grep -q "$JCODE_VER"; then
             echo "Installing jcode coding agent (standalone binary, $JCODE_VER)..."
             mkdir -p "$HOME/.local/bin"
@@ -1592,7 +1592,7 @@ jobs:
           apt-get update -qq && apt-get install -y -qq curl jq git
           npm install -g glab 2>/dev/null || true
           # Install jcode coding agent (standalone Rust binary)
-          JCODE_VER="${JCODE_VERSION:-v0.84.0}"
+          JCODE_VER="${JCODE_VERSION:-v1.12.0}"
           if ! command -v jcode &>/dev/null || ! jcode --version 2>/dev/null | grep -q "$JCODE_VER"; then
             echo "Installing jcode coding agent (standalone binary, $JCODE_VER)..."
             mkdir -p "$HOME/.local/bin"
