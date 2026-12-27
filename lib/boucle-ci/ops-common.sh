@@ -222,7 +222,7 @@ ops_ssh_user() {
 
 # The ONE privileged command of the observe identity. Its sudoers line,
 # printed by bin/setup --profile ops, is
-#   <observe user> ALL=(root) NOPASSWD: /usr/bin/docker ps --format "{{json .}}"
+#   <observe user> ALL=(root) NOPASSWD: /usr/bin/docker ps --format {{json .}}
 # The collector runs that exact argument vector, never a variant, so the
 # sudoers rule is neither broader nor stale.
 ops_docker_ps_cmd() {
