@@ -319,16 +319,16 @@ PROFILE_APP_EOF
           echo "[boucle:profile] detected infra with an auto/absent profile — posting determination"
           PROFILE_EVIDENCE_MD=$(boucle_profile_evidence_md "$PROFILE_EVIDENCE")
           PROFILE_MSG=$(boucle_profile_det_body "$PROFILE_EVIDENCE_MD")
-          # GitHub fail-open (documented deviation): the workflow maps the
-          # preset variables but NOT BOUCLE_PROFILE itself, so a repo-variable
-          # write for it alone is inert. Print the exact commands instead.
+          # GitHub: the preset is written as repo Variables, best effort — the
+          # token may lack the variables scope. Print the exact commands as a
+          # fallback.
           if [ "${BOUCLE_FORGE:-}" = "github" ]; then
             PROFILE_MSG="${PROFILE_MSG}
 
 ### GitHub: make the profile explicit
 
-The workflow maps the preset variables, but \`BOUCLE_PROFILE\` is not mapped
-in its \`env:\` block. After confirming, run:
+Boucle writes these repository variables on confirmation. If its token cannot
+write variables, run:
 
 \`\`\`bash
 gh variable set BOUCLE_PROFILE --body infra
@@ -411,6 +411,33 @@ gh variable set BOUCLE_UPDATE_DISABLE --body true
   # not an array — jq 'length' on an object returns its key count (1),
   # which would falsely trip the idempotency guard. We therefore validate
   # that the response is a JSON ARRAY and return [] otherwise.
+  # ── Diff-size overflow answered by the author (#345) ─────────────
+  # The worker stage routed an oversized branch back here with a machine
+  # note (the reviewer never ran). When a HUMAN `limit: <n>` / `limit: off`
+  # note is NEWER than that overflow note, the author raised or lifted the
+  # limit: the branch stays as is, so do NOT spend a triage run splitting
+  # the spec — re-queue the worker, whose gate re-reads the override and
+  # lets the branch through to review. Without such a note the agent runs
+  # and MUST answer NEEDS-SPLIT (see .jcode/agents/triage.md). Fail-open:
+  # an unreadable note thread takes the normal triage path.
+  if boucle_diff_size_lifted "$(forge_issue_notes "$IID" 2> /dev/null || echo '[]')"; then
+    # One completed worker+reviewer cycle = one reviewer verdict on the
+    # MR (the dispatch amend convention). No MR means the overflow hit the
+    # very first push: the next run is iteration 2.
+    local lift_iter=2 lift_mr lift_verdicts
+    lift_mr=$(forge_mr_lookup_by_branch "boucle/$IID" "opened" 2> /dev/null || echo "")
+    if [ -n "$lift_mr" ]; then
+      lift_verdicts=$(forge_mr_notes "$lift_mr" | jq '[.[] | select(.body | contains("boucle:verdict"))] | length' 2> /dev/null || echo 0)
+      case "$lift_verdicts" in '' | *[!0-9]*) lift_verdicts=0 ;; esac
+      lift_iter=$((lift_verdicts + 1))
+    fi
+    echo "[boucle] diff-size: the author raised or lifted the limit after the overflow on #$IID — skipping the split, re-queueing the worker (iteration $lift_iter)."
+    boucle_health_outcome "$IID" "triage" "diff-size-lifted" "override newer than the overflow note" || true
+    set_boucle_label "$IID" "boucle:todo" "boucle::status::bot"
+    chain_to_role "$IID" "worker" "BOUCLE_ITERATION=$lift_iter"
+    exit 0
+  fi
+
   # Download attachments uploaded to the issue (capped per BOUCLE_IMAGE_*_BYTES).
   # Makes them available to the triage agent via BOUCLE_ISSUE_ATTACHMENTS.
   "$BOUCLE_HOME/bin/fetch-issue-attachments" || echo "[boucle] WARN: attachment fetch failed — continuing without attachments"

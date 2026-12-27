@@ -363,14 +363,25 @@ HTML
   # The preview block runs for all dispositions now. A chain_to_role call
   # inside it would wrongly trigger a worker run for NEEDS-INFO issues (which
   # must pause for the author). The only legitimate chain_to_role calls are
-  # in the READY non-gated path, before the case/esac.
+  # in the READY non-gated path, before the case/esac — plus the diff-size
+  # lift re-queue (#345), which sits even earlier: the author lifted the
+  # limit after an overflow, so the worker resumes without a split.
   run grep -n 'chain_to_role "\$IID" "worker"' lib/boucle-ci/triage.sh
   assert_success
-  # Exactly two occurrences (both in the READY non-gated path, before esac).
+  # Exactly three occurrences, and each BEFORE the main case/esac: none can
+  # live in the preview block, which starts after that esac.
   count=$(echo "$output" | grep -c 'chain_to_role')
-  [ "$count" -eq 2 ] || {
-    echo "expected 2 chain_to_role calls (READY non-gated path), found $count:"
+  [ "$count" -eq 3 ] || {
+    echo "expected 3 chain_to_role calls (READY non-gated x2 + diff-size lift), found $count:"
     echo "$output"
     false
   }
+  esac_line=$(grep -n '^  esac$' lib/boucle-ci/triage.sh | head -1 | cut -d: -f1)
+  while IFS= read -r hit; do
+    line=${hit%%:*}
+    [ "$line" -lt "$esac_line" ] || {
+      echo "chain_to_role at line $line is at/after the main esac (line $esac_line): $hit"
+      false
+    }
+  done <<< "$output"
 }

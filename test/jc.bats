@@ -240,6 +240,26 @@ extract_agent_resolution() { # $1 = outfile, $2 = engine dir, $3 = end regex
   rm -f "$TMPF"
 }
 
+@test "build_prompt: a review the worker skipped for no front impact is a diff review, even in screenshot mode" {
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=7; BOUCLE_FORGE=gitlab; BOUCLE_REVIEW_MODE=screenshot; BOUCLE_FRONT_IMPACT_NONE=1; source '$TMPF'; build_prompt reviewer"
+  assert_success
+  assert_output --partial "NO preview URL is available (diff review mode)"
+  refute_output --partial "SCREENSHOT review mode"
+  rm -f "$TMPF"
+}
+
+@test "build_prompt: screenshot mode without the no-front-impact flag stays a screenshot review" {
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=7; BOUCLE_FORGE=gitlab; BOUCLE_REVIEW_MODE=screenshot; source '$TMPF'; build_prompt reviewer"
+  assert_success
+  assert_output --partial "SCREENSHOT review mode"
+  refute_output --partial "NO preview URL is available"
+  rm -f "$TMPF"
+}
+
 @test "build_prompt: reviewer prompt requires verifying each human amendment is addressed" {
   TMPF=$(mktemp)
   extract_prompt_funcs "$TMPF"
@@ -685,14 +705,15 @@ extract_budget_funcs() {
   # Simulate an agent log that contains a glab issue note call.
   LOG=$(mktemp)
   echo "> triage · minimax-m3
-glab issue note 27 --repo up/consumer-test --message \"$(cat <<'EOF'
+glab issue note 27 --repo up/consumer-test --message \"$(
+    cat << 'EOF'
 <!-- boucle:triage v=1 -->
 ## TL;DR
 test
 ## Disposition
 READY
 EOF
-)\"" > "$LOG"
+  )\"" > "$LOG"
   # The guard greps for glab issue note / glab api POST / boucle:triage marker.
   # This log has both → not a silent failure.
   run grep -qiE 'glab (issue note|api .* -X POST|api .*/notes)' "$LOG"
@@ -707,7 +728,7 @@ EOF
   # usage banner), no glab call, no boucle:triage marker. The guard must
   # detect this. Equivalent to the jcode-header case the old test covered.
   LOG=$(mktemp)
-  cat > "$LOG" <<'EOF'
+  cat > "$LOG" << 'EOF'
 Usage: jcode [OPTIONS] <COMMAND>
 Run a single prompt against the configured model provider.
 
@@ -891,7 +912,6 @@ EOF
   assert_output --partial 'FALLBACK_REASON=""'
 }
 
-
 # bin/jc no longer mutates a jcode config to remove MCP (lesson #3:
 # MCP is disabled via JCODE_RUN_MCP=0 env in CI). Instead, bin/jc
 # generates a jcode config.toml on the runner from BOUCLE_LLM_BASE_URL +
@@ -1036,7 +1056,7 @@ EOF
   TMPF=$(mktemp)
   extract_func ensure_jcode_config "$TMPF"
   WORKDIR=$(mktemp -d)
-  cat > "$WORKDIR/config.toml" <<'EOF'
+  cat > "$WORKDIR/config.toml" << 'EOF'
 [provider]
 default_provider = "legacy"
 
@@ -1076,7 +1096,7 @@ EOF
   # Use a temporary agent file so we control the default.
   AGENT_DIR=$(mktemp -d)/.jcode/agents
   mkdir -p "$AGENT_DIR"
-  cat > "$AGENT_DIR/triage.md" <<'EOF'
+  cat > "$AGENT_DIR/triage.md" << 'EOF'
 ---
 model: ollama-cloud/glm-5.3-flash
 temperature: 0.3
@@ -1103,7 +1123,7 @@ EOF
 @test "model override: absent BOUCLE_MODEL_TRIAGE keeps default model" {
   AGENT_DIR=$(mktemp -d)/.jcode/agents
   mkdir -p "$AGENT_DIR"
-  cat > "$AGENT_DIR/triage.md" <<'EOF'
+  cat > "$AGENT_DIR/triage.md" << 'EOF'
 ---
 model: ollama-cloud/glm-5.3-flash
 temperature: 0.3
@@ -1132,7 +1152,7 @@ EOF
 @test "model override: BOUCLE_MODEL_WORKER overrides default worker model" {
   AGENT_DIR=$(mktemp -d)/.jcode/agents
   mkdir -p "$AGENT_DIR"
-  cat > "$AGENT_DIR/worker.md" <<'EOF'
+  cat > "$AGENT_DIR/worker.md" << 'EOF'
 ---
 model: ollama-cloud/deepseek-v4.1-flash
 ---
@@ -1164,7 +1184,7 @@ EOF
 @test "reasoning effort: frontmatter value extracted" {
   AGENT_DIR=$(mktemp -d)/.jcode/agents
   mkdir -p "$AGENT_DIR"
-  cat > "$AGENT_DIR/worker.md" <<'EOF'
+  cat > "$AGENT_DIR/worker.md" << 'EOF'
 ---
 model: ollama-cloud/deepseek-v4.1-flash
 reasoning_effort: max
@@ -1191,7 +1211,7 @@ EOF
 @test "reasoning effort: absent frontmatter key leaves empty (jcode default)" {
   AGENT_DIR=$(mktemp -d)/.jcode/agents
   mkdir -p "$AGENT_DIR"
-  cat > "$AGENT_DIR/triage.md" <<'EOF'
+  cat > "$AGENT_DIR/triage.md" << 'EOF'
 ---
 model: ollama-cloud/glm-5.3-flash
 temperature: 0.5
@@ -1218,7 +1238,7 @@ EOF
 @test "reasoning effort: exported as JCODE_OPENAI_REASONING_EFFORT" {
   AGENT_DIR=$(mktemp -d)/.jcode/agents
   mkdir -p "$AGENT_DIR"
-  cat > "$AGENT_DIR/worker.md" <<'EOF'
+  cat > "$AGENT_DIR/worker.md" << 'EOF'
 ---
 model: ollama-cloud/deepseek-v4.1-flash
 reasoning_effort: max
@@ -1265,7 +1285,10 @@ EOF
     [[ -n "$effort_line" ]]
     case "$effort_line" in
       none | minimal | low | medium | high | xhigh | max | off) ;;
-      *) echo "agent $agent declares an effort outside jcode's ladder: $effort_line"; false ;;
+      *)
+        echo "agent $agent declares an effort outside jcode's ladder: $effort_line"
+        false
+        ;;
     esac
     if [[ "$model_line" != *"deepseek"* ]]; then
       [[ "$effort_line" != "max" ]] || {
@@ -1345,7 +1368,8 @@ extract_scrub() {
 }
 
 @test "scrub: the LLM API key value never survives in the log" {
-  TMPF=$(mktemp); LOG=$(mktemp)
+  TMPF=$(mktemp)
+  LOG=$(mktemp)
   extract_scrub "$TMPF"
   printf 'calling provider with key supersecretvalue123 now\n' > "$LOG"
   run bash -c "BOUCLE_LLM_API_KEY=supersecretvalue123 SCRUBBED_CF_TOKEN='' bash -c \"source '$TMPF'; scrub_agent_log '$LOG'\"; cat '$LOG'"
@@ -1356,7 +1380,8 @@ extract_scrub() {
 }
 
 @test "scrub: forge token shapes are redacted whatever their source" {
-  TMPF=$(mktemp); LOG=$(mktemp)
+  TMPF=$(mktemp)
+  LOG=$(mktemp)
   extract_scrub "$TMPF"
   printf 'glpat-AbCdEf1234567890 ghp_ZZZZ1111YYYY2222 sk-abc123DEF456ghi\n' > "$LOG"
   run bash -c "SCRUBBED_CF_TOKEN='' bash -c \"source '$TMPF'; scrub_agent_log '$LOG'\"; cat '$LOG'"
@@ -1370,7 +1395,8 @@ extract_scrub() {
 @test "scrub: the upstream token value never survives in the log" {
   # BOUCLE_UPSTREAM_TOKEN is a second GitHub PAT; the retro passes it to
   # bin/retro-post and a failed git push can echo the remote config.
-  TMPF=$(mktemp); LOG=$(mktemp)
+  TMPF=$(mktemp)
+  LOG=$(mktemp)
   extract_scrub "$TMPF"
   printf 'posting upstream with upstreamsecretvalue456 now\n' > "$LOG"
   run bash -c "BOUCLE_UPSTREAM_TOKEN=upstreamsecretvalue456 SCRUBBED_CF_TOKEN='' bash -c \"source '$TMPF'; scrub_agent_log '$LOG'\"; cat '$LOG'"
@@ -1383,7 +1409,8 @@ extract_scrub() {
 @test "scrub: fine-grained PATs and Basic-auth headers are redacted" {
   # github_pat_<...> is NOT matched by gh[pousr]_, and the T2 clone persists
   # its push credential as an Authorization: Basic base64 extraheader.
-  TMPF=$(mktemp); LOG=$(mktemp)
+  TMPF=$(mktemp)
+  LOG=$(mktemp)
   extract_scrub "$TMPF"
   printf 'token=github_pat_11ABCDEFG0abcdefghijklmnopqrstuvwxyz0123456789ABCDEF\nAuthorization: Basic eC1hY2Nlc3MtdG9rZW46Z2hwX3NlY3JldA==\n' > "$LOG"
   run bash -c "SCRUBBED_CF_TOKEN='' bash -c \"source '$TMPF'; scrub_agent_log '$LOG'\"; cat '$LOG'"
@@ -1397,7 +1424,8 @@ extract_scrub() {
 
 @test "scrub: ordinary github_* words are not mistaken for PATs" {
   # The shape rule is anchored on github_pat_, not github_.
-  TMPF=$(mktemp); LOG=$(mktemp)
+  TMPF=$(mktemp)
+  LOG=$(mktemp)
   extract_scrub "$TMPF"
   printf 'the github_repository context and a github_actions workflow\n' > "$LOG"
   run bash -c "SCRUBBED_CF_TOKEN='' bash -c \"source '$TMPF'; scrub_agent_log '$LOG'\"; cat '$LOG'"
@@ -1409,7 +1437,8 @@ extract_scrub() {
 @test "scrub: a key containing regex metacharacters is still redacted" {
   # Literal replacement, not regex — a key like 'a+b.c*d' must not be
   # treated as a pattern, or it silently fails to match itself.
-  TMPF=$(mktemp); LOG=$(mktemp)
+  TMPF=$(mktemp)
+  LOG=$(mktemp)
   extract_scrub "$TMPF"
   printf 'key=a+b.c*d[ef]g here\n' > "$LOG"
   run bash -c "BOUCLE_LLM_API_KEY='a+b.c*d[ef]g' SCRUBBED_CF_TOKEN='' bash -c \"source '$TMPF'; scrub_agent_log '$LOG'\"; cat '$LOG'"
@@ -1419,7 +1448,8 @@ extract_scrub() {
 }
 
 @test "scrub: ordinary agent output is left intact" {
-  TMPF=$(mktemp); LOG=$(mktemp)
+  TMPF=$(mktemp)
+  LOG=$(mktemp)
   extract_scrub "$TMPF"
   printf 'wrote src/pages/index.astro and ran npm run build\n' > "$LOG"
   run bash -c "BOUCLE_LLM_API_KEY=supersecretvalue123 SCRUBBED_CF_TOKEN='' bash -c \"source '$TMPF'; scrub_agent_log '$LOG'\"; cat '$LOG'"
@@ -1429,7 +1459,8 @@ extract_scrub() {
 }
 
 @test "scrub: a short secret value is not redacted (would shred the log)" {
-  TMPF=$(mktemp); LOG=$(mktemp)
+  TMPF=$(mktemp)
+  LOG=$(mktemp)
   extract_scrub "$TMPF"
   printf 'the build is ok and the value is ok\n' > "$LOG"
   run bash -c "BOUCLE_LLM_API_KEY=ok SCRUBBED_CF_TOKEN='' bash -c \"source '$TMPF'; scrub_agent_log '$LOG'\"; cat '$LOG'"
@@ -1527,7 +1558,7 @@ VERDICT: FAIL
   # while the human amendment on the SAME account passes through intact.
   TMPF=$(mktemp)
   extract_anchor "$TMPF"
-  run bash -c "BOUCLE_BOT_USERNAME=up-bot; source '$TMPF'; filter_mr_discussion \"\$(cat)\"" <<'EOF'
+  run bash -c "BOUCLE_BOT_USERNAME=up-bot; source '$TMPF'; filter_mr_discussion \"\$(cat)\"" << 'EOF'
 [baderdean — boucle] <!-- boucle:verdict v=1 role=reviewer sha=abc -->
 VERDICT: FAIL
 - [x] Header renders — verified via curl
@@ -1579,28 +1610,32 @@ probe_with_code() {
 }
 
 @test "probe: 429 and 402 are quota exhaustion" {
-  TMPF=$(mktemp); extract_probe "$TMPF"
+  TMPF=$(mktemp)
+  extract_probe "$TMPF"
   [ "$(probe_with_code 429 "$TMPF")" = "quota" ]
   [ "$(probe_with_code 402 "$TMPF")" = "quota" ]
   rm -f "$TMPF"
 }
 
 @test "probe: 5xx is provider-down" {
-  TMPF=$(mktemp); extract_probe "$TMPF"
+  TMPF=$(mktemp)
+  extract_probe "$TMPF"
   [ "$(probe_with_code 500 "$TMPF")" = "down" ]
   [ "$(probe_with_code 503 "$TMPF")" = "down" ]
   rm -f "$TMPF"
 }
 
 @test "probe: 401 and 403 are an auth problem, not a quota one" {
-  TMPF=$(mktemp); extract_probe "$TMPF"
+  TMPF=$(mktemp)
+  extract_probe "$TMPF"
   [ "$(probe_with_code 401 "$TMPF")" = "auth" ]
   [ "$(probe_with_code 403 "$TMPF")" = "auth" ]
   rm -f "$TMPF"
 }
 
 @test "probe: 200 is ok" {
-  TMPF=$(mktemp); extract_probe "$TMPF"
+  TMPF=$(mktemp)
+  extract_probe "$TMPF"
   [ "$(probe_with_code 200 "$TMPF")" = "ok" ]
   rm -f "$TMPF"
 }
@@ -1608,7 +1643,8 @@ probe_with_code() {
 @test "probe: an unreachable endpoint is ok, not down (fail-open)" {
   # A runner with flaky egress must not stop the loop. The probe is an
   # optimisation; it must never become a new failure mode.
-  TMPF=$(mktemp); extract_probe "$TMPF"
+  TMPF=$(mktemp)
+  extract_probe "$TMPF"
   [ "$(probe_with_code 000 "$TMPF")" = "ok" ]
   run bash -c "source '$TMPF'; probe_provider 'http://127.0.0.1:9/v1' 'key123'"
   assert_success
@@ -1617,7 +1653,8 @@ probe_with_code() {
 }
 
 @test "probe: no base URL or no key configured is ok (nothing to probe)" {
-  TMPF=$(mktemp); extract_probe "$TMPF"
+  TMPF=$(mktemp)
+  extract_probe "$TMPF"
   run bash -c "source '$TMPF'; probe_provider '' 'key123'"
   assert_output "ok"
   run bash -c "source '$TMPF'; probe_provider 'https://api.example.com/v1' ''"
@@ -1715,7 +1752,6 @@ probe_with_code() {
   assert_success
 }
 
-
 # ── Evidence pack (build-evidence-pack integration) ──────────────────
 # bin/build-evidence-pack produces .evidence-pack.md (charter docs at the
 # base branch + diff brief). bin/jc loads it (3c) and injects it into the
@@ -1730,7 +1766,7 @@ probe_with_code() {
   TMPF=$(mktemp)
   LOGF=$(mktemp)
   extract_func extract_swarm_spawns "$TMPF"
-  cat > "$LOGF" <<'LOG'
+  cat > "$LOGF" << 'LOG'
 You have the swarm tool available. Use swarm when the task has independent parts.
 I could use swarm here but the task is small.
   swarm(prompt="review the auth module", name="auth")
@@ -1770,7 +1806,7 @@ LOG
 # a consumer that wrote its own lessons lose every engine lesson.
 
 lessons_fixture() {
-  cat > "$1" <<'YAML'
+  cat > "$1" << 'YAML'
 1:
   title: Seed the fixture volume first
   ✅: 'DO: run the seed task before invoking any browser suite.'
@@ -1937,13 +1973,13 @@ YAML
   TMPF=$(mktemp)
   W=$(mktemp -d)
   H=$(mktemp -d)
-  cat > "$H/LESSONS.yml" <<'YAML'
+  cat > "$H/LESSONS.yml" << 'YAML'
 1:
   title: Engine rule about labels
   ✅: 'DO: check the label first.'
   ❌: DO NOT PUT a label that is already present.
 YAML
-  cat > "$W/LESSONS.yml" <<'YAML'
+  cat > "$W/LESSONS.yml" << 'YAML'
 1:
   title: Repo rule about fixtures
   ✅: 'DO: seed the fixture volume first.'
@@ -1967,7 +2003,7 @@ YAML
   TMPF=$(mktemp)
   W=$(mktemp -d)
   H=$(mktemp -d)
-  cat > "$H/LESSONS.yml" <<'YAML'
+  cat > "$H/LESSONS.yml" << 'YAML'
 1:
   title: Engine rule about labels
   ✅: 'DO: check the label first.'
@@ -1984,7 +2020,7 @@ YAML
 @test "build_prompt: one file is never injected twice when both paths resolve to it" {
   TMPF=$(mktemp)
   H=$(mktemp -d)
-  cat > "$H/LESSONS.yml" <<'YAML'
+  cat > "$H/LESSONS.yml" << 'YAML'
 1:
   title: Engine rule about labels
   ✅: 'DO: check the label first.'
@@ -2003,7 +2039,7 @@ YAML
   TMPF=$(mktemp)
   W=$(mktemp -d)
   H=$(mktemp -d)
-  cat > "$H/LESSONS.yml" <<'YAML'
+  cat > "$H/LESSONS.yml" << 'YAML'
 1:
   title: Post before refining
   ✅: 'DO: post first.'
@@ -2116,4 +2152,23 @@ PICKED"
   run bash -c "awk '/^AGENT_FILE=\"\"/,/^done/' bin/jc | grep -n 'agents/' | cut -d: -f1,2 | paste -sd' ' -"
   assert_success
   [[ "$output" =~ ENGINE_DIR.*BOUCLE_HOME.*BOUCLE_WORKSPACE ]]
+}
+
+@test "build_prompt: triage prompt adds a mandatory NEEDS-SPLIT banner on a diff-size overflow note" {
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=42; BOUCLE_ISSUE_BODY='body'; BOUCLE_ISSUE_NOTES='[up-bot] overflow <!-- boucle:diff-size v=1 status=overflow lines=520 limit=400 -->'; source '$TMPF'; build_prompt triage"
+  assert_success
+  assert_output --partial "mandatory NEEDS-SPLIT"
+  assert_output --partial "Disposition MUST be NEEDS-SPLIT"
+  rm -f "$TMPF"
+}
+
+@test "build_prompt: triage prompt omits the overflow banner on ordinary notes" {
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=42; BOUCLE_ISSUE_BODY='body'; BOUCLE_ISSUE_NOTES='[alice] a regular note'; source '$TMPF'; build_prompt triage"
+  assert_success
+  refute_output --partial "mandatory NEEDS-SPLIT"
+  rm -f "$TMPF"
 }
