@@ -183,6 +183,8 @@ flowchart LR
 | `catchup` | trigger `BOUCLE_ROLE=catchup` | — | direct-merge recovery: audit note + chain to post-merge | `lib/boucle-ci/catchup.sh` |
 | `build-site` | push to default branch, unless `BOUCLE_DEPLOY_MODE=external`, no publisher is configured, or `BOUCLE_DEPLOY_INLINE=true` (excluded in inline mode, except for `gitlab-pages`) | — | one build, consumed as an artifact by `deploy` and `pages` | inline |
 | `deploy` | push to default branch, unless `BOUCLE_DEPLOY_MODE=external` or no publisher is configured (one rule list with `build-site` outside its inline guard; `needs: build-site` is optional) | — | build + deploy (Cloudflare Pages / GitLab Pages); in inline mode it builds inside the job | `lib/boucle-ci/deploy.sh` |
+| `ops-apply` | ops profile only: release tag matching `BOUCLE_RELEASE_TAG_PATTERN` (production), push to default branch with a non-empty `staging` group (staging) | `boucle-apply` | agent-free rollout: playbook at the tag's commit, `serial: 1`, strict `ops/known_hosts`; first failing host stops the roll, posts the failing task, escalates `boucle:human` | `lib/boucle-ci/ops-apply.sh` |
+| `ops-observe` | ops profile only: issue pipeline, before triage | `boucle-ops-observe` | agent-free fleet collector over SSH (observe identity): per host OS release, pending security updates, reboot required, failed units, running images; posts the collapsed Fleet snapshot and feeds it to triage/reviewer as evidence | `lib/boucle-ci/ops-collector.sh` |
 | `e2e` | trigger `BOUCLE_ROLE=e2e` | `boucle-issue-$BOUCLE_ISSUE` | verify production URL, SHA-anchored verdict | `lib/boucle-ci/e2e.sh` |
 | `doctor` | schedule (every 10 min) | — | self-healing board sweep | `lib/boucle-ci/doctor.sh` |
 | `pages` | push to default branch, `BOUCLE_DEPLOY_PROVIDER=gitlab-pages` and not `BOUCLE_DEPLOY_MODE=external` (co-excludes with `build-site`) | — | GitLab Pages publish | inline |
@@ -207,9 +209,15 @@ merge-when-pipeline-succeeds (MWPS, lesson #42).
 
 ## 5. Agent runtime (jcode)
 
-`bin/jc` is the harness entrypoint (S3): it wraps jcode, scrubs secrets,
-enforces caps, runs the agent, and asserts side effects. Swapping to another
-coding agent = editing this one file.
+`bin/jc` is the harness entrypoint (S3): it wraps jcode, enforces caps, runs
+the agent, and asserts side effects. Every jcode launch runs under `env -i`
+with an explicit allowlist built by `jc_agent_env` (#202): the LLM keys named
+by the generated config, the forge token, the exported `JCODE_*` runtime
+block, `PATH`/`HOME`/`TMPDIR` and the enumerated non-secret `BOUCLE_*`
+configuration the child and its tool shells read. `BOUCLE_AGENT_ENV` adds
+consumer names (names, never values) and an invalid name refuses the launch.
+Log scrubbing remains a separate guarantee. Swapping to another coding agent
+= editing this one file.
 
 **Invocation** (`bin/jc:1160`):
 

@@ -187,8 +187,9 @@ variables:
   BOUCLE_RETRO_EVERY_DAYS: "2"
   BOUCLE_UPSTREAM_REPO: "ankaboot-source/boucle"
   BOUCLE_RETRO_DRY_RUN: "false"
-  # Disable Chromium visual preview in triage (saves ~120 MiB per triage job).
-  # true = skip preview rendering entirely. false = default (mandatory for UI/UX issues via RENDER_REQUEST).
+  # Disable the Moli visual preview in triage: true = skip the render entirely
+  # (a two-viewport Moli render peaks at ~89 MB RSS total).
+  # false = default (mandatory for UI/UX issues via RENDER_REQUEST).
   BOUCLE_PREVIEW_DISABLE: "false"
   # Provider profile (generic): the name of the [providers.<profile>] section
   # in the jcode config. bin/jc generates ~/.jcode/config.toml at runtime from
@@ -235,7 +236,11 @@ variables:
   # Examples:
   #   pytest:           "pytest -m unit"
   #   make test:        "make test"
-  #   ansible check:    "ansible-playbook --check --diff playbook.yml"
+  #   ansible syntax:   "ansible-playbook --syntax-check playbook.yml"
+  #                     NEVER --check --diff against remote hosts from an
+  #                     agent job: agents hold no host credential; fleets
+  #                     belong to the Ops consumer (ops-apply), see LOOP.md
+  #                     Recipe 2.
   #   no-op:            "true"
   BOUCLE_E2E_COMMAND: ""
   # Max seconds for the e2e command (default 3600 = 1h).
@@ -313,17 +318,17 @@ variables:
 
 # ── Default: the pre-baked agents image (docker/Dockerfile.agents) ───────────
 # The shared runner is a docker executor. The image is node:22-slim plus the
-# toolchain every agent job needs (glab, jcode, chromium, agent-browser,
-# mermaid/jsdom, python3, make/g++, codebase-memory-mcp); the before_script
-# below reinstalls only what a SHELL executor would be missing, since a shell
-# executor ignores `image:` entirely.
+# toolchain every agent job needs (glab, jcode, moli, mermaid/jsdom, python3,
+# make/g++, codebase-memory-mcp); the before_script below reinstalls only what
+# a SHELL executor would be missing, since a shell executor ignores `image:`
+# entirely.
 default:
-  # Pre-baked agent toolchain (glab, jcode, chromium, agent-browser,
-  # mermaid/jsdom, python3, make/g++, jq, git, codebase-memory-mcp) so docker
-  # runners skip the ~60s of downloads in the before_script below. That
+  # Pre-baked agent toolchain (glab, jcode, moli, mermaid/jsdom, python3,
+  # make/g++, jq, git, codebase-memory-mcp) so docker runners skip the ~60s of
+  # downloads in the before_script below. That
   # before_script probes `command -v` before installing anything, so it is a
   # no-op on the image and a partial rescue on a shell executor — partial
-  # because it cannot install the browser and diagram toolchain, which is why
+  # because it cannot install Moli or the diagram toolchain, which is why
   # every job below pins `tags: []`.
   image: docker.io/ankabootops/boucle-agents:latest
   # interruptible: false (GitLab's default, set explicitly) — once a job
@@ -429,7 +434,7 @@ default:
       # Install or upgrade: the shell executor caches $HOME/.local/bin across
       # runs, so a pinned old version would otherwise never update. Reinstall
       # when the cached version differs from GLAB_VER (cheap, ~3MB tarball).
-      GLAB_VER="1.118.0"
+      GLAB_VER="1.141.0"
       _GLAB_INSTALLED="$(glab version 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
       if [ -z "$_GLAB_INSTALLED" ] || [ "$_GLAB_INSTALLED" != "$GLAB_VER" ]; then
         echo "Installing glab v${GLAB_VER} (was: ${_GLAB_INSTALLED:-MISSING})..."
@@ -455,7 +460,7 @@ default:
       # tar — every job of a consumer warned "gzip: stdin: not in gzip
       # format". The magic check rejects the page, the retries ride out
       # transient 504s, and the fail-open contract is unchanged.
-      GH_VER="2.89.0"
+      GH_VER="2.108.0"
       _GH_INSTALLED="$(gh --version 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
       if [ -z "$_GH_INSTALLED" ] || [ "$_GH_INSTALLED" != "$GH_VER" ]; then
         echo "Installing gh v${GH_VER} (was: ${_GH_INSTALLED:-MISSING})..."
@@ -610,7 +615,7 @@ default:
       # is present at all: the agent has nothing to run.
       case "$CI_JOB_NAME" in
         triage|worker|reviewer|e2e|retro)
-          JCODE_VER="${JCODE_VERSION:-v0.84.0}"
+          JCODE_VER="${JCODE_VERSION:-v1.12.0}"
           if ! command -v jcode &>/dev/null || ! jcode --version 2>/dev/null | grep -q "$JCODE_VER"; then
             echo "Installing jcode coding agent (standalone binary, $JCODE_VER)..."
             mkdir -p "$HOME/.local/bin"
@@ -703,8 +708,7 @@ default:
           echo "$1: MISSING — $2"
         fi
       }
-      _probe chromium       "bin/render-preview (triage preview, worker screenshots)"
-      _probe agent-browser  "bin/render-preview (triage preview, worker screenshots)"
+      _probe moli           "bin/render-preview (triage preview, worker screenshots), bin/nav-assert (functional parcours)"
       _probe python3        "worker screenshot server, bin/check-lessons"
       _probe make           "npm ci native modules (node-gyp), make check"
       _probe git            "every forge operation"
@@ -778,6 +782,11 @@ check:
   # busy data runner never blocks the quality gate. The job is lightweight.
   tags: []
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     # Skip on webhook/trigger pipelines (the autonomous loop) and schedules.
@@ -873,6 +882,11 @@ dispatch:
   # Concurrent no-op dispatches are safe: they exit in ~2s, and
   # auto_cancel_pending_pipelines cancels the queued ones before they start.
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     # Only run dispatch on webhook triggers (no BOUCLE_ROLE set).
@@ -922,14 +936,63 @@ dispatch:
     paths:
       - .boucle-issue
 
+# ── Ops observe: agent-free fleet collector (#204) ──────────────────────
+# Runs on the dedicated ops runner with the observe identity (environment
+# `ops-observe`). NEVER invokes bin/jc: it holds a host credential that no
+# agent job may see. It collects the default-branch inventory over SSH,
+# uploads ops-snapshot.{json,md}, posts/updates the collapsed Fleet snapshot
+# note and, in an e2e role pipeline, runs the collection + `ops_smoke` checks
+# and hands its exit code to the shared command-mode e2e verdict path.
+# The `needs: []` is deliberate: the collector is a DAG root (it must not wait
+# for stage gates) and it runs BEFORE triage/reviewer consume its artifact.
+ops-observe:
+  stage: triage
+  # The contract's dedicated runner: no ubuntu-latest / shared-runner fallback.
+  # bin/setup --profile ops refuses an install without BOUCLE_OPS_RUNS_ON, so
+  # this tag is always set on an ops consumer.
+  tags: [$BOUCLE_OPS_RUNS_ON]
+  resource_group: boucle-ops-observe
+  # The environment is where BOUCLE_OPS_SSH_KEY lives (scoped `ops-observe`).
+  environment:
+    name: ops-observe
+  needs: []
+  rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins.
+    - if: $CI_COMMIT_TAG
+      when: never
+    - if: $BOUCLE_ENABLED != "true"
+      when: never
+    - if: $BOUCLE_PROFILE != "ops"
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "triage"
+    - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "reviewer"
+    - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "e2e"
+  variables:
+    BOUCLE_OPS_TARGET: observe
+  script:
+    - |
+      : "${BOUCLE_OPS_RUNS_ON:?BOUCLE_OPS_RUNS_ON is required by the ops-observe job (see bin/setup --profile ops)}"
+      case "${BOUCLE_ROLE:-}" in
+        e2e) boucle-ci ops-observe --e2e ;;
+        *) boucle-ci ops-observe ;;
+      esac
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - ops-snapshot.json
+      - ops-snapshot.md
+  timeout: 10m
+
 # ── Triage ──────────────────────────────────────────────────────────────
 triage:
   stage: triage
   # Pin to docker runners (`tags: []` = runners with NO tags). Without it the
   # job is eligible for ANY runner, including a TAGGED SHELL EXECUTOR — and a
   # shell executor ignores `image:` entirely, so none of the agents image is
-  # there. The before_script reinstalls glab/jcode/node, but NOT chromium,
-  # agent-browser, mermaid/jsdom or python3: those exist only in the image.
+  # there. The before_script reinstalls glab/jcode/node, but NOT moli,
+  # mermaid/jsdom or python3: those exist only in the image.
   # This job needs them (LESSONS.yml #74 — same failure, fixed on `worker`
   # only at the time).
   tags: []
@@ -954,10 +1017,21 @@ triage:
   needs:
     - job: dispatch
       optional: true
+    # Fleet snapshot produced by the agent-free collector (#204). Optional so
+    # non-ops installs (where ops-observe is excluded) keep a valid DAG; the
+    # artifact is downloaded into the workspace for the read-only prompt hook.
+    - job: ops-observe
+      optional: true
+      artifacts: true
   # A triage role pipeline only. The bare-trigger rule that used to include
   # triage in every webhook pipeline is gone: such a pipeline now holds
   # dispatch alone.
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "triage"
@@ -995,6 +1069,11 @@ worker:
     - job: dispatch
       optional: true
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "worker"
@@ -1024,7 +1103,17 @@ reviewer:
   needs:
     - job: dispatch
       optional: true
+    # Fleet snapshot from the agent-free collector (#204), same optional edge
+    # as triage: absent on non-ops installs, downloaded on an ops consumer.
+    - job: ops-observe
+      optional: true
+      artifacts: true
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "reviewer"
@@ -1059,6 +1148,11 @@ merger:
     - job: dispatch
       optional: true
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "merger"
@@ -1082,6 +1176,11 @@ automerge:
     - job: dispatch
       optional: true
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "automerge"
@@ -1104,6 +1203,11 @@ post-merge:
     - job: dispatch
       optional: true
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "post-merge"
@@ -1140,6 +1244,11 @@ catchup:
     - job: dispatch
       optional: true
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "catchup"
@@ -1173,6 +1282,11 @@ deploy:
   variables:
     npm_config_cache: .npm
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     # External deploy mode: the consumer's own CI ships the site. boucle
@@ -1230,6 +1344,11 @@ e2e:
     - job: dispatch
       optional: true
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "e2e"
@@ -1253,6 +1372,11 @@ cmd-log:
     - job: dispatch
       optional: true
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "cmd-log"
@@ -1268,6 +1392,11 @@ cmd-status:
     - job: dispatch
       optional: true
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "cmd-status"
@@ -1283,6 +1412,11 @@ cmd-help:
     - job: dispatch
       optional: true
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "cmd-help"
@@ -1328,6 +1462,11 @@ doctor:
   # `resource_group: boucle-doctor` still serialises consecutive doctor runs.
   needs: []
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     # Strict mode (opt-in, #373): with BOUCLE_DOCTOR_STRICT_SCHEDULE=true the
@@ -1372,6 +1511,11 @@ retro:
     - job: dispatch
       optional: true
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "retro"
@@ -1401,6 +1545,11 @@ build-site:
   stage: deploy
   tags: []
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     # Nothing consumes this artifact when boucle is not the one deploying.
@@ -1440,6 +1589,11 @@ pages:
   stage: deploy
   tags: []
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     # pages needs build-site (non-optional). In external mode build-site is
@@ -1458,3 +1612,46 @@ pages:
     paths:
       - public
   pages: true
+
+# ── ops-apply: agent-free fleet rollout (#205) ─────────────────────────────
+# Release tag → production; push to the default branch → staging when that
+# inventory group is non-empty (an empty group is a deliberate no-op). This
+# job holds no agent toolchain and never invokes bin/jc: the host credential
+# is materialised only for the ansible-playbook process and wiped on exit.
+# It is a DAG root and its own resource group, so a rollout neither waits on
+# nor blocks the loop's merge serialization.
+ops-apply:
+  stage: deploy
+  # The credential-holding runner. No fallback: an empty variable expands to
+  # an empty tag, which matches no runner — the job MUST NOT silently land on
+  # an arbitrary shared runner.
+  tags:
+    - $BOUCLE_OPS_RUNS_ON
+  # Never the loop's boucle-merge lane: a rollout must not serialize merges.
+  resource_group: boucle-apply
+  needs: []
+  environment:
+    name: "ops-apply-$BOUCLE_OPS_TARGET"
+  variables:
+    # The production path proves HEAD is the pushed tag's commit; a shallow
+    # clone has no tags and cannot answer `git describe --tags --exact-match`.
+    GIT_DEPTH: "0"
+  rules:
+    # A tag push that is not in the literal release family never applies.
+    - if: $CI_COMMIT_TAG && $CI_COMMIT_TAG !~ /^v/
+      when: never
+    - if: $BOUCLE_ENABLED != "true"
+      when: never
+    - if: $BOUCLE_PROFILE != "ops"
+      when: never
+    - if: $CI_COMMIT_TAG
+      variables:
+        BOUCLE_OPS_TARGET: "production"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
+      variables:
+        BOUCLE_OPS_TARGET: "staging"
+    # Nothing else (schedule, webhook-trigger, MR) may start this job.
+    - when: never
+  script:
+    - boucle-ci ops-apply
+  timeout: 60m
