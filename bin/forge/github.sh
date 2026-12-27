@@ -230,6 +230,48 @@ forge_issue_list_all() {
   _gh_api "/repos/$BOUCLE_PROJECT_ID/issues?state=$state&per_page=100" || echo "[]"
 }
 
+# forge_issue_list_closed_recent: up to 100 recently closed issues,
+# newest-created first, pull requests excluded (contract:
+# bin/forge/common.sh). Call gh api directly, one page at a time: _gh_api
+# passes --paginate, which would fetch every page and cannot stop at the
+# window. At most three pages; stop when 100 issues are gathered or a page
+# returns fewer than 100 raw entries. A failure on page 1 prints [] and
+# returns non-zero; a failure on page 2 or 3 keeps what was gathered and
+# returns 0.
+forge_issue_list_closed_recent() {
+  local page raw merged collected="[]"
+  for page in 1 2 3; do
+    raw=$(GH_TOKEN="${BOUCLE_TOKEN:-}" gh api \
+      "/repos/${BOUCLE_PROJECT_ID:-}/issues?state=closed&per_page=100&page=${page}&sort=created&direction=desc" 2> /dev/null) || raw=""
+    # An API failure, an empty answer and a non-array answer all end up here
+    # with an empty $merged.
+    merged=$(printf '%s\n%s\n' "$collected" "$raw" | jq -c -s '
+      if length == 2 and (.[1] | type) == "array" then
+        .[0] + [.[1][] | select(type == "object") | select(has("pull_request") | not) | {
+          iid: .number,
+          title: (.title // ""),
+          description: (.body // ""),
+          state: (.state // ""),
+          labels: (.labels // []),
+          closed_at: (.closed_at // null)
+        }] | .[0:100]
+      else empty end' 2> /dev/null) || merged=""
+    if [ -z "$merged" ]; then
+      if [ "$page" -eq 1 ]; then
+        echo "[]"
+        return 1
+      fi
+      break
+    fi
+    collected="$merged"
+    if printf '%s\n%s\n' "$collected" "$raw" \
+      | jq -e -s '(.[0] | length) >= 100 or (.[1] | length) < 100' > /dev/null 2>&1; then
+      break
+    fi
+  done
+  printf '%s\n' "$collected"
+}
+
 forge_issue_count_by_label() {
   local label_csv="$1" state="$2"
   local data

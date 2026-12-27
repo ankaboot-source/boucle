@@ -478,6 +478,20 @@ gh variable set BOUCLE_UPDATE_DISABLE --body true
     echo "[boucle] INFO: no prior notes for issue #$IID (first triage run)."
   fi
 
+  # Related past issues (#385): CI selects them deterministically before
+  # the agent runs, so the spec can build on prior decisions without the
+  # agent spending steps on a forge scan. Fail-open: the script exits 0 on
+  # any forge failure (when only the closed-issue list cannot be read, it
+  # still prints the cited issues), and its stderr is kept: the warnings
+  # belong in the job log.
+  # The selection also writes .boucle-state/<iid>/related-injected
+  # (source=… refs=…) for measurement.
+  export BOUCLE_RELATED_ISSUES
+  BOUCLE_RELATED_ISSUES=$("$BOUCLE_HOME/bin/related-issues" "$IID" --state "$BOUCLE_WORKSPACE/.boucle-state/$IID/related-injected" || true)
+  if [ -z "$BOUCLE_RELATED_ISSUES" ]; then
+    echo "[boucle] INFO: no related past issues for issue #$IID."
+  fi
+
   # ── Ops fleet snapshot evidence (#204) ──────────────────────────────────
   # The agent-free ops-observe job collects the fleet over SSH, writes
   # ops-snapshot.md and uploads it as an artifact; CI downloads it into the

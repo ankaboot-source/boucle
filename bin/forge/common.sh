@@ -488,6 +488,19 @@ forge_reaction_canonical() {
 # forge_issue_list_all [state]
 #   List all issues, no label filter. Same return format.
 #
+# forge_issue_list_closed_recent
+#   List recently closed issues, pull requests excluded, newest-created
+#   first, at most 100. Returns one JSON array on stdout; each entry MUST
+#   contain: .iid, .title, .description, .state, .labels (as the forge
+#   gives them), .closed_at. On failure prints [] AND returns
+#   non-zero, so a caller can tell an outage from a project with no closed
+#   issues (precedent: forge_mr_count_merged_since).
+#   (GitLab: one request to /projects/:id/issues with state=closed,
+#   order_by=created_at, sort=desc, per_page=100; GitHub: up to three pages
+#   of /repos/:owner/:repo/issues, filtering out entries carrying a
+#   pull_request key, .iid from .number and .description from .body. A
+#   failure after page 1 keeps the issues gathered so far and returns 0.)
+#
 # forge_issue_count_by_label <label_csv> <state>
 #   Count issues matching label(s) and state. Returns integer on stdout.
 #   Delegates to forge_issue_list_by_label + jq 'length'.

@@ -71,6 +71,7 @@ shaped the design.
   `limit: <n>` or `limit: off` overrides the limit for that issue. See
   [LOOP.md](LOOP.md) §Diff-size limit.
 - **Bot-PR auto-merge** — opt-in (`BOUCLE_AUTOMERGE_ENABLED=true`; default off): the doctor sweep merges dependency-bot PRs (dependabot, renovate) once their checks are green — patch/minor bumps, github-actions major bumps (encapsulated CLI tooling), security bumps at any version, and `chore(boucle):` engine-sync MRs. Fail-closed policy; code-lib majors and worker MRs stay human-gated (LESSONS #85). See [LOOP.md](LOOP.md) §Bot-PR auto-merge.
+- **Specs that remember** — before triage, `bin/related-issues` selects past issues without a model (the cited ones, then the closest closed ones) and injects a short digest of each: the validated spec's summary and the human exchange. The new spec cites and respects those decisions; the agent can look up another issue on demand. On by default (`BOUCLE_RELATED_ENABLED`), fail-open. See [LOOP.md](LOOP.md) §Related past issues.
 
 ## 3. Target audience
 

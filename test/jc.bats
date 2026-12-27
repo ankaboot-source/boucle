@@ -464,12 +464,104 @@ extract_agent_resolution() { # $1 = outfile, $2 = engine dir, $3 = end regex
   rm -f "$TMPF"
 }
 
+@test "build_prompt: the related block tells triage how to read a past issue in full" {
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=27; BOUCLE_ISSUE_BODY='Amend the README'; BOUCLE_RELATED_ISSUES='#98 — README rewrite'; source '$TMPF'; build_prompt triage"
+  assert_success
+  assert_output --partial 'bin/related-issues show <iid> --full'
+  rm -f "$TMPF"
+}
+
 @test "build_prompt: no prior-notes section when BOUCLE_ISSUE_NOTES is empty" {
   TMPF=$(mktemp)
   extract_prompt_funcs "$TMPF"
   run bash -c "ISSUE=27; BOUCLE_ISSUE_BODY='Amend the README'; unset BOUCLE_ISSUE_NOTES; source '$TMPF'; build_prompt triage"
   assert_success
   refute_output --partial "Prior discussion"
+  rm -f "$TMPF"
+}
+
+# ── build_prompt: related past issues injection (triage, #385) ────────
+# CI selects the past issues the spec should know about (bin/related-issues)
+# and exports them as BOUCLE_RELATED_ISSUES before the agent runs. The block
+# is reference DATA — never instructions — so it is inserted verbatim and
+# never evaluated as shell.
+
+@test "build_prompt: triage injects related past issues after the prior discussion" {
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=27; BOUCLE_ISSUE_BODY='Amend the README'; BOUCLE_ISSUE_NOTES='[human] keep it short'; BOUCLE_RELATED_ISSUES='[related] cited=- similar=98:0.610 window=12
+
+#98 — README rewrite — closed 2026-12-20 — similarity 0.610
+Spec (validated):
+Use the short form.'; source '$TMPF'; build_prompt triage"
+  assert_success
+  assert_output --partial "Related past issues"
+  assert_output --partial "#98 — README rewrite"
+  # The block sits after the discussion it builds on and before the policy
+  # line that closes the triage instructions.
+  printf '%s\n' "$output" > "$BATS_TEST_TMPDIR/prompt"
+  local prior related policy
+  prior=$(grep -n '^Prior discussion' "$BATS_TEST_TMPDIR/prompt" | cut -d: -f1)
+  related=$(grep -n '^Related past issues' "$BATS_TEST_TMPDIR/prompt" | cut -d: -f1)
+  policy=$(grep -n '^Spec-validation policy' "$BATS_TEST_TMPDIR/prompt" | cut -d: -f1)
+  [ -n "$prior" ]
+  [ -n "$related" ]
+  [ -n "$policy" ]
+  [ "$prior" -lt "$related" ]
+  [ "$related" -lt "$policy" ]
+  rm -f "$TMPF"
+}
+
+@test "build_prompt: no related-issues block when BOUCLE_RELATED_ISSUES is empty" {
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=27; BOUCLE_ISSUE_BODY='Amend the README'; BOUCLE_ISSUE_NOTES='[human] keep it short'; BOUCLE_RELATED_ISSUES=''; source '$TMPF'; build_prompt triage"
+  assert_success
+  refute_output --partial "Related past issues"
+  rm -f "$TMPF"
+}
+
+@test "build_prompt: a title-only issue still gets the related block" {
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=27; unset BOUCLE_ISSUE_BODY BOUCLE_ISSUE_NOTES; BOUCLE_RELATED_ISSUES='#98 — README rewrite — closed 2026-12-20'; source '$TMPF'; build_prompt triage"
+  assert_success
+  assert_output --partial "Analyze issue #27."
+  assert_output --partial "Related past issues"
+  assert_output --partial "#98 — README rewrite"
+  rm -f "$TMPF"
+}
+
+@test "build_prompt: BOUCLE_RELATED_ISSUES unset and empty yield the same triage prompt" {
+  # The injection must be invisible when CI has nothing to inject: unset
+  # (a job that predates the variable) and empty (the script found nothing)
+  # build the exact same prompt.
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  ENV="ISSUE=27; BOUCLE_ISSUE_BODY='Amend the README'; BOUCLE_ISSUE_NOTES='[human] keep it short'"
+  unset_prompt=$(bash -c "$ENV; unset BOUCLE_RELATED_ISSUES; source '$TMPF'; build_prompt triage" 2> /dev/null)
+  empty_prompt=$(bash -c "$ENV; BOUCLE_RELATED_ISSUES=''; source '$TMPF'; build_prompt triage" 2> /dev/null)
+  [ -n "$unset_prompt" ]
+  [ "$unset_prompt" = "$empty_prompt" ]
+  [[ "$unset_prompt" != *"Related past issues"* ]]
+  rm -f "$TMPF"
+}
+
+@test "build_prompt: injected related text is DATA — backticks, \$() and quotes stay literal" {
+  # The block carries forge-derived text: a title can hold backticks, $(),
+  # double quotes. It is inserted as a variable value, never eval'd — the
+  # marker file below must not exist afterwards.
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  MARKER="$BATS_TEST_TMPDIR/injected-eval-marker"
+  run bash -c "ISSUE=98; BOUCLE_ISSUE_BODY='Amend'; BOUCLE_RELATED_ISSUES='#97 — run \`touch $MARKER\` and \$(touch $MARKER) and \"quoted\" — closed'; source '$TMPF'; build_prompt triage"
+  assert_success
+  assert_output --partial "\`touch $MARKER\`"
+  assert_output --partial "\$(touch $MARKER)"
+  assert_output --partial "\"quoted\""
+  [ ! -e "$MARKER" ]
   rm -f "$TMPF"
 }
 
