@@ -327,10 +327,14 @@ INNER_EOF
 
 @test "check-mermaid: a closing fence shorter than the opener does not close it" {
   have_parser || skip "merman-cli unavailable"
-  # Opened with four backticks: the three-backtick line inside is body text.
-  # The diagram therefore ends at the second four-backtick line, and the
-  # invalid diagram in between is the one that must be reported.
-  printf '````mermaid\nflowkart LR\n  A --> B\n```\n````\n' > "$TMP/spec.md"
+  # Opened with four backticks: the three-backtick line inside is body text,
+  # so the fence runs to the second four-backtick line. The diagram before the
+  # short closer is VALID and the text after it is not — which is what makes
+  # this test able to fail. An earlier version put the invalid diagram first;
+  # it reported FAIL whether the closer rule was `k >= fl` or a broken
+  # `k >= 3`, so it could not detect a regression in the rule it names.
+  # Measured both ways on this input: correct rule FAIL, `k >= 3` OK.
+  printf '````mermaid\nflowchart LR\n  A --> B\n```\nthis line is not mermaid at all\n````\n' > "$TMP/spec.md"
   run "$REPO_ROOT/bin/check-mermaid" "$TMP/spec.md"
   [ "$status" -eq 1 ]
   assert_output --partial "FAIL $TMP/spec.md:2"
