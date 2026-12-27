@@ -261,6 +261,42 @@ forge_member_list() {
   ' 2> /dev/null || true
 }
 
+# ── Welcome-issue lookup (onboarding dedup, #410) ─────────────────────────
+
+# forge_onboard_issue_lookup [login] — the IID of the welcome issue already
+# created for <login> (ANY state), or of any welcome issue when no login is
+# given; prints nothing when there is none. Exits non-zero when the search
+# itself failed, so the sweep can fail CLOSED instead of mailing a duplicate.
+# Contract in bin/forge/common.sh.
+#
+# Deliberately the ISSUE LIST, not the search API: the search index lags a
+# freshly created issue by up to a minute, so a sweep running right after the
+# previous one would read "none" and mail the member again — the exact
+# duplicate this lookup exists to prevent. The newest page (100, newest
+# first) always carries a welcome issue created by this feature; `gh api`
+# without --paginate keeps it to one bounded request.
+forge_onboard_issue_lookup() {
+  local login="${1:-}" resp rc=0 iid b64 desc
+  [ -n "${BOUCLE_PROJECT_ID:-}" ] || return 1
+  resp=$(GH_TOKEN="${BOUCLE_TOKEN:-}" gh api \
+    "/repos/$BOUCLE_PROJECT_ID/issues?state=all&sort=created&direction=desc&per_page=100" 2> /dev/null) || rc=$?
+  if [ "$rc" -ne 0 ] || [ -z "$resp" ]; then
+    return 1
+  fi
+  printf '%s' "$resp" | jq -e 'type == "array"' > /dev/null 2>&1 || return 1
+  while IFS=$'\t' read -r iid b64; do
+    [ -n "$iid" ] || continue
+    desc=$(printf '%s' "$b64" | base64 -d 2> /dev/null || true)
+    if forge_onboard_marker_matches "$desc" "$login"; then
+      printf '%s' "$iid"
+      return 0
+    fi
+  done < <(printf '%s' "$resp" | jq -r \
+    '.[] | select(.pull_request == null)
+     | [(.number // "" | tostring), ((.body // "") | @base64)] | @tsv' 2> /dev/null)
+  return 0
+}
+
 # ── Issue update ──────────────────────────────────────────────────────────
 
 forge_issue_update() {
