@@ -14,7 +14,7 @@
 #
 # Fixed limits: window of 100 recently closed issues; at most 5 issues in the
 # injected block (cited first); a similar issue is kept while its score is
-# >= max(min score, 0.5 x best score); digest capped at 1500 characters.
+# >= max(min score, 0.5 x best score); digest capped at 2000 characters.
 #
 # This file only defines functions when sourced; ri_main runs only when the
 # script is executed directly.
@@ -245,6 +245,224 @@ ri_cited_refs() {
       }
     }
   '
+}
+
+# ri_cap <text> <max_chars> — bound text to max_chars characters.
+#
+# Prints the text unchanged when it is at most max_chars characters long;
+# otherwise prints its first max_chars - 5 characters followed by " […]".
+# Length and slicing are character based (jq), never bytes.
+ri_cap() {
+  local text="${1:-}"
+  local max="${2:?ri_cap: max is required}"
+  printf '%s' "$text" \
+    | jq -Rrs --argjson max "$max" '
+      if length <= $max then .
+      else
+        ([($max - 5), 0] | max) as $n
+        | .[0:$n] + " […]"
+      end
+    '
+}
+
+# ri_digest <issue_json> <notes_json> — the digest body of one past issue.
+#
+# Blocks are printed in this order because the caller caps header + body at
+# 2000 characters and cuts the tail: MR line, spec status + TL;DR, Exchange
+# (the last three human notes, oldest first, with the triage questions they
+# answer), Non-goals. Without a triage spec: MR, Exchange, then Objective
+# (the Objective/Objectif section of the body) or else Original request (the
+# body). Empty blocks are omitted; a spec's status line is kept even without
+# a TL;DR. HTML comments and details/summary lines never reach the output.
+#
+# Every character cap goes through ri_cap; the section extraction is a
+# line-oriented state machine on ^## / ^### headers and details lines.
+ri_digest() {
+  local issue_json="${1:-}"
+  local notes_json="${2:-}"
+  if [ -z "$issue_json" ]; then issue_json='{}'; fi
+  if [ -z "$notes_json" ]; then notes_json='[]'; fi
+
+  local bot_username="${BOUCLE_BOT_USERNAME:-}"
+  local mono_user=false
+  if [ -n "${BOUCLE_MONO_USER:-}" ] && [ "${BOUCLE_MONO_USER}" != "false" ]; then
+    mono_user=true
+  fi
+
+  local plan
+  plan=$(printf '%s\n%s\n' "$issue_json" "$notes_json" \
+    | jq -sc --arg bot "$bot_username" --argjson mono "$mono_user" '
+      def sanitize:
+        gsub("(?s)<!--.*?-->"; "")
+        | split("\n")
+        | map(sub("\r$"; ""))
+        | map(select(test("^[[:space:]]*</?(details|summary)") | not))
+        | join("\n")
+        | sub("^\\s+"; "")
+        | sub("\\s+$"; "");
+
+      def oneline:
+        gsub("\\s+"; " ")
+        | sub("^ "; "")
+        | sub(" $"; "");
+
+      def section($names):
+        (split("\n") | map(sub("\r$"; "")))
+        | reduce .[] as $line (
+            {active: false, out: []};
+            if ($line | test("^###? ")) then
+              ($line | capture("^###? +(?<name>.*)$").name | sub("\\s+$"; "")) as $name
+              | if ($names | index($name)) != null then .active = true else .active = false end
+            elif ($line | test("^[[:space:]]*</?details")) then
+              .active = false
+            elif .active then
+              .out += [$line]
+            else . end
+          )
+        | (.out | join("\n") | sanitize);
+
+      def is_triage: (.body | contains("<!-- boucle:triage v=1"));
+
+      def is_human($bot; $mono):
+        ((.system // false) | not)
+        and ((.body | contains("<!-- boucle:")) | not)
+        and (($bot == "") or $mono or (.username != $bot));
+
+      (.[0] // {}) as $issue
+      | ((
+          (.[1] // [])
+          | if type == "array" then . else [] end
+          | to_entries
+          | map(select((.value | type) == "object")
+              | {
+                  pos: .key,
+                  body: (.value.body // "" | tostring),
+                  username: (.value.author.username // "" | tostring),
+                  system: ((.value.system // false) == true),
+                  created_at: (.value.created_at // "" | tostring)
+                })
+        ) | sort_by([.created_at, (0 - .pos)])
+        | to_entries
+        | map(.value + {chrono: .key})) as $notes
+      | ["boucle:approved", "boucle:todo", "boucle:working", "boucle:review",
+         "boucle:approval", "boucle:merging", "boucle:done"] as $validated_labels
+      | ([ ($issue.labels // [])
+           | if type == "array" then .[] else empty end
+           | if type == "object" then (.name // "") else tostring end ]) as $labels
+      | ($validated_labels | map(. as $v | ($labels | index($v)) != null) | any) as $validated
+      | ($notes | map(select(is_triage)) | .[-1] // null) as $spec
+      | ([ $notes[] | .body
+           | scan("https?://[^\\s]*(?:merge_requests|pull)/[0-9]+") ] | .[0] // "") as $mr
+      | (if $spec == null then "" else ($spec.body | section(["TL;DR"])) end) as $tldr
+      | (if $spec == null then "" else ($spec.body | section(["Non-goals"])) end) as $non_goals
+      | ([ $notes[]
+           | select(is_triage)
+           | . as $t
+           | (($t.body | section(["Questions"])) | oneline) as $q
+           | {
+               chrono: $t.chrono,
+               questions: (if ($q == "" or ($q | test("^(- )?none$"; "i"))) then "" else $q end)
+             }
+         ]) as $triage
+      | ([ $notes[]
+           | select(is_human($bot; $mono))
+           | . as $n
+           | (($n.body | sanitize) | oneline) as $txt
+           | select($txt != "")
+           | { chrono: $n.chrono, user: $n.username, text: $txt }
+         ] | .[-3:]) as $humans
+      | (reduce $humans[] as $h (
+           {items: [], asked: []};
+           ([ $triage[] | select(.chrono < $h.chrono) ] | .[-1]) as $t
+           | (if $t == null then .
+              elif $t.questions == "" then .
+              elif (.asked | index($t.chrono)) != null then .
+              else .items += [{kind: "asked", text: $t.questions}]
+                | .asked += [$t.chrono]
+              end)
+           | .items += [{kind: "note", user: $h.user, text: $h.text}]
+         )) as $exchange
+      | ($issue.description // $issue.body // "" | tostring) as $body
+      | ($body | sanitize) as $body_clean
+      | ($body | section(["Objective", "Objectif"])) as $objective
+      | (if $spec != null then ""
+         elif ($objective | length) > 0 then "Objective"
+         elif ($body_clean | length) > 0 then "Original request"
+         else "" end) as $body_label
+      | (if $body_label == "Objective" then $objective
+         elif $body_label == "Original request" then $body_clean
+         else "" end) as $body_text
+      | {
+          mr: $mr,
+          has_spec: ($spec != null),
+          validated: $validated,
+          tldr: $tldr,
+          non_goals: $non_goals,
+          exchange: $exchange.items,
+          body_label: $body_label,
+          body_text: $body_text
+        }
+    ')
+
+  local -a lines=()
+  local mr
+  mr=$(jq -r '.mr // ""' <<< "$plan")
+  if [ -n "$mr" ]; then
+    lines+=("MR: $mr")
+  fi
+
+  local has_spec
+  has_spec=$(jq -r '.has_spec' <<< "$plan")
+  if [ "$has_spec" = true ]; then
+    local status="not confirmed as validated"
+    if [ "$(jq -r '.validated' <<< "$plan")" = true ]; then
+      status="validated"
+    fi
+    local spec_block="Spec ($status):"
+    local tldr
+    tldr=$(jq -r '.tldr // ""' <<< "$plan")
+    if [ -n "$tldr" ]; then
+      spec_block+=$'\n'"$(ri_cap "$tldr" 400)"
+    fi
+    lines+=("$spec_block")
+  fi
+
+  local count i kind user text
+  count=$(jq -r '.exchange | length' <<< "$plan")
+  if [ "$count" -gt 0 ]; then
+    lines+=("Exchange:")
+    i=0
+    while [ "$i" -lt "$count" ]; do
+      kind=$(jq -r ".exchange[$i].kind // \"\"" <<< "$plan")
+      text=$(jq -r ".exchange[$i].text // \"\"" <<< "$plan")
+      if [ "$kind" = "asked" ]; then
+        lines+=("[triage asked] $(ri_cap "$text" 200)")
+      else
+        user=$(jq -r ".exchange[$i].user // \"\"" <<< "$plan")
+        lines+=("[$user] $(ri_cap "$text" 250)")
+      fi
+      i=$((i + 1))
+    done
+  fi
+
+  if [ "$has_spec" = true ]; then
+    local non_goals
+    non_goals=$(jq -r '.non_goals // ""' <<< "$plan")
+    if [ -n "$non_goals" ]; then
+      lines+=("Non-goals:"$'\n'"$(ri_cap "$non_goals" 350)")
+    fi
+  else
+    local body_label body_text
+    body_label=$(jq -r '.body_label // ""' <<< "$plan")
+    body_text=$(jq -r '.body_text // ""' <<< "$plan")
+    if [ -n "$body_label" ] && [ -n "$body_text" ]; then
+      lines+=("$body_label:"$'\n'"$(ri_cap "$body_text" 600)")
+    fi
+  fi
+
+  if [ "${#lines[@]}" -gt 0 ]; then
+    printf '%s\n' "${lines[@]}"
+  fi
 }
 
 # ri_main — command-line entry point (filled in by the CLI task).
