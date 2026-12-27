@@ -546,7 +546,7 @@ jobs:
     # BOUCLE_OPS_RUNS_ON.
     runs-on: ${{ vars.BOUCLE_OPS_RUNS_ON }}
     if: |
-      always() && vars.BOUCLE_ENABLED != 'false' && vars.BOUCLE_PROFILE == 'ops'
+      always() && vars.BOUCLE_ENABLED != 'false' && github.ref_type != 'tag' && vars.BOUCLE_PROFILE == 'ops'
       && (
         needs.dispatch.outputs.issue-iid != ''
         || (github.event_name == 'workflow_dispatch' && (github.event.inputs.BOUCLE_ROLE == 'triage' || github.event.inputs.BOUCLE_ROLE == 'reviewer' || github.event.inputs.BOUCLE_ROLE == 'e2e'))

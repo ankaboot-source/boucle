@@ -159,12 +159,49 @@ SH
   tmp="$(mktemp -d)"
   cat > "$tmp/curl" << 'SH'
 #!/usr/bin/env bash
+printf '%s\n' "${!#}" >> "$CURL_LOG"
 printf '%s\n' 203.0.113.10
 SH
   chmod +x "$tmp/curl"
-  run env -i PATH="$tmp:$PATH" HOME="$HOME" bash bin/setup --ops-detect-egress
+  export CURL_LOG="$tmp/curl.log"
+  run env -i PATH="$tmp:$PATH" HOME="$HOME" CURL_LOG="$CURL_LOG" \
+    BOUCLE_OPS_EGRESS_URL=https://ip-echo.example.com bash bin/setup --ops-detect-egress
   assert_success
   assert_output "203.0.113.10"
+  assert_equal "$(cat "$CURL_LOG")" "https://ip-echo.example.com"
+  rm -rf "$tmp"
+}
+
+@test "--ops-detect-egress refuses without an endpoint: the engine names no third party" {
+  tmp="$(mktemp -d)"
+  cat > "$tmp/curl" << 'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$1" >> "$CURL_LOG"
+SH
+  chmod +x "$tmp/curl"
+  export CURL_LOG="$tmp/curl.log"
+  run env -i PATH="$tmp:$PATH" HOME="$HOME" CURL_LOG="$CURL_LOG" bash bin/setup --ops-detect-egress
+  assert_failure
+  assert_output --partial "BOUCLE_OPS_EGRESS_URL"
+  [ ! -e "$CURL_LOG" ]
+  run env -i PATH="$tmp:$PATH" HOME="$HOME" CURL_LOG="$CURL_LOG" \
+    BOUCLE_OPS_EGRESS_URL=http://ip-echo.example.com bash bin/setup --ops-detect-egress
+  assert_failure
+  [ ! -e "$CURL_LOG" ]
+  rm -rf "$tmp"
+}
+
+@test "--ops-detect-egress refuses an answer that is not an IPv4 address" {
+  tmp="$(mktemp -d)"
+  cat > "$tmp/curl" << 'SH'
+#!/usr/bin/env bash
+printf '%s\n' "not an address"
+SH
+  chmod +x "$tmp/curl"
+  run env -i PATH="$tmp:$PATH" HOME="$HOME" \
+    BOUCLE_OPS_EGRESS_URL=https://ip-echo.example.com bash bin/setup --ops-detect-egress
+  assert_failure
+  assert_output --partial "did not return an IPv4 address"
   rm -rf "$tmp"
 }
 
