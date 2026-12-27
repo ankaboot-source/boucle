@@ -60,6 +60,12 @@ on:
     # job instead, so the workflow works regardless of the consumer's default
     # branch name (main, master, etc.).
     branches: [main, master]
+    # Release tags are the ops-apply trigger (#205). The literal `v*` family
+    # is the trigger on both forges; BOUCLE_RELEASE_TAG_PATTERN may narrow it
+    # in the job, never widen it. EVERY other job guards against a tag push
+    # with `github.ref_type != 'tag'`, so a tag run contains ops-apply alone.
+    tags:
+      - 'v*'
   schedule:
     - cron: "*/10 * * * *"  # doctor runs every 10 min (retro is chained by the doctor — NEVER a second cron)
   workflow_dispatch:
@@ -223,6 +229,9 @@ env:
   BOUCLE_E2E_COMMAND: ${{ vars.BOUCLE_E2E_COMMAND || '' }}
   BOUCLE_GATE_COMMAND: ${{ vars.BOUCLE_GATE_COMMAND || '' }}
   BOUCLE_GATE_COMMAND_TIMEOUT: ${{ vars.BOUCLE_GATE_COMMAND_TIMEOUT || '900' }}
+  BOUCLE_PROFILE: ${{ vars.BOUCLE_PROFILE || '' }}
+  BOUCLE_FRONT_PATHS: ${{ vars.BOUCLE_FRONT_PATHS || '' }}
+  BOUCLE_NONFRONT_PATHS: ${{ vars.BOUCLE_NONFRONT_PATHS || '' }}
   BOUCLE_E2E_COMMAND_TIMEOUT: ${{ vars.BOUCLE_E2E_COMMAND_TIMEOUT || '3600' }}
   BOUCLE_E2E_COMMAND_EVIDENCE_PARSER: ${{ vars.BOUCLE_E2E_COMMAND_EVIDENCE_PARSER || '' }}
   BOUCLE_EXTERNAL_DEPLOY_WAIT: ${{ vars.BOUCLE_EXTERNAL_DEPLOY_WAIT || '600' }}
@@ -332,6 +341,7 @@ jobs:
     # a consumer fails and sends spurious failure notifications.
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && github.repository == 'ankaboot-source/boucle'
       && (github.event_name == 'push' || github.event_name == 'pull_request')
       && !contains(github.event.head_commit.message, '[skip ci]')
@@ -388,7 +398,7 @@ jobs:
     # Only run on the engine repo itself (ankaboot-source/boucle), never on
     # consumers — the smoke test sources bin/forge/common.sh directly, which
     # only exists at the engine root, not inside the .boucle/ submodule.
-    if: vars.BOUCLE_ENABLED != 'false' && github.repository == 'ankaboot-source/boucle'
+    if: vars.BOUCLE_ENABLED != 'false' && github.repository == 'ankaboot-source/boucle' && github.ref_type != 'tag'
     runs-on: ubuntu-latest
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal (dispatch ABORT, reviewer re-trigger, etc.)
     steps:
@@ -421,6 +431,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal (dispatch ABORT, reviewer re-trigger, etc.)
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && (
         github.event_name == 'issues'
         || github.event_name == 'pull_request'
@@ -443,7 +454,7 @@ jobs:
           apt-get update -qq && apt-get install -y -qq curl jq git
           npm install -g glab 2>/dev/null || true
           # Install jcode coding agent (standalone Rust binary)
-          JCODE_VER="${JCODE_VERSION:-v0.84.0}"
+          JCODE_VER="${JCODE_VERSION:-v1.12.0}"
           if ! command -v jcode &>/dev/null || ! jcode --version 2>/dev/null | grep -q "$JCODE_VER"; then
             echo "Installing jcode coding agent (standalone binary, $JCODE_VER)..."
             mkdir -p "$HOME/.local/bin"
@@ -522,9 +533,64 @@ jobs:
           [ -d .boucle ] && export BOUCLE_HOME="$PWD/.boucle"
           $BOUCLE_HOME/bin/boucle-ci doctor-opportunistic || true
 
+  # ── ops-observe: agent-free fleet collector (#204) ───────────────────────────
+  # The observe identity's SSH key is scoped to the `ops-observe` environment
+  # and reaches THIS job only. It never invokes bin/jc; triage/reviewer download
+  # its ops-snapshot.md artifact as read-only evidence. In the e2e role it runs
+  # the collector + `ops_smoke` checks and hands its exit code to the shared
+  # command-mode e2e verdict; the agent e2e job carries no key and skips.
+  ops-observe:
+    # No ubuntu-latest fallback: the credential-holding jobs run on the
+    # dedicated ops runner. bin/setup --profile ops refuses an install without
+    # BOUCLE_OPS_RUNS_ON.
+    runs-on: ${{ vars.BOUCLE_OPS_RUNS_ON }}
+    if: |
+      always() && vars.BOUCLE_ENABLED != 'false' && github.ref_type != 'tag' && vars.BOUCLE_PROFILE == 'ops'
+      && (
+        needs.dispatch.outputs.issue-iid != ''
+        || (github.event_name == 'workflow_dispatch' && (github.event.inputs.BOUCLE_ROLE == 'triage' || github.event.inputs.BOUCLE_ROLE == 'reviewer' || github.event.inputs.BOUCLE_ROLE == 'e2e'))
+      )
+    needs: [dispatch]
+    environment:
+      name: ops-observe
+    concurrency:
+      group: boucle-ops-observe
+      cancel-in-progress: false
+    timeout-minutes: 10
+    env:
+      BOUCLE_ISSUE: ${{ github.event.inputs.BOUCLE_ISSUE || needs.dispatch.outputs.issue-iid }}
+      BOUCLE_ROLE: ${{ github.event.inputs.BOUCLE_ROLE }}
+      BOUCLE_OPS_TARGET: observe
+      BOUCLE_OPS_SSH_KEY: ${{ secrets.BOUCLE_OPS_SSH_KEY }}
+    steps:
+      # fetch-depth: 0 + all branches so origin/<default> (the inventory and
+      # known_hosts source, never a PR branch) is available.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: true
+      - name: Fleet collector
+        run: |
+          : "${BOUCLE_OPS_RUNS_ON:?BOUCLE_OPS_RUNS_ON is required by the ops-observe job (see bin/setup --profile ops)}"
+          [ -d .boucle ] && export BOUCLE_HOME="$PWD/.boucle"
+          case "${BOUCLE_ROLE:-}" in
+            e2e) "$BOUCLE_HOME/bin/boucle-ci" ops-observe --e2e ;;
+            *) "$BOUCLE_HOME/bin/boucle-ci" ops-observe ;;
+          esac
+      - name: Upload fleet snapshot
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: boucle-ops-snapshot-${{ github.run_id }}
+          path: |
+            ops-snapshot.json
+            ops-snapshot.md
+          if-no-files-found: ignore
+          retention-days: 7
+
   # ── triage: analyze issue, post structured comment ───────────────────────────
   triage:
-    needs: dispatch
+    needs: [dispatch, ops-observe]
     runs-on: ${{ vars.BOUCLE_RUNS_ON || 'ubuntu-latest' }}
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal (dispatch ABORT, reviewer re-trigger, etc.)
     # The doctor re-triggers triage via workflow_dispatch with an empty
@@ -536,7 +602,9 @@ jobs:
     # workflow_dispatch branch lets the doctor's re-trigger reach triage
     # (GitHub parity with GitLab's `$CI_PIPELINE_SOURCE == "trigger"` rule).
     if: |
-      always() && vars.BOUCLE_ENABLED != 'false' && (
+      always() && vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
+      && (
         needs.dispatch.outputs.issue-iid != ''
         || (github.event_name == 'workflow_dispatch' && (github.event.inputs.BOUCLE_ROLE == '' || github.event.inputs.BOUCLE_ROLE == 'triage'))
       )
@@ -550,7 +618,7 @@ jobs:
           apt-get update -qq && apt-get install -y -qq curl jq git
           npm install -g glab 2>/dev/null || true
           # Install jcode coding agent (standalone Rust binary)
-          JCODE_VER="${JCODE_VERSION:-v0.84.0}"
+          JCODE_VER="${JCODE_VERSION:-v1.12.0}"
           if ! command -v jcode &>/dev/null || ! jcode --version 2>/dev/null | grep -q "$JCODE_VER"; then
             echo "Installing jcode coding agent (standalone binary, $JCODE_VER)..."
             mkdir -p "$HOME/.local/bin"
@@ -602,6 +670,15 @@ jobs:
             fi
           fi
           bash "$PWD/.boucle/bin/update" || echo "[boucle] WARN: self-update failed, continuing with current version" >&2
+      - name: Download fleet snapshot (ops)
+        if: vars.BOUCLE_PROFILE == 'ops'
+        uses: actions/download-artifact@v7
+        with:
+          name: boucle-ops-snapshot-${{ github.run_id }}
+          path: .
+        # The artifact is absent on non-ops installs (where the collector job
+        # is excluded); triage must still run there.
+        continue-on-error: true
       - name: Triage
         env:
           BOUCLE_ISSUE: ${{ github.event.inputs.BOUCLE_ISSUE || needs.dispatch.outputs.issue-iid }}
@@ -639,6 +716,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal (dispatch ABORT, reviewer re-trigger, etc.)
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && (
         (github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'worker')
         || (github.event_name == 'issues' && contains(github.event.action, 'labeled') && contains(github.event.label.name, 'boucle:todo'))
@@ -684,7 +762,7 @@ jobs:
           apt-get update -qq && apt-get install -y -qq curl jq git
           npm install -g glab 2>/dev/null || true
           # Install jcode coding agent (standalone Rust binary)
-          JCODE_VER="${JCODE_VERSION:-v0.84.0}"
+          JCODE_VER="${JCODE_VERSION:-v1.12.0}"
           if ! command -v jcode &>/dev/null || ! jcode --version 2>/dev/null | grep -q "$JCODE_VER"; then
             echo "Installing jcode coding agent (standalone binary, $JCODE_VER)..."
             mkdir -p "$HOME/.local/bin"
@@ -787,8 +865,9 @@ jobs:
     runs-on: ${{ vars.BOUCLE_RUNS_ON || 'ubuntu-latest' }}
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal (dispatch ABORT, reviewer re-trigger, etc.)
     if: |
-      vars.BOUCLE_ENABLED != 'false'
+      always() && vars.BOUCLE_ENABLED != 'false' && github.ref_type != 'tag'
       && github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'reviewer'
+    needs: [ops-observe]
     timeout-minutes: 30
     # Job-level concurrency: serialize reviewer runs per issue (mirrors
     # GitLab's resource_group: boucle-issue-$BOUCLE_ISSUE). The reviewer
@@ -812,7 +891,7 @@ jobs:
           apt-get update -qq && apt-get install -y -qq curl jq git
           npm install -g glab 2>/dev/null || true
           # Install jcode coding agent (standalone Rust binary)
-          JCODE_VER="${JCODE_VERSION:-v0.84.0}"
+          JCODE_VER="${JCODE_VERSION:-v1.12.0}"
           if ! command -v jcode &>/dev/null || ! jcode --version 2>/dev/null | grep -q "$JCODE_VER"; then
             echo "Installing jcode coding agent (standalone binary, $JCODE_VER)..."
             mkdir -p "$HOME/.local/bin"
@@ -864,6 +943,13 @@ jobs:
             fi
           fi
           bash "$PWD/.boucle/bin/update" || echo "[boucle] WARN: self-update failed, continuing with current version" >&2
+      - name: Download fleet snapshot (ops)
+        if: vars.BOUCLE_PROFILE == 'ops'
+        uses: actions/download-artifact@v7
+        with:
+          name: boucle-ops-snapshot-${{ github.run_id }}
+          path: .
+        continue-on-error: true
       - name: Reviewer
         env:
           BOUCLE_ISSUE: ${{ github.event.inputs.BOUCLE_ISSUE }}
@@ -899,6 +985,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal (dispatch ABORT, reviewer re-trigger, etc.)
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'merger'
     timeout-minutes: 10
     concurrency:
@@ -914,7 +1001,7 @@ jobs:
           apt-get update -qq && apt-get install -y -qq curl jq git
           npm install -g glab 2>/dev/null || true
           # Install jcode coding agent (standalone Rust binary)
-          JCODE_VER="${JCODE_VERSION:-v0.84.0}"
+          JCODE_VER="${JCODE_VERSION:-v1.12.0}"
           if ! command -v jcode &>/dev/null || ! jcode --version 2>/dev/null | grep -q "$JCODE_VER"; then
             echo "Installing jcode coding agent (standalone binary, $JCODE_VER)..."
             mkdir -p "$HOME/.local/bin"
@@ -993,6 +1080,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'automerge'
     timeout-minutes: 15
     concurrency:
@@ -1028,6 +1116,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal (dispatch ABORT, reviewer re-trigger, etc.)
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'post-merge'
     timeout-minutes: 30
     steps:
@@ -1039,7 +1128,7 @@ jobs:
           apt-get update -qq && apt-get install -y -qq curl jq git
           npm install -g glab 2>/dev/null || true
           # Install jcode coding agent (standalone Rust binary)
-          JCODE_VER="${JCODE_VERSION:-v0.84.0}"
+          JCODE_VER="${JCODE_VERSION:-v1.12.0}"
           if ! command -v jcode &>/dev/null || ! jcode --version 2>/dev/null | grep -q "$JCODE_VER"; then
             echo "Installing jcode coding agent (standalone binary, $JCODE_VER)..."
             mkdir -p "$HOME/.local/bin"
@@ -1109,6 +1198,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal (dispatch ABORT, reviewer re-trigger, etc.)
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && (
         (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged == true)
         || (github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'catchup')
@@ -1123,7 +1213,7 @@ jobs:
           apt-get update -qq && apt-get install -y -qq curl jq git
           npm install -g glab 2>/dev/null || true
           # Install jcode coding agent (standalone Rust binary)
-          JCODE_VER="${JCODE_VERSION:-v0.84.0}"
+          JCODE_VER="${JCODE_VERSION:-v1.12.0}"
           if ! command -v jcode &>/dev/null || ! jcode --version 2>/dev/null | grep -q "$JCODE_VER"; then
             echo "Installing jcode coding agent (standalone binary, $JCODE_VER)..."
             mkdir -p "$HOME/.local/bin"
@@ -1216,6 +1306,7 @@ jobs:
     runs-on: ${{ vars.BOUCLE_RUNS_ON || 'ubuntu-latest' }}
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && vars.BOUCLE_DEPLOY_MODE != 'external'
       && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     timeout-minutes: 10
@@ -1285,6 +1376,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal (dispatch ABORT, reviewer re-trigger, etc.)
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'e2e'
     timeout-minutes: 20
     # Job-level concurrency: serialize e2e runs per issue (mirrors GitLab's
@@ -1307,7 +1399,7 @@ jobs:
           apt-get update -qq && apt-get install -y -qq curl jq git
           npm install -g glab 2>/dev/null || true
           # Install jcode coding agent (standalone Rust binary)
-          JCODE_VER="${JCODE_VERSION:-v0.84.0}"
+          JCODE_VER="${JCODE_VERSION:-v1.12.0}"
           if ! command -v jcode &>/dev/null || ! jcode --version 2>/dev/null | grep -q "$JCODE_VER"; then
             echo "Installing jcode coding agent (standalone binary, $JCODE_VER)..."
             mkdir -p "$HOME/.local/bin"
@@ -1401,6 +1493,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'cmd-log'
     timeout-minutes: 2
     concurrency:
@@ -1428,6 +1521,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'cmd-status'
     timeout-minutes: 2
     concurrency:
@@ -1454,6 +1548,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'cmd-help'
     timeout-minutes: 2
     concurrency:
@@ -1481,6 +1576,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal (dispatch ABORT, reviewer re-trigger, etc.)
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && (
         github.event_name == 'schedule'
         || (github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'doctor')
@@ -1495,7 +1591,7 @@ jobs:
           apt-get update -qq && apt-get install -y -qq curl jq git
           npm install -g glab 2>/dev/null || true
           # Install jcode coding agent (standalone Rust binary)
-          JCODE_VER="${JCODE_VERSION:-v0.84.0}"
+          JCODE_VER="${JCODE_VERSION:-v1.12.0}"
           if ! command -v jcode &>/dev/null || ! jcode --version 2>/dev/null | grep -q "$JCODE_VER"; then
             echo "Installing jcode coding agent (standalone binary, $JCODE_VER)..."
             mkdir -p "$HOME/.local/bin"
@@ -1578,6 +1674,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'retro'
     timeout-minutes: 45
     steps:
@@ -1589,7 +1686,7 @@ jobs:
           apt-get update -qq && apt-get install -y -qq curl jq git
           npm install -g glab 2>/dev/null || true
           # Install jcode coding agent (standalone Rust binary)
-          JCODE_VER="${JCODE_VERSION:-v0.84.0}"
+          JCODE_VER="${JCODE_VERSION:-v1.12.0}"
           if ! command -v jcode &>/dev/null || ! jcode --version 2>/dev/null | grep -q "$JCODE_VER"; then
             echo "Installing jcode coding agent (standalone binary, $JCODE_VER)..."
             mkdir -p "$HOME/.local/bin"
@@ -1663,3 +1760,57 @@ jobs:
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
+
+  # ── ops-apply: agent-free fleet rollout (#205) ─────────────────────────────
+  # Release tag → production; push to the default branch → staging when that
+  # inventory group is non-empty (an empty group is a deliberate no-op). This
+  # job holds no agent toolchain and never invokes bin/jc: the host credential
+  # is materialised only for the ansible-playbook process and wiped on exit.
+  # It is independent of every agent job (no needs, its own concurrency lane),
+  # so a rollout neither waits on nor blocks the loop's merge serialization.
+  ops-apply:
+    runs-on: ${{ vars.BOUCLE_OPS_RUNS_ON }}
+    if: |
+      vars.BOUCLE_ENABLED != 'false'
+      && vars.BOUCLE_PROFILE == 'ops'
+      && github.event_name == 'push'
+      && (
+        github.ref_type == 'tag'
+        || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      )
+    timeout-minutes: 60
+    concurrency:
+      group: boucle-apply
+      cancel-in-progress: false
+    environment:
+      name: ${{ github.ref_type == 'tag' && 'ops-apply-production' || 'ops-apply-staging' }}
+    env:
+      BOUCLE_OPS_TARGET: ${{ github.ref_type == 'tag' && 'production' || 'staging' }}
+      BOUCLE_OPS_RUNS_ON: ${{ vars.BOUCLE_OPS_RUNS_ON }}
+      BOUCLE_OPS_INVENTORY: ${{ vars.BOUCLE_OPS_INVENTORY || 'ops/inventory.yml' }}
+      BOUCLE_OPS_KNOWN_HOSTS: ${{ vars.BOUCLE_OPS_KNOWN_HOSTS || 'ops/known_hosts' }}
+      BOUCLE_OPS_PLAYBOOK: ${{ vars.BOUCLE_OPS_PLAYBOOK || 'ops/site.yml' }}
+      BOUCLE_OPS_SSH_TIMEOUT: ${{ vars.BOUCLE_OPS_SSH_TIMEOUT || '10' }}
+      BOUCLE_OPS_APPLY_USER: ${{ vars.BOUCLE_OPS_APPLY_USER || 'boucle-ops' }}
+      BOUCLE_OPS_SERIAL: ${{ vars.BOUCLE_OPS_SERIAL || '1' }}
+      BOUCLE_RELEASE_TAG_PATTERN: ${{ vars.BOUCLE_RELEASE_TAG_PATTERN || 'v*' }}
+      # The public half of the apply identity, printed by bin/setup --profile
+      # ops (#203). Non-secret: the failure issue quotes it so the human can
+      # install the exact authorized_keys line. Empty until setup writes it;
+      # the stage then points the human at bin/setup --profile ops.
+      BOUCLE_OPS_APPLY_PUBKEY: ${{ vars.BOUCLE_OPS_APPLY_PUBKEY || '' }}
+      # The only secret this job needs: the apply environment's private key.
+      BOUCLE_OPS_SSH_KEY: ${{ secrets.BOUCLE_OPS_SSH_KEY }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Full history and tags: the production path proves HEAD is the
+          # pushed tag's commit (git describe --tags --exact-match HEAD).
+          fetch-depth: 0
+          fetch-tags: true
+          submodules: true
+      - name: Apply
+        run: |
+          export BOUCLE_PROJECT_ID="${{ github.repository }}"
+          [ -d .boucle ] && export BOUCLE_HOME="$PWD/.boucle"
+          "$BOUCLE_HOME/bin/boucle-ci" ops-apply
