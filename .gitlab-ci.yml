@@ -922,6 +922,51 @@ dispatch:
     paths:
       - .boucle-issue
 
+# ── Ops observe: agent-free fleet collector (#204) ──────────────────────
+# Runs on the dedicated ops runner with the observe identity (environment
+# `ops-observe`). NEVER invokes bin/jc: it holds a host credential that no
+# agent job may see. It collects the default-branch inventory over SSH,
+# uploads ops-snapshot.{json,md}, posts/updates the collapsed Fleet snapshot
+# note and, in an e2e role pipeline, runs the collection + `ops_smoke` checks
+# and hands its exit code to the shared command-mode e2e verdict path.
+# The `needs: []` is deliberate: the collector is a DAG root (it must not wait
+# for stage gates) and it runs BEFORE triage/reviewer consume its artifact.
+ops-observe:
+  stage: triage
+  # The contract's dedicated runner: no ubuntu-latest / shared-runner fallback.
+  # bin/setup --profile ops refuses an install without BOUCLE_OPS_RUNS_ON, so
+  # this tag is always set on an ops consumer.
+  tags: [$BOUCLE_OPS_RUNS_ON]
+  resource_group: boucle-ops-observe
+  # The environment is where BOUCLE_OPS_SSH_KEY lives (scoped `ops-observe`).
+  environment:
+    name: ops-observe
+  needs: []
+  rules:
+    - if: $BOUCLE_ENABLED != "true"
+      when: never
+    - if: $BOUCLE_PROFILE != "ops"
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "triage"
+    - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "reviewer"
+    - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "e2e"
+  variables:
+    BOUCLE_OPS_TARGET: observe
+  script:
+    - |
+      : "${BOUCLE_OPS_RUNS_ON:?BOUCLE_OPS_RUNS_ON is required by the ops-observe job (see bin/setup --profile ops)}"
+      case "${BOUCLE_ROLE:-}" in
+        e2e) boucle-ci ops-observe --e2e ;;
+        *) boucle-ci ops-observe ;;
+      esac
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - ops-snapshot.json
+      - ops-snapshot.md
+  timeout: 10m
+
 # ── Triage ──────────────────────────────────────────────────────────────
 triage:
   stage: triage
@@ -954,6 +999,12 @@ triage:
   needs:
     - job: dispatch
       optional: true
+    # Fleet snapshot produced by the agent-free collector (#204). Optional so
+    # non-ops installs (where ops-observe is excluded) keep a valid DAG; the
+    # artifact is downloaded into the workspace for the read-only prompt hook.
+    - job: ops-observe
+      optional: true
+      artifacts: true
   # A triage role pipeline only. The bare-trigger rule that used to include
   # triage in every webhook pipeline is gone: such a pipeline now holds
   # dispatch alone.
@@ -1024,6 +1075,11 @@ reviewer:
   needs:
     - job: dispatch
       optional: true
+    # Fleet snapshot from the agent-free collector (#204), same optional edge
+    # as triage: absent on non-ops installs, downloaded on an ops consumer.
+    - job: ops-observe
+      optional: true
+      artifacts: true
   rules:
     - if: $BOUCLE_ENABLED != "true"
       when: never

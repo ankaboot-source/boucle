@@ -219,6 +219,7 @@ env:
   BOUCLE_VISION_MODEL: ${{ vars.BOUCLE_VISION_MODEL || 'minimax-m3' }}
   BOUCLE_VISION_ROLES: ${{ vars.BOUCLE_VISION_ROLES || 'triage,worker,reviewer' }}
   BOUCLE_DEPLOY_MODE: ${{ vars.BOUCLE_DEPLOY_MODE || 'self' }}
+  BOUCLE_PROFILE: ${{ vars.BOUCLE_PROFILE || '' }}
   BOUCLE_REVIEW_MODE: ${{ vars.BOUCLE_REVIEW_MODE || 'preview' }}
   BOUCLE_E2E_COMMAND: ${{ vars.BOUCLE_E2E_COMMAND || '' }}
   BOUCLE_GATE_COMMAND: ${{ vars.BOUCLE_GATE_COMMAND || '' }}
@@ -525,9 +526,64 @@ jobs:
           [ -d .boucle ] && export BOUCLE_HOME="$PWD/.boucle"
           $BOUCLE_HOME/bin/boucle-ci doctor-opportunistic || true
 
+  # ── ops-observe: agent-free fleet collector (#204) ───────────────────────────
+  # The observe identity's SSH key is scoped to the `ops-observe` environment
+  # and reaches THIS job only. It never invokes bin/jc; triage/reviewer download
+  # its ops-snapshot.md artifact as read-only evidence. In the e2e role it runs
+  # the collector + `ops_smoke` checks and hands its exit code to the shared
+  # command-mode e2e verdict; the agent e2e job carries no key and skips.
+  ops-observe:
+    # No ubuntu-latest fallback: the credential-holding jobs run on the
+    # dedicated ops runner. bin/setup --profile ops refuses an install without
+    # BOUCLE_OPS_RUNS_ON.
+    runs-on: ${{ vars.BOUCLE_OPS_RUNS_ON }}
+    if: |
+      always() && vars.BOUCLE_ENABLED != 'false' && vars.BOUCLE_PROFILE == 'ops'
+      && (
+        needs.dispatch.outputs.issue-iid != ''
+        || (github.event_name == 'workflow_dispatch' && (github.event.inputs.BOUCLE_ROLE == 'triage' || github.event.inputs.BOUCLE_ROLE == 'reviewer' || github.event.inputs.BOUCLE_ROLE == 'e2e'))
+      )
+    needs: [dispatch]
+    environment:
+      name: ops-observe
+    concurrency:
+      group: boucle-ops-observe
+      cancel-in-progress: false
+    timeout-minutes: 10
+    env:
+      BOUCLE_ISSUE: ${{ github.event.inputs.BOUCLE_ISSUE || needs.dispatch.outputs.issue-iid }}
+      BOUCLE_ROLE: ${{ github.event.inputs.BOUCLE_ROLE }}
+      BOUCLE_OPS_TARGET: observe
+      BOUCLE_OPS_SSH_KEY: ${{ secrets.BOUCLE_OPS_SSH_KEY }}
+    steps:
+      # fetch-depth: 0 + all branches so origin/<default> (the inventory and
+      # known_hosts source, never a PR branch) is available.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: true
+      - name: Fleet collector
+        run: |
+          : "${BOUCLE_OPS_RUNS_ON:?BOUCLE_OPS_RUNS_ON is required by the ops-observe job (see bin/setup --profile ops)}"
+          [ -d .boucle ] && export BOUCLE_HOME="$PWD/.boucle"
+          case "${BOUCLE_ROLE:-}" in
+            e2e) "$BOUCLE_HOME/bin/boucle-ci" ops-observe --e2e ;;
+            *) "$BOUCLE_HOME/bin/boucle-ci" ops-observe ;;
+          esac
+      - name: Upload fleet snapshot
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: boucle-ops-snapshot-${{ github.run_id }}
+          path: |
+            ops-snapshot.json
+            ops-snapshot.md
+          if-no-files-found: ignore
+          retention-days: 7
+
   # ── triage: analyze issue, post structured comment ───────────────────────────
   triage:
-    needs: dispatch
+    needs: [dispatch, ops-observe]
     runs-on: ${{ vars.BOUCLE_RUNS_ON || 'ubuntu-latest' }}
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal (dispatch ABORT, reviewer re-trigger, etc.)
     # The doctor re-triggers triage via workflow_dispatch with an empty
@@ -605,6 +661,15 @@ jobs:
             fi
           fi
           bash "$PWD/.boucle/bin/update" || echo "[boucle] WARN: self-update failed, continuing with current version" >&2
+      - name: Download fleet snapshot (ops)
+        if: vars.BOUCLE_PROFILE == 'ops'
+        uses: actions/download-artifact@v7
+        with:
+          name: boucle-ops-snapshot-${{ github.run_id }}
+          path: .
+        # The artifact is absent on non-ops installs (where the collector job
+        # is excluded); triage must still run there.
+        continue-on-error: true
       - name: Triage
         env:
           BOUCLE_ISSUE: ${{ github.event.inputs.BOUCLE_ISSUE || needs.dispatch.outputs.issue-iid }}
@@ -790,8 +855,9 @@ jobs:
     runs-on: ${{ vars.BOUCLE_RUNS_ON || 'ubuntu-latest' }}
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal (dispatch ABORT, reviewer re-trigger, etc.)
     if: |
-      vars.BOUCLE_ENABLED != 'false'
+      always() && vars.BOUCLE_ENABLED != 'false'
       && github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'reviewer'
+    needs: [ops-observe]
     timeout-minutes: 30
     # Job-level concurrency: serialize reviewer runs per issue (mirrors
     # GitLab's resource_group: boucle-issue-$BOUCLE_ISSUE). The reviewer
@@ -867,6 +933,13 @@ jobs:
             fi
           fi
           bash "$PWD/.boucle/bin/update" || echo "[boucle] WARN: self-update failed, continuing with current version" >&2
+      - name: Download fleet snapshot (ops)
+        if: vars.BOUCLE_PROFILE == 'ops'
+        uses: actions/download-artifact@v7
+        with:
+          name: boucle-ops-snapshot-${{ github.run_id }}
+          path: .
+        continue-on-error: true
       - name: Reviewer
         env:
           BOUCLE_ISSUE: ${{ github.event.inputs.BOUCLE_ISSUE }}
