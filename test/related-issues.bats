@@ -527,7 +527,7 @@ hidden outline" '{iid: 15, title: "T", description: $d, labels: []}')
   run --separate-stderr bash -c 'forge_init() { :; }; source bin/related-issues; ri_digest "$1" "$2"' _ \
     '{"number": 7, "title": "T", "description": null, "labels": [{"name": "boucle:done"}]}' '[]'
   assert_success
-  assert_output ""
+  assert_output "Spec (validated): text not found"
   [ -z "$stderr" ]
 }
 
