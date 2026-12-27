@@ -328,7 +328,7 @@ Expanded Security Maintenance for Applications is not enabled.
 To see these additional updates run: apt list --upgradable
 
 27 additional security updates can be applied with ESM Apps.
-Learn more about enabling ESM Apps service at https://ubuntu.com/esm
+Learn more about enabling ESM Apps service at <esm-url>
 
 UA
   # apt-check absent from this host: only the world-readable file is read.
