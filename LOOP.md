@@ -867,7 +867,10 @@ Provisioning creates or verifies:
   tags for production.
 - two ed25519 keypairs. The private keys are written only to the
   environment-scoped secret store, never printed. The public keys are printed
-  as the exact `authorized_keys` lines of the ops contract.
+  as the exact `authorized_keys` lines of the ops contract and published as
+  the ordinary variables `BOUCLE_OPS_OBSERVE_PUBKEY` and
+  `BOUCLE_OPS_APPLY_PUBKEY`; the readiness note of the collector/apply lanes
+  quotes them verbatim.
 - `ops/known_hosts` (from `ssh-keyscan`) and, when absent, the plain Ansible
   inventory `ops/inventory.yml`, committed with the OPERATOR's git credential
   — never the bot token.

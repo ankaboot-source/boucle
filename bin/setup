@@ -2254,6 +2254,44 @@ ops_scope_github_secret() {
   log_pass "BOUCLE_OPS_SSH_KEY stored in environment $env"
 }
 
+# ops_ci_public_var_get <key> — read a public CI/CD variable (read-only).
+ops_ci_public_var_get() {
+  local key="$1"
+  if [ "$FORGE" = "gitlab" ]; then
+    glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/$key" 2> /dev/null | jq -r '.value // empty' || true
+  else
+    GH_TOKEN="$BOT_TOKEN" gh variable get "$key" --repo "$PROJECT_ID" 2> /dev/null || true
+  fi
+}
+
+# ops_ci_public_var_set <key> <value> — create or refresh a PUBLIC value.
+# The value is an authorized_keys line containing double quotes, so it MUST
+# NOT travel through the `run` eval wrapper: call the forge CLI with an
+# argument vector instead.
+ops_ci_public_var_set() {
+  local key="$1" value="$2" existing
+  if [ "$DRY_RUN" = "true" ]; then
+    echo "  [dry-run] set $key=$value"
+    return 0
+  fi
+  if [ "$FORGE" = "gitlab" ]; then
+    existing=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/$key" 2> /dev/null | jq -r '.key // empty' || true)
+    if [ -n "$existing" ]; then
+      glab api --hostname "$HOST" -X PUT "/projects/$PROJECT_ID/variables/$key" \
+        --field value="$value" > /dev/null
+      log_skip "$key refreshed"
+    else
+      glab api --hostname "$HOST" -X POST "/projects/$PROJECT_ID/variables" \
+        --field key="$key" --field value="$value" \
+        --field masked=false --field protected=false > /dev/null
+      log_pass "$key set (public key line)"
+    fi
+  else
+    GH_TOKEN="$BOT_TOKEN" gh variable set "$key" --repo "$PROJECT_ID" --body "$value" > /dev/null
+    log_pass "$key set (public key line, vars)"
+  fi
+}
+
 # ops_scan_hosts — collect the explicit host list, else both inventory groups.
 ops_scan_hosts() {
   local hosts=""
@@ -2371,6 +2409,7 @@ ops_commit_pins() {
 ops_provision() {
   local pattern="$BOUCLE_RELEASE_TAG_PATTERN"
   local observe_key apply_key observe_parts apply_parts env
+  local observe_pubkey_line apply_pubkey_line
   local observe_count=0 apply_count=0
 
   echo "=== Ops profile: release tags, environments, keys ==="
@@ -2492,17 +2531,38 @@ ops_provision() {
   fi
 
   if [ -n "${observe_parts:-}" ]; then
+    # shellcheck disable=SC2086 # <type> <key> are two fields by contract
+    observe_pubkey_line="$(ops_authorized_key_line "$OPS_RUNNER_IP" $observe_parts boucle-observe)"
+  else
+    # A re-run must refresh the public variable in place, even though the
+    # private key is unreadable (write-only secret): read the public value
+    # back and write the same line again.
+    observe_pubkey_line="$(ops_ci_public_var_get BOUCLE_OPS_OBSERVE_PUBKEY)"
+  fi
+  if [ -n "${observe_pubkey_line:-}" ]; then
+    # Public material only: the readiness note of #204/#205 quotes this exact
+    # line. Refreshed in place on a re-run; the private key stays a secret.
+    ops_ci_public_var_set BOUCLE_OPS_OBSERVE_PUBKEY "$observe_pubkey_line"
     echo ""
     echo "  authorized_keys (observe):"
-    # shellcheck disable=SC2086 # <type> <key> are two fields by contract
-    ops_authorized_key_line "$OPS_RUNNER_IP" $observe_parts boucle-observe | sed 's/^/    /'
+    printf '%s\n' "$observe_pubkey_line" | sed 's/^/    /'
     echo "  sudoers (observe):"
     ops_sudoers_line "$BOUCLE_OPS_OBSERVE_USER" | sed 's/^/    /'
+  else
+    log_skip "BOUCLE_OPS_OBSERVE_PUBKEY (secret exists, public value unreadable — pass --ops-observe-key-path to republish)"
   fi
   if [ -n "${apply_parts:-}" ]; then
-    echo "  authorized_keys (apply):"
     # shellcheck disable=SC2086 # <type> <key> are two fields by contract
-    ops_authorized_key_line "$OPS_RUNNER_IP" $apply_parts boucle-apply | sed 's/^/    /'
+    apply_pubkey_line="$(ops_authorized_key_line "$OPS_RUNNER_IP" $apply_parts boucle-apply)"
+  else
+    apply_pubkey_line="$(ops_ci_public_var_get BOUCLE_OPS_APPLY_PUBKEY)"
+  fi
+  if [ -n "${apply_pubkey_line:-}" ]; then
+    ops_ci_public_var_set BOUCLE_OPS_APPLY_PUBKEY "$apply_pubkey_line"
+    echo "  authorized_keys (apply):"
+    printf '%s\n' "$apply_pubkey_line" | sed 's/^/    /'
+  else
+    log_skip "BOUCLE_OPS_APPLY_PUBKEY (secret exists, public value unreadable — pass --ops-apply-key-path to republish)"
   fi
   echo ""
 }
