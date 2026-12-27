@@ -139,6 +139,28 @@ have_parser() {
   refute_output --partial "OK"
 }
 
+@test "check-mermaid: a hung position lookup cannot stall the verdict" {
+  # The line and column of a rejected fence come from a second call
+  # (`merman-cli lint`), which is a nicety on top of a verdict the gate
+  # already has. It runs under the same time limit as the parse: a lookup
+  # that hangs must cost the limit, not the job, and must not change the
+  # verdict it decorates.
+  command -v timeout > /dev/null 2>&1 || skip "timeout not installed"
+  local dir started elapsed
+  dir="$(fake_merman 'case "$1" in
+  parse) echo "Diagram parse error (flowchart-v2): stub rejection" >&2; exit 1 ;;
+  lint) sleep 30 ;;
+esac')"
+  printf '```mermaid\nflowchart LR\n  A[bad (label)]\n```\n' > "$TMP/spec.md"
+  started="$(date +%s)"
+  run env BOUCLE_MERMAID_BIN="$dir/merman-cli" BOUCLE_MERMAID_TIMEOUT_MS=1000 \
+    "$REPO_ROOT/bin/check-mermaid" "$TMP/spec.md"
+  elapsed=$(($(date +%s) - started))
+  [ "$status" -eq 1 ]
+  assert_output --partial "FAIL $TMP/spec.md:2 — Diagram parse error (flowchart-v2): stub rejection"
+  [ "$elapsed" -lt 10 ] || fail "the hung lint stalled the gate for ${elapsed}s"
+}
+
 @test "check-mermaid: a parse that exceeds the time limit is a WARN, never a FAIL" {
   # Same class: a hung parser says nothing about the diagram. One second of
   # real waiting is the price of proving the limit is enforced.
