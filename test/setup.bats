@@ -128,3 +128,49 @@ setup() {
   assert_success
   assert_output ""
 }
+
+# ── gh CLI token adoption: the scope list ──────────────────────────────────
+# GitHub separates the scopes of a classic token with a comma and a space
+# ("gist, read:org, repo, workflow"). The adoption of the gh CLI token
+# decides on that list; a match over the raw list never saw the scope, and a
+# token that carried it was refused as lacking it.
+
+gh_scopes() {
+  # $1 = the scope looked for, $2 = the list as the X-OAuth-Scopes header carries it
+  run bash -c "source <(awk 'BEGIN{p=0} /^gh_scopes_has\(\) \{/{p=1; print; next} p==1 && /^\}/{print; p=0; next} p==1{print}' bin/setup); gh_scopes_has '$1' '$2'"
+}
+
+@test "gh_scopes_has sees the scope after GitHub's comma-space separator" {
+  gh_scopes workflow "gist, read:org, repo, workflow"
+  assert_success
+}
+
+@test "gh_scopes_has refuses a list that does not carry the scope" {
+  gh_scopes workflow "gist, read:org, repo"
+  assert_failure
+}
+
+@test "gh_scopes_has treats an absent scope header as carrying no scope" {
+  gh_scopes workflow ""
+  assert_failure
+}
+
+@test "gh_scopes_has reads a list written with or without spaces the same way" {
+  gh_scopes workflow "repo,workflow"
+  assert_success
+  gh_scopes workflow " repo ,  workflow "
+  assert_success
+}
+
+@test "gh_scopes_has matches a whole scope, never a fragment of another" {
+  gh_scopes workflow "read:org, workflow_scope"
+  assert_failure
+}
+
+@test "the gh CLI token adoption decides through gh_scopes_has, never a glob over the raw list" {
+  run grep -c 'gh_scopes_has workflow "\$_gh_scopes"' bin/setup
+  assert_success
+  refute_output "0"
+  run grep -n -F 'case ",${_gh_scopes}," in' bin/setup
+  assert_failure
+}
