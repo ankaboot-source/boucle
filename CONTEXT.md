@@ -98,6 +98,7 @@ shaped the design.
 | AI agents | jcode (6 roles: triage, worker, reviewer, e2e, retro, retro-impl) |
 | Models | glm-5.3-flash (triage, e2e, retro), deepseek-v4.1-flash (worker, reviewer, retro-impl) — open-weight preference |
 | Knowledge graph | codebase-memory-mcp |
+| Browser | [Moli](https://github.com/lexmount/moli) — one Apache-2.0 Rust binary (V8 + Servo/Stylo + Taffy + Parley) for both preview rendering (`moli fetch`, one process per viewport) and the functional parcours (`moli serve`, WebDriver Classic over `curl` + `jq`). No Chromium, no Node on the browser path. |
 | Deployment | Pluggable: Cloudflare Pages (default), GitHub Pages, GitLab Pages, external (consumer's own CI) |
 | Tests | bats (shell), `bin/check-shell` (bash -n + shellcheck at info severity + trap-handler ordering + case exhaustiveness), shfmt |
 | Hooks | pre-commit |
@@ -209,6 +210,24 @@ Contributions to boucle must align with this line.
 - **Empty MR**: if the worker produces zero changes, CI detects
   `base_sha == head_sha` and re-triggers or escalates. The worker MUST
   produce at least one commit (even trivial) to pass this guard.
+- **Full-page capture ceiling**: Moli caps decoded images at 128 MiB and
+  the cap is NOT configurable. A full-page capture costs
+  `width x height x 4 x dpr²` bytes, so at full resolution the ceiling is
+  23 301 px of page height at 1440 and 86 037 px at 390. Over it,
+  `bin/render-preview` retries at a reduced device scale factor (0.5 lifts
+  the ceiling to 93 206 px at 1440) and records the factor in a
+  `<png>.dpr` sidecar so the caption says the image is not pixel-exact.
+  Tiling is NOT used: `moli fetch` has no `clip`, so each tile would cost
+  a full page load.
+- **`<video>` is not painted**: Moli does not pursue media playback, so a
+  hero video reads as a flat background in the mockup a human approves.
+  This is an ACCEPTED limit, not a defect: the renderer MUST NOT
+  substitute the `poster` frame. `test/preview-check.bats` pins the
+  accepted OUTCOME — a page covered by a `<video>` still captures — and
+  states the prohibition where whoever next touches the renderer will
+  read it. It deliberately does NOT assert that the video area is blank:
+  that would pin Moli's painting rather than boucle's decision, and it
+  would go red the day Moli legitimately starts painting a poster frame.
 - **Webhook without work**: a webhook that does not produce a
   `.boucle-issue` file must NEVER consume a runner silently. The
   `dispatch` EXIT trap fails the job if no work is produced.

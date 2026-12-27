@@ -187,8 +187,9 @@ variables:
   BOUCLE_RETRO_EVERY_DAYS: "2"
   BOUCLE_UPSTREAM_REPO: "ankaboot-source/boucle"
   BOUCLE_RETRO_DRY_RUN: "false"
-  # Disable Chromium visual preview in triage (saves ~120 MiB per triage job).
-  # true = skip preview rendering entirely. false = default (mandatory for UI/UX issues via RENDER_REQUEST).
+  # Disable the Moli visual preview in triage: true = skip the render entirely
+  # (a two-viewport Moli render peaks at ~89 MB RSS total).
+  # false = default (mandatory for UI/UX issues via RENDER_REQUEST).
   BOUCLE_PREVIEW_DISABLE: "false"
   # Provider profile (generic): the name of the [providers.<profile>] section
   # in the jcode config. bin/jc generates ~/.jcode/config.toml at runtime from
@@ -313,17 +314,17 @@ variables:
 
 # ── Default: the pre-baked agents image (docker/Dockerfile.agents) ───────────
 # The shared runner is a docker executor. The image is node:22-slim plus the
-# toolchain every agent job needs (glab, jcode, chromium, agent-browser,
-# mermaid/jsdom, python3, make/g++, codebase-memory-mcp); the before_script
-# below reinstalls only what a SHELL executor would be missing, since a shell
-# executor ignores `image:` entirely.
+# toolchain every agent job needs (glab, jcode, moli, mermaid/jsdom, python3,
+# make/g++, codebase-memory-mcp); the before_script below reinstalls only what
+# a SHELL executor would be missing, since a shell executor ignores `image:`
+# entirely.
 default:
-  # Pre-baked agent toolchain (glab, jcode, chromium, agent-browser,
-  # mermaid/jsdom, python3, make/g++, jq, git, codebase-memory-mcp) so docker
-  # runners skip the ~60s of downloads in the before_script below. That
+  # Pre-baked agent toolchain (glab, jcode, moli, mermaid/jsdom, python3,
+  # make/g++, jq, git, codebase-memory-mcp) so docker runners skip the ~60s of
+  # downloads in the before_script below. That
   # before_script probes `command -v` before installing anything, so it is a
   # no-op on the image and a partial rescue on a shell executor — partial
-  # because it cannot install the browser and diagram toolchain, which is why
+  # because it cannot install Moli or the diagram toolchain, which is why
   # every job below pins `tags: []`.
   image: docker.io/ankabootops/boucle-agents:latest
   # interruptible: false (GitLab's default, set explicitly) — once a job
@@ -703,8 +704,7 @@ default:
           echo "$1: MISSING — $2"
         fi
       }
-      _probe chromium       "bin/render-preview (triage preview, worker screenshots)"
-      _probe agent-browser  "bin/render-preview (triage preview, worker screenshots)"
+      _probe moli           "bin/render-preview (triage preview, worker screenshots), bin/nav-assert (functional parcours)"
       _probe python3        "worker screenshot server, bin/check-lessons"
       _probe make           "npm ci native modules (node-gyp), make check"
       _probe git            "every forge operation"
@@ -928,8 +928,8 @@ triage:
   # Pin to docker runners (`tags: []` = runners with NO tags). Without it the
   # job is eligible for ANY runner, including a TAGGED SHELL EXECUTOR — and a
   # shell executor ignores `image:` entirely, so none of the agents image is
-  # there. The before_script reinstalls glab/jcode/node, but NOT chromium,
-  # agent-browser, mermaid/jsdom or python3: those exist only in the image.
+  # there. The before_script reinstalls glab/jcode/node, but NOT moli,
+  # mermaid/jsdom or python3: those exist only in the image.
   # This job needs them (LESSONS.yml #74 — same failure, fixed on `worker`
   # only at the time).
   tags: []
