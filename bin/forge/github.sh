@@ -230,6 +230,78 @@ forge_issue_list_all() {
   _gh_api "/repos/$BOUCLE_PROJECT_ID/issues?state=$state&per_page=100" || echo "[]"
 }
 
+# forge_issue_list_closed_recent: up to 100 recently closed issues,
+# newest-created first, pull requests excluded (contract:
+# bin/forge/common.sh). Call gh api directly, one page at a time: _gh_api
+# passes --paginate, which would fetch every page and cannot stop at the
+# window. At most three pages; stop when 100 issues are gathered or a page
+# returns fewer than 100 raw entries. A failure on page 1 prints [] and
+# returns non-zero; a failure on page 2 or 3 keeps what was gathered and
+# returns 0.
+forge_issue_list_closed_recent() {
+  local repo="${BOUCLE_PROJECT_ID:-}"
+  local page=1 raw rc raw_len page_json merged collected="[]" collected_len
+  while [ "$page" -le 3 ]; do
+    rc=0
+    raw=$(GH_TOKEN="${BOUCLE_TOKEN:-}" gh api \
+      "/repos/${repo}/issues?state=closed&per_page=100&page=${page}&sort=created&direction=desc" 2> /dev/null) || rc=$?
+    if [ "$rc" -ne 0 ] || [ -z "$raw" ]; then
+      if [ "$page" -eq 1 ]; then
+        echo "[]"
+        return 1
+      fi
+      break
+    fi
+    raw_len=$(printf '%s' "$raw" | jq -r 'if type == "array" then length else empty end' 2> /dev/null) || raw_len=""
+    case "$raw_len" in
+      '' | *[!0-9]*)
+        if [ "$page" -eq 1 ]; then
+          echo "[]"
+          return 1
+        fi
+        break
+        ;;
+      *) ;;
+    esac
+    page_json=$(printf '%s' "$raw" | jq -c '
+      [.[] | select(type == "object") | select(has("pull_request") | not) | {
+        iid: .number,
+        title: (.title // ""),
+        description: (.body // ""),
+        state: (.state // ""),
+        labels: (.labels // []),
+        closed_at: (.closed_at // null)
+      }]' 2> /dev/null) || page_json=""
+    if [ -z "$page_json" ]; then
+      if [ "$page" -eq 1 ]; then
+        echo "[]"
+        return 1
+      fi
+      break
+    fi
+    merged=$(printf '%s\n%s\n' "$collected" "$page_json" | jq -c -s 'add | .[0:100]' 2> /dev/null) || merged=""
+    if [ -z "$merged" ]; then
+      if [ "$page" -eq 1 ]; then
+        echo "[]"
+        return 1
+      fi
+      break
+    fi
+    collected="$merged"
+    collected_len=$(printf '%s' "$collected" | jq -r 'length' 2> /dev/null) || collected_len=0
+    case "$collected_len" in
+      '' | *[!0-9]*) collected_len=0 ;;
+      *) ;;
+    esac
+    if [ "$raw_len" -lt 100 ] || [ "$collected_len" -ge 100 ]; then
+      break
+    fi
+    page=$((page + 1))
+  done
+  printf '%s\n' "$collected"
+  return 0
+}
+
 forge_issue_count_by_label() {
   local label_csv="$1" state="$2"
   local data

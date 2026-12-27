@@ -423,3 +423,246 @@ setup() {
   assert_success
   assert_output "[]"
 }
+
+# ── forge_issue_list_closed_recent ───────────────────────────────────────
+# Related-issues discovery (#385) lists up to 100 recently closed issues,
+# excluding pull requests. GitHub's /issues endpoint returns PRs alongside
+# issues (marked by a pull_request key), so they are filtered client-side;
+# pages are fetched one at a time, at most three, stopping at 100 gathered
+# issues or a page with fewer than 100 raw entries.
+
+@test "github forge_issue_list_closed_recent: 100 entries with 40 pull requests give the 60 issues" {
+  tmp=$(mktemp -d)
+  LOG="$tmp/calls.log"
+  cat > "$tmp/run.sh" <<'SCRIPT'
+set -euo pipefail
+BOUCLE_PROJECT_ID="test/repo"
+gh() {
+  [ "$1" = "api" ] || return 0
+  shift
+  printf '%s\n' "$*" >> "$TEST_LOG"
+  case "$*" in
+    *"page=2"*) printf '[]\n' ;;
+    *"page=1"*)
+      jq -nc '[range(0;100) as $i | (100 - $i) as $n |
+        {number: $n, title: "Issue \($n)", body: "Body \($n)",
+         state: "closed", labels: [{name: "bug"}],
+         closed_at: "2026-12-01T00:00:00Z"}
+        + (if ($i % 5) >= 3 then {pull_request: {url: "https://example.invalid/pr"}} else {} end)]'
+      ;;
+  esac
+}
+source bin/forge/github.sh
+forge_issue_list_closed_recent
+SCRIPT
+  run env TEST_LOG="$LOG" bash "$tmp/run.sh"
+  assert_success
+  result="$output"
+  run jq -r 'length' <<< "$result"
+  assert_output "60"
+  run jq -r '[.[] | select(has("pull_request"))] | length' <<< "$result"
+  assert_output "0"
+  run jq -r '.[0].iid' <<< "$result"
+  assert_output "100"
+  run jq -r 'all(.[]; .description == ("Body " + (.iid | tostring)))' <<< "$result"
+  assert_output "true"
+  run jq -cS '.[0]' <<< "$result"
+  assert_output '{"closed_at":"2026-12-01T00:00:00Z","description":"Body 100","iid":100,"labels":[{"name":"bug"}],"state":"closed","title":"Issue 100"}'
+  run grep -q "page=1" "$LOG"
+  assert_success
+  run grep -q "page=2" "$LOG"
+  assert_success
+  run grep -q "state=closed" "$LOG"
+  assert_success
+  rm -rf "$tmp"
+}
+
+@test "github forge_issue_list_closed_recent: [] and a non-zero status on failure" {
+  tmp=$(mktemp -d)
+  cat > "$tmp/run.sh" <<'SCRIPT'
+set -euo pipefail
+BOUCLE_PROJECT_ID="test/repo"
+case "$1" in
+  exit) gh() { [ "$1" = "api" ] || return 0; printf '[{"number":1}]\n'; return 1; } ;;
+  empty) gh() { [ "$1" = "api" ] || return 0; :; } ;;
+  object) gh() { [ "$1" = "api" ] || return 0; printf '{"message":"Not Found"}\n'; } ;;
+  garbage) gh() { [ "$1" = "api" ] || return 0; printf 'not json\n'; } ;;
+esac
+source bin/forge/github.sh
+rc=0
+out=$(forge_issue_list_closed_recent) || rc=$?
+printf '%s\n' "$out"
+exit "$rc"
+SCRIPT
+  for mode in exit empty object garbage; do
+    run bash "$tmp/run.sh" "$mode"
+    assert_failure
+    assert_output "[]"
+  done
+  rm -rf "$tmp"
+}
+
+@test "github forge_issue_list_closed_recent: failure on page 2 keeps page 1 and returns 0" {
+  tmp=$(mktemp -d)
+  LOG="$tmp/calls.log"
+  cat > "$tmp/run.sh" <<'SCRIPT'
+set -euo pipefail
+BOUCLE_PROJECT_ID="test/repo"
+mode="${1:-exit}"
+gh() {
+  [ "$1" = "api" ] || return 0
+  shift
+  printf '%s\n' "$*" >> "$TEST_LOG"
+  case "$*" in
+    *"page=2"*)
+      if [ "$mode" = "object" ]; then
+        printf '{"message":"boom"}\n'
+        return 0
+      fi
+      return 1
+      ;;
+    *"page=1"*)
+      jq -nc '[range(0;100) as $i | (100 - $i) as $n |
+        {number: $n, title: "Issue \($n)", body: "Body \($n)",
+         state: "closed", labels: [], closed_at: "2026-12-01T00:00:00Z"}
+        + (if $i == 50 then {pull_request: {url: "https://example.invalid/pr"}} else {} end)]'
+      ;;
+  esac
+}
+source bin/forge/github.sh
+forge_issue_list_closed_recent
+SCRIPT
+  for mode in exit object; do
+    run env TEST_LOG="$LOG" bash "$tmp/run.sh" "$mode"
+    assert_success
+    result="$output"
+    run jq -r 'length' <<< "$result"
+    assert_output "99"
+    run jq -r '.[0].iid' <<< "$result"
+    assert_output "100"
+    run jq -r 'all(.[]; (has("pull_request") | not))' <<< "$result"
+    assert_output "true"
+  done
+  run grep -q "page=2" "$LOG"
+  assert_success
+  rm -rf "$tmp"
+}
+
+@test "github forge_issue_list_closed_recent: stops at 100 issues" {
+  tmp=$(mktemp -d)
+  LOG="$tmp/calls.log"
+  cat > "$tmp/run.sh" <<'SCRIPT'
+set -euo pipefail
+BOUCLE_PROJECT_ID="test/repo"
+gh() {
+  [ "$1" = "api" ] || return 0
+  shift
+  printf '%s\n' "$*" >> "$TEST_LOG"
+  case "$*" in
+    *"page=1"*)
+      jq -nc '[range(0;100) as $i | (100 - $i) as $n |
+        {number: $n, title: "Issue \($n)", body: "Body \($n)",
+         state: "closed", labels: [], closed_at: "2026-12-01T00:00:00Z"}]'
+      ;;
+    *)
+      jq -nc '[range(0;100) as $i |
+        {number: 1000 + $i, title: "Extra", body: "x",
+         state: "closed", labels: [], closed_at: "2026-12-01T00:00:00Z"}]'
+      ;;
+  esac
+}
+source bin/forge/github.sh
+forge_issue_list_closed_recent
+SCRIPT
+  run env TEST_LOG="$LOG" bash "$tmp/run.sh"
+  assert_success
+  result="$output"
+  run jq -r 'length' <<< "$result"
+  assert_output "100"
+  run jq -r '.[0].iid' <<< "$result"
+  assert_output "100"
+  run jq -r '.[99].iid' <<< "$result"
+  assert_output "1"
+  run grep -c . "$LOG"
+  assert_output "1"
+  run grep -q "page=2" "$LOG"
+  assert_failure
+  rm -rf "$tmp"
+}
+
+@test "github forge_issue_list_closed_recent: truncates to 100 issues across pages" {
+  tmp=$(mktemp -d)
+  LOG="$tmp/calls.log"
+  cat > "$tmp/run.sh" <<'SCRIPT'
+set -euo pipefail
+BOUCLE_PROJECT_ID="test/repo"
+gh() {
+  [ "$1" = "api" ] || return 0
+  shift
+  printf '%s\n' "$*" >> "$TEST_LOG"
+  local base
+  case "$*" in
+    *"page=1"*) base=200 ;;
+    *"page=2"*) base=100 ;;
+    *) return 1 ;;
+  esac
+  jq -nc --argjson base "$base" '[range(0;100) as $i | ($base - $i) as $n |
+    {number: $n, title: "Issue \($n)", body: "Body \($n)",
+     state: "closed", labels: [], closed_at: "2026-12-01T00:00:00Z"}
+    + (if ($i % 5) >= 3 then {pull_request: {url: "https://example.invalid/pr"}} else {} end)]'
+}
+source bin/forge/github.sh
+forge_issue_list_closed_recent
+SCRIPT
+  run env TEST_LOG="$LOG" bash "$tmp/run.sh"
+  assert_success
+  result="$output"
+  run jq -r 'length' <<< "$result"
+  assert_output "100"
+  run jq -r '.[0].iid' <<< "$result"
+  assert_output "200"
+  run grep -q "page=2" "$LOG"
+  assert_success
+  run grep -q "page=3" "$LOG"
+  assert_failure
+  rm -rf "$tmp"
+}
+
+@test "github forge_issue_list_closed_recent: reads at most three pages" {
+  tmp=$(mktemp -d)
+  LOG="$tmp/calls.log"
+  cat > "$tmp/run.sh" <<'SCRIPT'
+set -euo pipefail
+BOUCLE_PROJECT_ID="test/repo"
+gh() {
+  [ "$1" = "api" ] || return 0
+  shift
+  printf '%s\n' "$*" >> "$TEST_LOG"
+  local base
+  case "$*" in
+    *"page=1"*) base=300 ;;
+    *"page=2"*) base=200 ;;
+    *"page=3"*) base=100 ;;
+    *) return 1 ;;
+  esac
+  # 70 pull requests and 30 issues per page: three pages gather only 90
+  # issues, so an uncapped loop would ask for a fourth page.
+  jq -nc --argjson base "$base" '[range(0;100) as $i | ($base - $i) as $n |
+    {number: $n, title: "Issue \($n)", body: "Body \($n)",
+     state: "closed", labels: [], closed_at: "2026-12-01T00:00:00Z"}
+    + (if ($i % 10) < 7 then {pull_request: {url: "https://example.invalid/pr"}} else {} end)]'
+}
+source bin/forge/github.sh
+forge_issue_list_closed_recent
+SCRIPT
+  run env TEST_LOG="$LOG" bash "$tmp/run.sh"
+  assert_success
+  result="$output"
+  run jq -r 'length' <<< "$result"
+  assert_output "90"
+  run grep -c . "$LOG"
+  assert_output "3"
+  run grep -q "page=4" "$LOG"
+  assert_failure
+  rm -rf "$tmp"
+}
