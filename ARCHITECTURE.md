@@ -412,6 +412,19 @@ transition still gets its chance. Content convergence ends the grace; a
 heartbeat does not, because it proves the push path, not the terminal
 publisher.
 
+The digest also cross-checks the bounded issue-row fetch itself. `issue rows: 0`
+beside a window-internal `last issue row` is a contradiction — the summary backs
+at least one measurement, yet the per-issue fetch read no row — so the
+data-source line says `INCONSISTENT` and the stage prints a machine-readable
+`metrics_digest=degraded reason=… fetch=… fallback=…` warning (green: the
+summary evidence exists and the agent still analyses the window). `last issue
+row` is the newest **measurement**: coverage and shell rows never count as one,
+and a coverage-only window reads `no-measurement`, never a false failure. The
+fetch is observable down to the reason it read zero or partial
+(`raw-missing`, `raw-empty`, `query-miss`, `bound`, …) and the id-source
+fallback it used (`raw-scan`, `raw-scan-empty`), so a window query that misses
+is never silently compensated by the raw file-name scan.
+
 The consumer-visible trace is one local report issue per run (label
 `boucle:retro`, never dispatched, mirror of `boucle:board`); the next retro
 closes the previous report. Fail-open throughout: a failing retro never breaks
