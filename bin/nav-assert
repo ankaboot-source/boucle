@@ -1,4 +1,3 @@
-#!/usr/bin/env bash
 # shellcheck shell=bash
 # bin/nav-assert — assertion helpers for functional browser navigation checks.
 #
@@ -18,19 +17,32 @@
 # against production by the e2e stage (BOUCLE_E2E_COMMAND). Only $BASE
 # changes between the two.
 #
+# ── The transport: WebDriver Classic over curl + jq ──────────────────────
+# `moli serve` exposes WebDriver Classic on plain HTTP, so this file needs
+# only curl and jq — no WebSocket, therefore no CDP client and no Node
+# (issue #391). Unlike bin/render-preview, which spawns one short-lived
+# `moli fetch` per viewport, a parcours holds ONE session across many
+# assertions, so a server lifecycle is unavoidable here: unique port per
+# process, readiness probe, session delete and a teardown trap.
+#
+# `--realtime` is load-bearing, not a tuning knob. Measured on 1.1.36:
+# without it a viewport change after load leaves computed styles stale (a
+# 3-column grid still reports as 1 column) and an off-screen element is
+# "not interactable". With it, both work.
+#
 # ── Why this file exists at all ──────────────────────────────────────────
-# agent-browser's `is` commands are QUERIES, not assertions. Measured on
-# 0.27.0:
+# The browser's element-state endpoints are QUERIES, not assertions, and the
+# trap survived the change of engine. Under WebDriver:
 #
-#   is visible <visible element>   → prints "true",  exit 0
-#   is visible <display:none>      → prints "false", exit 0   ← the trap
-#   is visible <absent element>    → prints "✗ Element not found", exit 1
-#   batch --bail "is visible <false>" "..."                    → exit 0
+#   GET element/<visible>/displayed      → {"value": true},  HTTP 200
+#   GET element/<display:none>/displayed → {"value": false}, HTTP 200  ← trap
+#   POST element with an absent selector → {"value":{"error":"no such element"}}
 #
-# `agent-browser is --help` says so plainly: "Checks the state of an element
-# and returns true/false." A parcours built on exit codes alone therefore
-# reports PASS on a broken UI, and `--bail` does not save it. Every assertion
-# here compares stdout to the literal "true" instead.
+# A parcours built on "did the request succeed" therefore reports PASS on a
+# broken UI. Every assertion here compares the VALUE to the literal `true`
+# instead. That was true of agent-browser's `is` (which printed "false" and
+# exited 0) and it is true of WebDriver; the lesson is about the protocol
+# shape, not about one CLI.
 #
 # ── Failure model ────────────────────────────────────────────────────────
 # Assertions never abort the script: they record and continue, so one run
@@ -54,14 +66,93 @@ fi
 _NAV_ASSERT_LOADED=1
 
 _NAV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=bin/lib/agent-browser.sh
-. "$_NAV_DIR/lib/agent-browser.sh"
+# shellcheck source=bin/lib/moli.sh
+. "$_NAV_DIR/lib/moli.sh"
 
 _NAV_PASSED=0
 _NAV_FAILED=0
-# Set when the browser could not be resolved: every subsequent step reports
-# FAIL with that reason instead of dying on an unbound $AB.
+# Set when the browser could not be resolved or started: every subsequent
+# step reports FAIL with that reason instead of dying on an unbound handle.
 _NAV_BROKEN=""
+_NAV_PORT=""
+_NAV_PID=""
+_NAV_SID=""
+_NAV_LOG=""
+_NAV_ELEM=""
+_NAV_ERR=""
+
+# ── HTTP plumbing ────────────────────────────────────────────────────────
+# Every helper returns the raw JSON body; callers test for an "error" key.
+# A WebDriver error arrives as a JSON body, not as a curl failure, so the
+# body is the only reliable signal.
+
+_nav_post() {
+  curl -sS --max-time "${BOUCLE_NAV_HTTP_TIMEOUT:-30}" \
+    -X POST -H 'Content-Type: application/json' \
+    -d "${2:-\{\}}" "http://127.0.0.1:${_NAV_PORT}${1}" 2>&1
+}
+
+_nav_get() {
+  curl -sS --max-time "${BOUCLE_NAV_HTTP_TIMEOUT:-30}" \
+    "http://127.0.0.1:${_NAV_PORT}${1}" 2>&1
+}
+
+_nav_is_error() {
+  case "$1" in
+    *'"error"'*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# ── server lifecycle ─────────────────────────────────────────────────────
+# Executors are shared between jobs and issues, so the port must not be a
+# fixed path either (the class of lesson #58 — never a fixed handle). The
+# port is derived from the PID and retried on collision: `moli serve` fails
+# fast and loudly on a taken port ("Address already in use"), so a collision
+# costs one attempt rather than a silent attach to another issue's browser.
+_nav_start_server() {
+  local base attempt port probe
+
+  base="${BOUCLE_NAV_PORT_BASE:-9400}"
+  for attempt in 1 2 3 4 5 6 7 8; do
+    port=$((base + (($$ + attempt * 97) % 500)))
+    _NAV_LOG="${TMPDIR:-/tmp}/boucle-nav-$$-${port}.log"
+
+    # Started as a DIRECT child, deliberately: the EXIT trap below must be
+    # able to kill it. `setsid` would detach it and leave an orphan holding
+    # the port for the rest of the executor's life.
+    "$MOLI" serve --lazy --realtime --resource --port "$port" > "$_NAV_LOG" 2>&1 &
+    _NAV_PID=$!
+
+    for probe in $(seq 1 "${BOUCLE_NAV_READY_PROBES:-40}"); do
+      if ! kill -0 "$_NAV_PID" 2> /dev/null; then
+        break # died — almost always the port was taken
+      fi
+      if curl -sS --max-time 2 "http://127.0.0.1:${port}/status" 2> /dev/null \
+        | grep -q '"ready":true'; then
+        _NAV_PORT="$port"
+        return 0
+      fi
+      sleep 0.25
+    done
+
+    kill "$_NAV_PID" 2> /dev/null || true
+    wait "$_NAV_PID" 2> /dev/null || true
+    _NAV_PID=""
+  done
+  return 1
+}
+
+_nav_new_session() {
+  local raw
+  raw="$(_nav_post /session '{"capabilities":{"alwaysMatch":{}}}')"
+  _NAV_SID="$(printf '%s' "$raw" | jq -r '.value.sessionId // empty' 2> /dev/null)"
+  if [ -z "$_NAV_SID" ]; then
+    _NAV_ERR="new session: $raw"
+    return 1
+  fi
+  return 0
+}
 
 if [ -z "${BASE:-}" ]; then
   # The stage exports BASE (preview URL at review, production URL post-merge).
@@ -70,23 +161,19 @@ if [ -z "${BASE:-}" ]; then
   # unbound variable: a parcours that dies before printing a line leaves the
   # reviewer with no evidence at all.
   _NAV_BROKEN="BASE is unset — no URL to navigate"
-  AB=""
-elif ! boucle_agent_browser_setup nav-assert; then
+elif ! command -v jq > /dev/null 2>&1; then
+  _NAV_BROKEN="jq is required by the WebDriver client and is not installed"
+elif ! command -v curl > /dev/null 2>&1; then
+  _NAV_BROKEN="curl is required by the WebDriver client and is not installed"
+elif ! boucle_moli_setup nav-assert; then
   _NAV_BROKEN="browser unavailable"
-  AB=""
+elif ! _nav_start_server; then
+  _NAV_BROKEN="moli serve did not become ready$([ -n "$_NAV_LOG" ] && [ -s "$_NAV_LOG" ] && printf ' (%s)' "$(tr '\n' ' ' < "$_NAV_LOG" | cut -c1-160)")"
+elif ! _nav_new_session; then
+  _NAV_BROKEN="WebDriver session could not be created"
 fi
 
-# Session isolation. Executors are shared between jobs and issues; a session
-# left behind by a previous run would hand this parcours another issue's page
-# (the class of lesson #58 — never a fixed path, never a shared handle).
-_NAV_SESSION="boucle-nav-$$"
-
 # ── internals ────────────────────────────────────────────────────────────
-
-_nav_ab() {
-  [ -n "$_NAV_BROKEN" ] && return 1
-  "$AB" --session "$_NAV_SESSION" "$@"
-}
 
 _nav_pass() {
   _NAV_PASSED=$((_NAV_PASSED + 1))
@@ -112,10 +199,42 @@ _nav_url() {
   esac
 }
 
+# Locate one element by CSS selector. Sets $_NAV_ELEM, or returns 1 with
+# $_NAV_ERR describing why — "no such element" is the case every assertion
+# below must be able to tell apart from a `false` state.
+_nav_find() {
+  local raw
+  raw="$(_nav_post "/session/${_NAV_SID}/element" \
+    "$(jq -cn --arg v "$1" '{using:"css selector",value:$v}')")"
+  if _nav_is_error "$raw"; then
+    _NAV_ERR="$(printf '%s' "$raw" | jq -r '.value.error // "error"' 2> /dev/null)"
+    return 1
+  fi
+  _NAV_ELEM="$(printf '%s' "$raw" \
+    | jq -r '.value | if type == "object" then (."element-6066-11e4-a52e-4f735466cecf" // .ELEMENT // empty) else . end' 2> /dev/null)"
+  if [ -z "$_NAV_ELEM" ]; then
+    _NAV_ERR="no element id in response"
+    return 1
+  fi
+  return 0
+}
+
 _nav_report() {
   local total=$((_NAV_PASSED + _NAV_FAILED))
+
   # Best-effort cleanup; a leftover session must never change the verdict.
-  [ -z "$_NAV_BROKEN" ] && "$AB" --session "$_NAV_SESSION" close > /dev/null 2>&1
+  # Order matters: delete the session so the browser closes its page, then
+  # stop the server. Killing the server first would leave the DELETE hanging
+  # on a dead socket for the curl timeout.
+  if [ -n "$_NAV_SID" ] && [ -n "$_NAV_PORT" ]; then
+    curl -sS --max-time 10 -X DELETE \
+      "http://127.0.0.1:${_NAV_PORT}/session/${_NAV_SID}" > /dev/null 2>&1 || true
+  fi
+  if [ -n "$_NAV_PID" ]; then
+    kill "$_NAV_PID" 2> /dev/null || true
+    wait "$_NAV_PID" 2> /dev/null || true
+  fi
+  [ -n "$_NAV_LOG" ] && rm -f "$_NAV_LOG"
 
   if [ "$total" -eq 0 ]; then
     echo "NAV SUMMARY: no assertion ran — treated as FAIL"
@@ -125,27 +244,46 @@ _nav_report() {
   [ "$_NAV_FAILED" -eq 0 ] || exit 1
   exit 0
 }
+# Only EXIT runs the report. INT/TERM just exit, which then runs the EXIT
+# trap once — arming _nav_report on all three would print two summaries and
+# attempt the teardown twice.
 trap _nav_report EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # ── navigation (actions) ─────────────────────────────────────────────────
-# Actions DO exit non-zero when the element is missing, so their exit code is
-# trustworthy — unlike `is`. They are still recorded rather than fatal, so a
-# mistyped selector reports one FAIL instead of hiding the rest of the run.
+# Actions DO report an error when the element is missing, so their result is
+# trustworthy — unlike the state queries. They are still recorded rather than
+# fatal, so a mistyped selector reports one FAIL instead of hiding the rest
+# of the run.
 
 nav_open() {
-  local url label
+  local url label raw landed
   url="$(_nav_url "$1")"
   label="${2:-Ouvre $url}"
   if [ -n "$_NAV_BROKEN" ]; then
     _nav_fail "$label" "$_NAV_BROKEN"
     return 1
   fi
-  if _nav_ab open "$url" > /dev/null 2>&1; then
-    _nav_pass "$label"
-  else
-    _nav_fail "$label" "navigation failed"
+
+  raw="$(_nav_post "/session/${_NAV_SID}/url" "$(jq -cn --arg u "$url" '{url:$u}')")"
+  if _nav_is_error "$raw"; then
+    _nav_fail "$label" "navigation failed: $(printf '%s' "$raw" | jq -r '.value.message // .value.error // "error"' 2> /dev/null | cut -c1-120)"
     return 1
   fi
+
+  # A navigation that silently did not happen leaves the page on about:blank
+  # and every later assertion fails for the wrong reason. Assert the landed
+  # URL so that failure mode is loud and attributed here.
+  landed="$(_nav_get "/session/${_NAV_SID}/url" | jq -r '.value // empty' 2> /dev/null)"
+  case "$landed" in
+    '' | *about:blank*)
+      _nav_fail "$label" "page stayed on '${landed:-nothing}'"
+      return 1
+      ;;
+  esac
+
+  _nav_pass "$label"
 }
 
 nav_viewport() {
@@ -153,27 +291,34 @@ nav_viewport() {
   # default viewport list is mobile-first (BOUCLE_PREVIEW_VIEWPORTS starts at
   # 390x844); a parcours should open on the phone size unless it says why not.
   [ -n "$_NAV_BROKEN" ] && return 1
-  _nav_ab set viewport "$1" "$2" > /dev/null 2>&1 || true
+  _nav_post "/session/${_NAV_SID}/window/rect" \
+    "$(jq -cn --argjson w "$1" --argjson h "$2" '{x:0,y:0,width:$w,height:$h}')" \
+    > /dev/null 2>&1 || true
+  return 0
 }
 
 nav_click() {
-  local sel label
+  local sel label raw
   sel="$1"
   label="${2:-Clique sur $sel}"
   if [ -n "$_NAV_BROKEN" ]; then
     _nav_fail "$label" "$_NAV_BROKEN"
     return 1
   fi
-  if _nav_ab click "$sel" > /dev/null 2>&1; then
-    _nav_pass "$label"
-  else
-    _nav_fail "$label" "element not found or not clickable"
+  if ! _nav_find "$sel"; then
+    _nav_fail "$label" "element not found"
     return 1
   fi
+  raw="$(_nav_post "/session/${_NAV_SID}/element/${_NAV_ELEM}/click" '{}')"
+  if _nav_is_error "$raw"; then
+    _nav_fail "$label" "$(printf '%s' "$raw" | jq -r '.value.error // "not clickable"' 2> /dev/null)"
+    return 1
+  fi
+  _nav_pass "$label"
 }
 
 nav_fill() {
-  local sel value label
+  local sel value label raw
   sel="$1"
   value="$2"
   label="${3:-Saisit une valeur dans $sel}"
@@ -181,23 +326,28 @@ nav_fill() {
     _nav_fail "$label" "$_NAV_BROKEN"
     return 1
   fi
-  if _nav_ab fill "$sel" "$value" > /dev/null 2>&1; then
-    _nav_pass "$label"
-  else
-    _nav_fail "$label" "element not found or not fillable"
+  if ! _nav_find "$sel"; then
+    _nav_fail "$label" "element not found"
     return 1
   fi
+  raw="$(_nav_post "/session/${_NAV_SID}/element/${_NAV_ELEM}/value" \
+    "$(jq -cn --arg t "$value" '{text:$t}')")"
+  if _nav_is_error "$raw"; then
+    _nav_fail "$label" "$(printf '%s' "$raw" | jq -r '.value.error // "not fillable"' 2> /dev/null)"
+    return 1
+  fi
+  _nav_pass "$label"
 }
 
 # ── assertions ───────────────────────────────────────────────────────────
 
 # nav_is <visible|enabled|checked> <selector> [label]
 #
-# The whole point of this file: compare stdout to "true". agent-browser
-# returns exit 0 for BOTH "true" and "false" — only an absent element exits
-# non-zero — so an exit-code check would pass on a hidden element.
+# The whole point of this file: compare the VALUE to `true`. A hidden element
+# answers {"value": false} with HTTP 200, so a check on "did the request
+# succeed" would pass on a broken UI.
 nav_is() {
-  local state sel label out
+  local state sel label endpoint raw out
   state="$1"
   sel="$2"
   label="${3:-is $state $sel}"
@@ -207,26 +357,41 @@ nav_is() {
     return 1
   fi
 
-  out="$(_nav_ab is "$state" "$sel" 2> /dev/null || true)"
-  out="${out//[$'\t\r\n ']/}"
+  case "$state" in
+    visible) endpoint=displayed ;;
+    enabled) endpoint=enabled ;;
+    checked) endpoint=selected ;;
+    *)
+      _nav_fail "$label" "unknown state \"$state\" (expected visible, enabled or checked)"
+      return 1
+      ;;
+  esac
+
+  if ! _nav_find "$sel"; then
+    _nav_fail "$label" "element not found"
+    return 1
+  fi
+
+  raw="$(_nav_get "/session/${_NAV_SID}/element/${_NAV_ELEM}/${endpoint}")"
+  out="$(printf '%s' "$raw" \
+    | jq -r 'if (.value | type) == "boolean" then (.value | tostring) else "error" end' 2> /dev/null)"
 
   if [ "$out" = "true" ]; then
     _nav_pass "$label"
     return 0
   fi
-
   if [ "$out" = "false" ]; then
     _nav_fail "$label" "expected $state, got false"
   else
-    _nav_fail "$label" "element not found"
+    _nav_fail "$label" "could not read $endpoint"
   fi
   return 1
 }
 
 # nav_text <selector> <expected-substring> [label]
 #
-# Content assertion. `get text` prints the element's text and exits non-zero
-# when the element is absent; the substring comparison is ours.
+# Content assertion. The element's text comes from the browser; the substring
+# comparison is ours.
 nav_text() {
   local sel expected label out
   sel="$1"
@@ -237,11 +402,13 @@ nav_text() {
     _nav_fail "$label" "$_NAV_BROKEN"
     return 1
   fi
-
-  if ! out="$(_nav_ab get text "$sel" 2> /dev/null)"; then
+  if ! _nav_find "$sel"; then
     _nav_fail "$label" "element not found"
     return 1
   fi
+
+  out="$(_nav_get "/session/${_NAV_SID}/element/${_NAV_ELEM}/text" \
+    | jq -r '.value // empty' 2> /dev/null)"
 
   case "$out" in
     *"$expected"*)
