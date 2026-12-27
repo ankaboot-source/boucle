@@ -741,6 +741,41 @@ PY
   assert_output --partial "ops-observe"
 }
 
+@test "CI: the ops-observe job receives every ops setting its collector reads" {
+  # The job had no mapping from the repository variables to its environment for
+  # the settings its collector reads; its first step stopped in GitHub Actions.
+  run python3 - << 'PY'
+import re
+import yaml
+
+wf = yaml.safe_load(open(".github/workflows/boucle.yml"))
+job = wf["jobs"]["ops-observe"]
+apply_job = wf["jobs"]["ops-apply"]
+given = set(job.get("env", {})) | set(wf.get("env", {}))
+scripts = "".join(open(p).read() for p in ("lib/boucle-ci/ops-observe.sh", "lib/boucle-ci/ops-common.sh"))
+runs = "".join(s.get("run", "") for s in job["steps"])
+pattern = r"BOUCLE_(?:OPS_[A-Z0-9_]+|RELEASE_TAG_PATTERN)"
+read = set(re.findall(pattern, scripts + runs))
+# what the collector hands to the next steps is not a setting the job receives
+handed = {"BOUCLE_OPS_E2E_EXIT", "BOUCLE_OPS_E2E_EVIDENCE_FILE"}
+for name in handed:
+    assert "export " + name + "=" in scripts, name
+produced = set(handed)
+for line in runs.splitlines():
+    if "GITHUB_ENV" in line or "GITHUB_OUTPUT" in line:
+        produced |= set(re.findall(r"(" + pattern + r")=", line))
+missing = read - given - produced
+assert not missing, "read by the collector, not given to ops-observe: " + ", ".join(sorted(missing))
+for name in sorted(read & set(apply_job.get("env", {}))):
+    if name == "BOUCLE_OPS_TARGET":
+        continue  # each job pins its own target
+    assert job["env"][name] == apply_job["env"][name], (name, job["env"][name], apply_job["env"][name])
+print("ok")
+PY
+  assert_success
+  assert_output "ok"
+}
+
 @test "e2e: consumes the ops-observe precomputed exit code and snapshot evidence" {
   printf '%s\n' '<!-- boucle:ops-snapshot v=1 -->' '## Fleet snapshot' 'fleet: ok=0 unreachable=0 failed=1' > "$BATS_TEST_TMPDIR/snapshot.md"
   run bash -c '
