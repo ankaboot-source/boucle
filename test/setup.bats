@@ -75,14 +75,14 @@ setup() {
 # executing it. We can extract it and test in isolation.
 
 @test "run wrapper echoes command in dry-run mode" {
-  run bash -c "DRY_RUN=true; source <(awk 'BEGIN{p=0} /^run\(\) \{/{p=1; print; next} p==1 && /^\}/{print; p=0; next} p==1{print}' bin/setup); run 'echo hello'"
+  run bash -c "DRY_RUN=true; source <(awk 'BEGIN{p=0} /^(redact_secrets|run)\(\) \{/{p=1; print; next} p==1 && /^\}/{print; p=0; next} p==1{print}' bin/setup); run 'echo hello'"
   assert_success
   assert_output --partial "echo hello"
   assert_output --partial "dry-run"
 }
 
 @test "run wrapper executes command in normal mode" {
-  run bash -c "DRY_RUN=false; source <(awk 'BEGIN{p=0} /^run\(\) \{/{p=1; print; next} p==1 && /^\}/{print; p=0; next} p==1{print}' bin/setup); run 'echo executed'"
+  run bash -c "DRY_RUN=false; source <(awk 'BEGIN{p=0} /^(redact_secrets|run)\(\) \{/{p=1; print; next} p==1 && /^\}/{print; p=0; next} p==1{print}' bin/setup); run 'echo executed'"
   assert_success
   assert_output "executed"
 }
@@ -172,5 +172,53 @@ gh_scopes() {
   assert_success
   refute_output "0"
   run grep -n -F 'case ",${_gh_scopes}," in' bin/setup
+  assert_failure
+}
+
+# ── run in dry-run mode: credentials ────────────────────────────────────────
+# The call sites build the command string in double quotes, so the secret's
+# VALUE reaches run(), and run() echoes the command string in dry-run mode.
+# These tests build the command the same way. The echo names a secret; it
+# never carries its value.
+
+run_wrapper_source="source <(awk 'BEGIN{p=0} /^(redact_secrets|run)\(\) \{/{p=1; print; next} p==1 && /^\}/{print; p=0; next} p==1{print}' bin/setup)"
+
+@test "run in dry-run mode echoes the command without the secret it carries" {
+  cmd='"echo \"$BOT_TOKEN\" | GH_TOKEN=\"$BOT_TOKEN\" gh secret set BOUCLE_TOKEN --repo owner/repo 2>/dev/null"'
+  run env DRY_RUN=true BOT_TOKEN='gho_theSecretValue0000000000000000AA' bash -c "$run_wrapper_source; run $cmd"
+  assert_success
+  refute_output --partial "theSecretValue"
+  assert_output --partial 'echo "<BOT_TOKEN>" | GH_TOKEN="<BOT_TOKEN>" gh secret set BOUCLE_TOKEN --repo owner/repo 2>/dev/null'
+}
+
+@test "run in dry-run mode redacts every secret the script can embed in a command" {
+  for name in BOT_TOKEN NEW_TOKEN CF_TOKEN LLM_API_KEY BOUCLE_LLM_API_KEY BOUCLE_FALLBACK_API_KEY; do
+    cmd="\"echo \$$name\""
+    run env DRY_RUN=true "$name=secret-of-$name-0000000000000000" bash -c "$run_wrapper_source; run $cmd"
+    assert_success
+    refute_output --partial "secret-of-$name"
+    assert_output --partial "echo <$name>"
+  done
+}
+
+@test "run in dry-run mode echoes a command that carries no secret unchanged" {
+  cmd='"gh variable set BOUCLE_ENABLED --body true"'
+  run env DRY_RUN=true bash -c "$run_wrapper_source; run $cmd"
+  assert_success
+  assert_output "  [dry-run] gh variable set BOUCLE_ENABLED --body true"
+}
+
+@test "run in normal mode executes the command with the real secret" {
+  cmd='"printf %s \"$BOT_TOKEN\""'
+  run env DRY_RUN=false BOT_TOKEN='gho_theSecretValue0000000000000000AA' bash -c "$run_wrapper_source; run $cmd"
+  assert_success
+  assert_output "gho_theSecretValue0000000000000000AA"
+}
+
+@test "the dry-run echo goes through redact_secrets, never verbatim" {
+  run grep -c 'redact_secrets "\$\*"' bin/setup
+  assert_success
+  refute_output "0"
+  run grep -n -F '[dry-run] $*' bin/setup
   assert_failure
 }

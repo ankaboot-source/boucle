@@ -563,10 +563,28 @@ export BOUCLE_TOKEN="$BOT_TOKEN"
 export BOUCLE_FORGE="$FORGE"
 export BOUCLE_FORGE_HOST="$HOST"
 
+# redact_secrets STRING — print STRING with the value of every secret this
+# script holds replaced by a placeholder that names the secret.
+#
+# run() echoes the command string in dry-run mode, and the command strings
+# carry their credentials inline (`GH_TOKEN="$BOT_TOKEN" gh …`, `echo "$CF_TOKEN"
+# | gh secret set …`). A dry-run log is kept, pasted and scraped like any other
+# log, so the echo must never carry a credential: it names the secret instead.
+# A secret variable newly embedded in a command string MUST be added here.
+redact_secrets() {
+  local out="$1" name value
+  for name in BOT_TOKEN NEW_TOKEN CF_TOKEN LLM_API_KEY BOUCLE_LLM_API_KEY BOUCLE_FALLBACK_API_KEY; do
+    value="${!name:-}"
+    [ -n "$value" ] || continue
+    out="${out//"$value"/<${name}>}"
+  done
+  printf '%s\n' "$out"
+}
+
 # Dry-run wrapper
 run() {
   if [ "$DRY_RUN" = "true" ]; then
-    echo "  [dry-run] $*"
+    echo "  [dry-run] $(redact_secrets "$*")"
   else
     # shellcheck disable=SC2294 # intentional: re-exec the caller's command string
     eval "$@"
