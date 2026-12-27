@@ -576,9 +576,11 @@ match the worker's `boucle/*/discarded-*` tags, or when the GitHub plan
 cannot scope a secret to an environment. It names every violated gate and
 changes nothing.
 
-Setup prints the two public keys as complete `authorized_keys` lines. Install
-them on the fleet hosts; the private keys exist only as environment-scoped
-secrets and are never printed.
+Setup prints the two public keys as complete `authorized_keys` lines and
+publishes them as the ordinary variables `BOUCLE_OPS_OBSERVE_PUBKEY` and
+`BOUCLE_OPS_APPLY_PUBKEY`. Install those lines on the fleet hosts; the private
+keys exist only as environment-scoped secrets and are never printed. The
+collector and apply jobs use them to tell the human exactly what is missing.
 
 Re-run setup to refresh the public variables in place; the private keys are
 never regenerated unless you pass `--ops-observe-key-path` or

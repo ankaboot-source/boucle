@@ -97,6 +97,52 @@ ops_helpers() {
   assert_output --partial "ansible_user: boucle-ops"
 }
 
+@test "ops_ci_public_var_set writes and refreshes the complete authorized_keys line" {
+  tmp="$(mktemp -d)"
+  cat > "$tmp/glab" << 'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$GLAB_LOG"
+if [[ "$*" == *"/variables/BOUCLE_OPS_OBSERVE_PUBKEY"* && "$*" != *"-X PUT"* && "$*" != *"-X POST"* ]]; then
+  [ -f "$GLAB_STATE" ] && printf '%s\n' '{"key":"BOUCLE_OPS_OBSERVE_PUBKEY","value":"old"}'
+fi
+if [[ "$*" == *"-X POST"* || "$*" == *"-X PUT"* ]]; then
+  : > "$GLAB_STATE"
+fi
+SH
+  chmod +x "$tmp/glab"
+  export GLAB_LOG="$tmp/glab.log"
+  : > "$GLAB_LOG"
+  line='from="203.0.113.10",no-agent-forwarding,no-port-forwarding,no-X11-forwarding ssh-ed25519 AAAAC3Nza boucle-observe'
+  export GLAB_STATE="$tmp/glab.state"
+  run env -i PATH="$tmp:$PATH" HOME="$HOME" GLAB_LOG="$GLAB_LOG" GLAB_STATE="$GLAB_STATE" \
+    bash -c '
+      source <(sed -n "/^ops_ci_public_var_set()/,/^}/p" bin/setup)
+      log_pass() { printf "PASS %s\n" "$1"; }
+      log_skip() { printf "SKIP %s\n" "$1"; }
+      FORGE=gitlab HOST=gitlab.example.com PROJECT_ID=1 BOT_TOKEN=x DRY_RUN=false
+      ops_ci_public_var_set BOUCLE_OPS_OBSERVE_PUBKEY "$1"
+      ops_ci_public_var_set BOUCLE_OPS_OBSERVE_PUBKEY "$1"
+    ' _ "$line"
+  assert_success
+  assert_output --partial "PASS BOUCLE_OPS_OBSERVE_PUBKEY set (public key line)"
+  assert_output --partial "SKIP BOUCLE_OPS_OBSERVE_PUBKEY refreshed"
+  # First call creates (POST), second refreshes in place (PUT); both carry the
+  # exact contract line, options included.
+  [ "$(grep -c -- '--field value=' "$GLAB_LOG")" -eq 2 ]
+  grep -q 'from="203.0.113.10",no-agent-forwarding,no-port-forwarding,no-X11-forwarding ssh-ed25519 AAAAC3Nza boucle-observe' "$GLAB_LOG"
+  grep -q -- '-X PUT' "$GLAB_LOG"
+  rm -rf "$tmp"
+}
+
+@test "ops provision publishes both public-key variables" {
+  run grep -n 'BOUCLE_OPS_OBSERVE_PUBKEY' bin/setup
+  assert_success
+  run grep -n 'BOUCLE_OPS_APPLY_PUBKEY' bin/setup
+  assert_success
+}
+
+# ── CLI surface ─────────────────────────────────────────────────────────
+
 @test "bin/setup --help documents the ops profile and its flags" {
   run env -i PATH="$PATH" HOME="$HOME" bash bin/setup --help
   assert_success
