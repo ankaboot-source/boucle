@@ -69,14 +69,39 @@ ops_observe_cleanup() {
 ops_observe_probe() {
   cat << 'PROBE'
 set -u
+# Pending and security updates, read with no privilege at all (the observe
+# identity has no package-management right). Two sources, in order of
+# precision:
+#   1. apt-check (update-notifier): prints "<pending>;<security>" and is
+#      executable by any user. It is what Ubuntu's own motd reads.
+#   2. the world-readable file apt-check maintains, whose wording differs
+#      between releases ("<n> packages can be updated." / "<n> updates can be
+#      applied immediately." and, when stated, "<n> of these updates are
+#      security updates." or "<n> updates are security updates.").
+# An unstated count stays `-` (unknown), never 0: a host whose exposure could
+# not be read MUST NOT look healthy. The ESM line ("additional security
+# updates ... with ESM Apps") is not read: it counts packages Ubuntu Pro
+# would install, not pending security updates of the installed system.
 ua=/var/lib/update-notifier/updates-available
+apt_check=/usr/lib/update-notifier/apt-check
 pending_updates=-
 security_updates=-
-if [ -r "$ua" ]; then
-  pending_updates=$(sed -n 's/^\([0-9][0-9]*\) packages can be updated.*/\1/p' "$ua" 2>/dev/null | head -n 1)
-  security_updates=$(sed -n 's/^\([0-9][0-9]*\) updates are security updates.*/\1/p' "$ua" 2>/dev/null | head -n 1)
-  [ -n "$pending_updates" ] || pending_updates=0
-  [ -n "$security_updates" ] || security_updates=0
+if [ -x "$apt_check" ]; then
+  ac_out=$("$apt_check" 2>/dev/null | tr '\0' ';' | tr -d ' \n')
+  case "$ac_out" in
+    [0-9]*\;[0-9]*)
+      pending_updates=${ac_out%%;*}
+      security_updates=${ac_out#*;}
+      ;;
+  esac
+fi
+if [ "$pending_updates" = "-" ] && [ -r "$ua" ]; then
+  pending_updates=$(sed -n -e 's/^\([0-9][0-9]*\) packages can be updated.*/\1/p' -e 's/^\([0-9][0-9]*\) updates can be applied immediately.*/\1/p' "$ua" 2>/dev/null | head -n 1)
+  [ -n "$pending_updates" ] || pending_updates=-
+fi
+if [ "$security_updates" = "-" ] && [ -r "$ua" ]; then
+  security_updates=$(sed -n -e 's/^\([0-9][0-9]*\) of these updates are security updates.*/\1/p' -e 's/^\([0-9][0-9]*\) updates are security updates.*/\1/p' "$ua" 2>/dev/null | head -n 1)
+  [ -n "$security_updates" ] || security_updates=-
 fi
 printf 'pending_updates=%s\n' "$pending_updates"
 printf 'security_updates=%s\n' "$security_updates"
@@ -325,9 +350,13 @@ ops_observe_collect_host() {
   ssh_opts="$(ops_ssh_opts -i "${OPS_KEY_FILE}")"
   observed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ 2> /dev/null || echo unknown)"
 
+  # A non-zero SSH status is DATA here (UNREACHABLE, host-key mismatch), not a
+  # crash: under the caller's `set -e` (bin/boucle-ci) a bare `ssh …; rc=$?`
+  # would exit the job before the diagnostic is printed. `|| rc=$?` is the
+  # errexit-neutral form; an UNREACHABLE host is then listed, never fatal.
+  rc=0
   # shellcheck disable=SC2086 # ops_ssh_opts is a string of ssh options meant to word-split
-  ssh ${ssh_opts} "${user}@${host}" sh -s < "${probe_file}" > "${out_file}" 2> "${err_file}"
-  rc=$?
+  ssh ${ssh_opts} "${user}@${host}" sh -s < "${probe_file}" > "${out_file}" 2> "${err_file}" || rc=$?
 
   if [ "${rc}" -ne 0 ]; then
     stderr_text="$(head -c 2000 "${err_file}" 2> /dev/null || true)"
@@ -469,10 +498,10 @@ ops_observe_smoke_host() {
         fi
         ;;
       *)
+        rc=0
         # shellcheck disable=SC2086 # ops_ssh_opts is a string of ssh options meant to word-split
         # shellcheck disable=SC2029 # inventory command: it MUST reach the host unexpanded by the runner
-        ssh ${ssh_opts} "${user}@${host}" "${check}" > /dev/null 2> "${OPS_OBSERVE_TMP}/smoke.err"
-        rc=$?
+        ssh ${ssh_opts} "${user}@${host}" "${check}" > /dev/null 2> "${OPS_OBSERVE_TMP}/smoke.err" || rc=$?
         if [ "${rc}" -eq 0 ]; then
           echo "smoke: ${host} PASS: ${check}"
         else
