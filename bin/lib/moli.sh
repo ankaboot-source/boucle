@@ -85,7 +85,10 @@ boucle_moli_download() {
     rm -rf "$_moli_tmp"
     return 1
   fi
-  mv "$_moli_found" "${_moli_dest}/moli" || { rm -rf "$_moli_tmp"; return 1; }
+  mv "$_moli_found" "${_moli_dest}/moli" || {
+    rm -rf "$_moli_tmp"
+    return 1
+  }
   chmod +x "${_moli_dest}/moli"
   rm -rf "$_moli_tmp"
   return 0
