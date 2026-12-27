@@ -509,6 +509,104 @@ hidden outline" '{iid: 15, title: "T", description: $d, labels: []}')
   [ -z "$stderr" ]
 }
 
+@test "ri_digest: every numbered question of a triage note starts on the asked line" {
+  local issue notes pad q1 q2 q3
+  pad=$(printf 'x%.0s' {1..300})
+  q1="1. QONE-${pad}"
+  q2="2. QTWO-${pad}"
+  q3="3. QTHREE-${pad}"
+  issue='{"iid": 21, "title": "T", "description": "", "labels": []}'
+  notes=$(jq -n --arg q1 "$q1" --arg q2 "$q2" --arg q3 "$q3" '[
+    {
+      id: 2,
+      body: "1 - yes, 2 - ALL",
+      author: { username: "alice" }, system: false, created_at: "2026-01-02T00:00:00Z"
+    },
+    {
+      id: 1,
+      body: ("<!-- boucle:triage v=1 -->\n## TL;DR\nSummary.\n\n## Questions\n"
+        + $q1 + "\n" + $q2 + "\n" + $q3),
+      author: { username: "triage" }, system: false, created_at: "2026-01-01T00:00:00Z"
+    }
+  ]')
+  run bash -c 'forge_init() { :; }; source bin/related-issues; ri_digest "$1" "$2"' _ "$issue" "$notes"
+  assert_success
+  assert_output --partial "[triage asked] 1. QONE-"
+  assert_output --partial "2. QTWO-"
+  assert_output --partial "3. QTHREE-"
+  [ "$(line_of '[triage asked] 1. QONE-')" -lt "$(line_of '[alice] 1 - yes, 2 - ALL')" ]
+}
+
+@test "ri_digest: bulleted questions with a wrapped continuation line stay one item" {
+  local issue notes pad continuation
+  pad=$(printf 'a%.0s' {1..200})
+  continuation="  CONTSTART${pad}"
+  issue='{"iid": 22, "title": "T", "description": "", "labels": []}'
+  notes=$(jq -n --arg cont "$continuation" '[
+    {
+      id: 2,
+      body: "answer",
+      author: { username: "alice" }, system: false, created_at: "2026-01-02T00:00:00Z"
+    },
+    {
+      id: 1,
+      body: ("<!-- boucle:triage v=1 -->\n## TL;DR\nSummary.\n\n## Questions\n"
+        + "- FIRSTLINE\n" + $cont + "\n- SECONDITEM"),
+      author: { username: "triage" }, system: false, created_at: "2026-01-01T00:00:00Z"
+    }
+  ]')
+  run bash -c 'forge_init() { :; }; source bin/related-issues; ri_digest "$1" "$2"' _ "$issue" "$notes"
+  assert_success
+  assert_output --partial "[triage asked] - FIRSTLINE CONTSTART"
+  assert_output --partial "- SECONDITEM"
+  # One capped item only: the continuation belongs to the first bullet,
+  # not to an item of its own.
+  [ "$(printf '%s\n' "$output" | grep -oF ' […]' | wc -l | tr -d ' ')" = "1" ]
+}
+
+@test "ri_digest: two triage rounds share the 600-character asked budget" {
+  local issue notes pad line text
+  pad=$(printf 'y%.0s' {1..300})
+  issue='{"iid": 23, "title": "T", "description": "", "labels": []}'
+  notes=$(jq -n --arg pad "$pad" '[
+    {
+      id: 4,
+      body: "answer two",
+      author: { username: "bob" }, system: false, created_at: "2026-01-04T00:00:00Z"
+    },
+    {
+      id: 3,
+      body: ("<!-- boucle:triage v=1 -->\n## TL;DR\nSecond summary.\n\n## Questions\n"
+        + "1. R2ONE-" + $pad + "\n2. R2TWO-" + $pad + "\n3. R2THREE-" + $pad),
+      author: { username: "triage" }, system: false, created_at: "2026-01-03T00:00:00Z"
+    },
+    {
+      id: 2,
+      body: "answer one",
+      author: { username: "alice" }, system: false, created_at: "2026-01-02T00:00:00Z"
+    },
+    {
+      id: 1,
+      body: ("<!-- boucle:triage v=1 -->\n## TL;DR\nFirst summary.\n\n## Questions\n"
+        + "1. R1ONE-" + $pad + "\n2. R1TWO-" + $pad + "\n3. R1THREE-" + $pad),
+      author: { username: "triage" }, system: false, created_at: "2026-01-01T00:00:00Z"
+    }
+  ]')
+  run bash -c 'forge_init() { :; }; source bin/related-issues; ri_digest "$1" "$2"' _ "$issue" "$notes"
+  assert_success
+  assert_output --partial "R1ONE-"
+  assert_output --partial "R1TWO-"
+  assert_output --partial "R1THREE-"
+  assert_output --partial "R2ONE-"
+  assert_output --partial "R2TWO-"
+  assert_output --partial "R2THREE-"
+  [ "$(printf '%s\n' "$output" | grep -cF '[triage asked] ')" = "2" ]
+  while IFS= read -r line; do
+    text="${line#*] }"
+    [ "$(printf '%s' "$text" | LC_ALL=C.utf8 wc -m | tr -d ' ')" -le 300 ]
+  done <<< "$(printf '%s\n' "$output" | grep -F '[triage asked] ')"
+}
+
 @test "ri_cap: truncates at 2000 characters, never inside a character, and says so" {
   local text
   text=$(printf 'é%.0s' {1..3000})
