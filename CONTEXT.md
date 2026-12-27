@@ -213,8 +213,12 @@ Contributions to boucle must align with this line.
 - **`<video>` is not painted**: Moli does not pursue media playback, so a
   hero video reads as a flat background in the mockup a human approves.
   This is an ACCEPTED limit, not a defect: the renderer MUST NOT
-  substitute the `poster` frame, and `test/preview-check.bats` pins the
-  behaviour so it is not "fixed" later by someone who has not read #391.
+  substitute the `poster` frame. `test/preview-check.bats` pins the
+  accepted OUTCOME — a page covered by a `<video>` still captures — and
+  states the prohibition where whoever next touches the renderer will
+  read it. It deliberately does NOT assert that the video area is blank:
+  that would pin Moli's painting rather than boucle's decision, and it
+  would go red the day Moli legitimately starts painting a poster frame.
 - **Webhook without work**: a webhook that does not produce a
   `.boucle-issue` file must NEVER consume a runner silently. The
   `dispatch` EXIT trap fails the job if no work is produced.

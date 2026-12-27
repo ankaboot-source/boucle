@@ -180,17 +180,21 @@ PY
 # exactly the class of regression boucle's audience (Product Builders,
 # not full-time developers) cannot read from a diff.
 
-_rp_have_browser() {
-  [ -n "${AGENT_BROWSER_EXECUTABLE_PATH:-}" ] && [ -x "${AGENT_BROWSER_EXECUTABLE_PATH}" ] && return 0
-  [ -n "${BOUCLE_CHROME:-}" ] && [ -x "${BOUCLE_CHROME}" ] && return 0
-  for c in chromium chromium-browser google-chrome google-chrome-stable; do
-    command -v "$c" > /dev/null 2>&1 && return 0
-  done
-  return 1
-}
-
-_rp_have_agent_browser() {
-  command -v agent-browser > /dev/null 2>&1 || [ -x /tmp/node_modules/.bin/agent-browser ]
+# A usable Moli is not "a binary exists". bin/lib/moli.sh refuses a build
+# without `fetch --viewport` (>= 1.1.29): below it the capture cannot be sized
+# and every viewport would silently come out at the default. This runs the
+# SAME probe, in the same resolution order — $BOUCLE_MOLI first, then PATH — so
+# a skip here means exactly what render-preview would say on that runner.
+# There is no browser fallback to consult: Chromium and agent-browser are gone
+# with the stack they belonged to (issue #391), and AGENT_BROWSER_EXECUTABLE_PATH
+# is no longer set by docker/Dockerfile.agents.
+_rp_have_moli() {
+  _rp_bin="${BOUCLE_MOLI:-}"
+  if [ -z "$_rp_bin" ]; then
+    _rp_bin="$(command -v moli 2> /dev/null)" || return 1
+  fi
+  [ -n "$_rp_bin" ] || return 1
+  "$_rp_bin" fetch --help 2> /dev/null | grep -q -- --viewport
 }
 
 @test "render-preview: defaults to one phone and one desktop viewport" {
@@ -274,9 +278,22 @@ print(f"{(ink / total if total else 0):.3f}")
 INKPY
 }
 
+# PNG pixel dimensions, or a non-zero exit when the file is not a PNG. The
+# .dpr test needs it: the sidecar factor has to describe the image that was
+# actually written, and a number in a file next to a PNG proves nothing.
+_rp_png_dims() {
+  python3 - "$1" <<'DIMPY'
+import struct, sys
+with open(sys.argv[1], 'rb') as fh:
+    d = fh.read(24)
+if d[:8] != b'\x89PNG\r\n\x1a\n' or d[12:16] != b'IHDR':
+    sys.exit(1)
+print('%dx%d' % struct.unpack('>II', d[16:24]))
+DIMPY
+}
+
 @test "render-preview: an entirely malformed viewport list falls back to the defaults" {
-  _rp_have_agent_browser || skip "agent-browser not installed"
-  _rp_have_browser || skip "no browser available"
+  _rp_have_moli || skip "no usable Moli (needs 'fetch --viewport', >= 1.1.29)"
   cat > "$BATS_TEST_TMPDIR/preview.html" <<'HTML'
 <!doctype html><meta charset="utf-8"><title>fixture</title><body style="background:#5b5bd6">
 HTML
@@ -288,8 +305,7 @@ HTML
 }
 
 @test "render-preview: a valid viewport that fails to render is not retried with the defaults" {
-  _rp_have_agent_browser || skip "agent-browser not installed"
-  _rp_have_browser || skip "no browser available"
+  _rp_have_moli || skip "no usable Moli (needs 'fetch --viewport', >= 1.1.29)"
   # Regression: the fallback keyed on "nothing was produced" instead of
   # "nothing parsed", so an unreachable page was re-rendered once per default
   # viewport, burying the real error under repeats.
@@ -302,8 +318,7 @@ HTML
 }
 
 @test "render-preview: renders one non-blank PNG per viewport" {
-  _rp_have_agent_browser || skip "agent-browser not installed"
-  _rp_have_browser || skip "no browser available"
+  _rp_have_moli || skip "no usable Moli (needs 'fetch --viewport', >= 1.1.29)"
   cat > "$BATS_TEST_TMPDIR/preview.html" <<'HTML'
 <!doctype html><meta charset="utf-8"><title>fixture</title>
 <style>body{margin:0;background:#5b5bd6}.b{width:60%;height:180px;background:#22c55e;margin:20px auto}</style>
@@ -323,6 +338,81 @@ HTML
   [ "$status" -eq 0 ] || fail "capture looks blank (ink ratio $ratio)"
 }
 
+# ── Accepted limit: <video> is not painted (#391) ───────────────────────
+# Moli states it does not pursue media playback, so a <video> contributes its
+# CSS background and nothing else. The decision recorded on issue #391 is to
+# ACCEPT that limitation and NOT to substitute the `poster` frame: a poster is
+# a still the page never showed, and a preview the human approves a spec on
+# must not contain content the real page does not display.
+#
+# The assertion is deliberately about the capture SUCCEEDING — a page whose
+# first viewport is covered by a <video> renders, exits 0, and produces a real
+# PNG at the expected path. It does NOT assert that the video area is blank:
+# that would pin an implementation detail of Moli's painting rather than
+# boucle's decision, and would turn red the day Moli starts painting a poster
+# frame. This test exists to stop a future session from "fixing" the unpainted
+# area by substituting poster.
+@test "render-preview: a page covered by a <video> still captures (unpainted video is accepted, no poster substitution)" {
+  _rp_have_moli || skip "no usable Moli (needs 'fetch --viewport', >= 1.1.29)"
+  # The `poster` attribute is present on purpose: it is what a substitution
+  # would paint, and its presence in the fixture is not asserted on either way.
+  # The source file does not exist — the element's box, not its media, is the
+  # point, and a missing resource must not fail the capture.
+  cat > "$BATS_TEST_TMPDIR/video.html" <<'HTML'
+<!doctype html><meta charset="utf-8"><title>video</title>
+<style>body{margin:0;background:#5b5bd6}
+video{display:block;width:800px;height:600px;background:#22c55e}</style>
+<video controls poster="data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACwAAAAAAQABAAACAkQBADs=">
+  <source src="hero.mp4" type="video/mp4">
+</video>
+HTML
+  BOUCLE_PREVIEW_VIEWPORTS='800x600' \
+    run bin/render-preview "$BATS_TEST_TMPDIR/video.html" "$BATS_TEST_TMPDIR/video.png"
+  assert_success
+  [ -s "$BATS_TEST_TMPDIR/video-800x600.png" ] || fail "a page with a <video> produced no PNG"
+  [ "$(_rp_png_dims "$BATS_TEST_TMPDIR/video-800x600.png")" = "800x600" ]
+  # 800×600 is nowhere near the 128 MiB decoded-image ceiling, so this capture
+  # must be pixel-exact: no .dpr sidecar.
+  [ ! -e "$BATS_TEST_TMPDIR/video-800x600.png.dpr" ]
+}
+
+# ── The decoded-image ceiling (#391) ─────────────────────────────────────
+# Moli caps decoded images at 128 MiB and the cap is not configurable. A
+# full-page capture is width × height × 4 × dpr² bytes, so at dpr 1 the ceiling
+# is 134217728 / (4 × width) — 20 971 px at 1600. Over it the capture fails
+# outright. bin/render-preview retries at a reduced device scale factor rather
+# than losing the viewport, and writes the factor into <target>.dpr, because a
+# caller that does not know the image is half-resolution reviews it as
+# pixel-exact.
+@test "render-preview: a page over the decoded-image ceiling keeps the viewport and writes a .dpr sidecar" {
+  _rp_have_moli || skip "no usable Moli (needs 'fetch --viewport', >= 1.1.29)"
+  # The fixture is built here on purpose: the ceiling is a function of the
+  # requested width (134217728 / (4 × 1600) = 20 971 px), and the test must not
+  # depend on a file outside the repo. 24 000 px is over at dpr 1 and fits at
+  # 0.5 (800 × 12 000 pixels).
+  cat > "$BATS_TEST_TMPDIR/tall.html" <<'HTML'
+<!doctype html><meta charset="utf-8"><title>tall</title>
+<style>body{margin:0;background:#5b5bd6}#tall{height:24000px;background:#22c55e}</style>
+<div id="tall"></div>
+HTML
+  # The sweep is not what this test is about, and its default 10 s budget is
+  # spent twice (dpr 1, then 0.5). Shrink it with render-preview's documented
+  # knobs so the test costs seconds; only the settle timing changes.
+  BOUCLE_PREVIEW_VIEWPORTS='1600x900' \
+    BOUCLE_PREVIEW_SETTLE_MS=10 \
+    BOUCLE_PREVIEW_SWEEP_MIN_SETTLE_MS=10 \
+    BOUCLE_PREVIEW_SWEEP_BUDGET_MS=1000 \
+    run bin/render-preview "$BATS_TEST_TMPDIR/tall.html" "$BATS_TEST_TMPDIR/tall.png"
+  assert_success
+  assert_output --partial 'decoded-image budget'
+  assert_output --partial 'tall-1600x900.png'
+  [ -s "$BATS_TEST_TMPDIR/tall-1600x900.png" ]
+  [ -s "$BATS_TEST_TMPDIR/tall-1600x900.png.dpr" ] \
+    || fail "no .dpr sidecar: a half-resolution capture would be reviewed as pixel-exact"
+  [ "$(cat "$BATS_TEST_TMPDIR/tall-1600x900.png.dpr")" = "0.5" ]
+  [ "$(_rp_png_dims "$BATS_TEST_TMPDIR/tall-1600x900.png")" = "800x12000" ]
+}
+
 @test "triage preview: viewport uploads respect the total attachment budget" {
   run grep -q 'BOUCLE_IMAGE_TOTAL_MAX_BYTES' lib/boucle-ci/triage.sh
   assert_success
@@ -335,7 +425,7 @@ HTML
   assert_success
 }
 
-@test "triage preview: BOUCLE_PREVIEW_DISABLE still skips Chromium entirely" {
+@test "triage preview: BOUCLE_PREVIEW_DISABLE still skips the render entirely" {
   run grep -q 'BOUCLE_PREVIEW_DISABLE:-false' lib/boucle-ci/triage.sh
   assert_success
 }
