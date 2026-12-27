@@ -260,6 +260,10 @@ for fragment in (
     "github.event_name == 'push'",
     "github.event.repository.default_branch",
     "vars.BOUCLE_ENABLED != 'false'",
+    # The repo-wide invariant every job but ops-apply carries
+    # (test/ops-apply.bats). The default-branch ref comparison already
+    # excludes a tag, but the explicit guard is the contract.
+    "github.ref_type != 'tag'",
 ):
     if fragment not in cond:
         sys.exit(f"missing from the if condition: {fragment}\n{cond}")
