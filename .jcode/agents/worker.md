@@ -131,7 +131,7 @@ You are the right author for a mechanical reason: you just wrote the markup, so 
 - **One acceptance criterion, one assertion.** Pass the criterion's own text as the assertion label: the reviewer builds its verdict checklist from those labels, so a label that does not name a criterion breaks the traceability.
 - **Mobile first.** Open with `nav_viewport 390 844` unless the criterion is about desktop layout.
 - **Assert the change, not the page.** An assertion that would already pass on the base branch proves nothing. If a criterion cannot be asserted through the browser (a build-time concern, a doc change), leave it out — an empty parcours is honest, a padded one is not.
-- **Never check `agent-browser is` by exit code.** It prints `false` and exits `0`. `nav_is` exists for exactly this and is the only correct way to assert element state.
+- **Never assert element state by whether the call succeeded.** A `display:none` element answers `{"value": false}` with HTTP 200 — only an absent element is an error — so a check on the call's success reports PASS on a broken UI. `nav_is` compares the value to the literal `true` and is the only correct way to assert element state.
 - **The file stays after merge.** It becomes the regression parcours for that feature and runs again post-merge against production via `BOUCLE_E2E_COMMAND`. When your change breaks an existing parcours, fix the parcours in the same MR — a UI change that invalidates a test must be visible in the diff, never silently repaired later.
 
 ## Non-goals are binding
