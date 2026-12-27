@@ -485,6 +485,25 @@ run_config_audit() {
     done
   fi
 
+  # ── Onboarding state that never persists (#410) ────────────────────
+  # Writing a project CI variable requires the Maintainer role on GitLab: a
+  # Developer bot's BOUCLE_ONBOARDED write fails silently, so every sweep
+  # re-reads an empty state. The forge marker now prevents duplicate welcome
+  # issues, but the state stays a cache and each pass re-checks the whole
+  # member list. Advisory only, and only on evidence: a welcome issue must
+  # already exist, which is what proves onboarding has run at all.
+  case "$(printf '%s' "${BOUCLE_ONBOARD_ENABLED:-false}" | tr '[:upper:]' '[:lower:]')" in
+    true | 1 | yes | on)
+      if [ -n "${BOUCLE_ONBOARDED:-}" ]; then
+        pass "onboarding state persists (BOUCLE_ONBOARDED is set)"
+      elif declare -F onboarding_any_welcome_issue > /dev/null 2>&1 && onboarding_any_welcome_issue; then
+        audit_advisory "onboarding is enabled but BOUCLE_ONBOARDED is absent while welcome issues already exist" \
+          "The state is not persisting: writing a project CI variable requires the Maintainer role on GitLab, so a Developer bot's write fails silently. Give the bot account Maintainer in https://${HOST}/${PROJECT_ID:-<project>}/-/project_members — the forge marker already prevents a duplicate welcome, but every sweep re-checks the member list."
+      fi
+      ;;
+    *) ;;
+  esac
+
   # Weighted so blockers dominate: a repo that cannot complete a loop must
   # not score well because everything else is tidy.
   local score=$((100 - AUDIT_BLOCKERS * 40 - AUDIT_DEGRADED * 15 - AUDIT_ADVISORIES * 3))
@@ -514,6 +533,19 @@ if [ "$AUDIT_MODE" -eq 1 ]; then
   # without lib/ still audits, with the advisory falling back to the raw var.
   # shellcheck source=/dev/null
   . "${BOUCLE_HOME:-.}/lib/boucle.sh" 2> /dev/null || true
+  # The onboarding advisory (#410) needs ONE forge read: with the switch on
+  # and BOUCLE_ONBOARDED absent, an existing welcome issue is the only
+  # evidence that the state is not persisting. Load the forge contract and
+  # the active backend fail-open — an install without bin/forge/ still
+  # audits, with that advisory silent, which is the safe answer.
+  if [ -n "$BOUCLE_HOME" ]; then
+    # shellcheck source=/dev/null
+    . "$BOUCLE_HOME/bin/forge/common.sh" 2> /dev/null || true
+    # shellcheck disable=SC1090
+    . "$BOUCLE_HOME/bin/forge/${FORGE}.sh" 2> /dev/null || true
+  fi
+  # shellcheck source=/dev/null
+  . "${BOUCLE_HOME:-.}/lib/boucle-ci/onboarding.sh" 2> /dev/null || true
   run_config_audit
   exit $?
 fi
