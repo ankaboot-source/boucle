@@ -208,9 +208,15 @@ merge-when-pipeline-succeeds (MWPS, lesson #42).
 
 ## 5. Agent runtime (jcode)
 
-`bin/jc` is the harness entrypoint (S3): it wraps jcode, scrubs secrets,
-enforces caps, runs the agent, and asserts side effects. Swapping to another
-coding agent = editing this one file.
+`bin/jc` is the harness entrypoint (S3): it wraps jcode, enforces caps, runs
+the agent, and asserts side effects. Every jcode launch runs under `env -i`
+with an explicit allowlist built by `jc_agent_env` (#202): the LLM keys named
+by the generated config, the forge token, the exported `JCODE_*` runtime
+block, `PATH`/`HOME`/`TMPDIR` and the enumerated non-secret `BOUCLE_*`
+configuration the child and its tool shells read. `BOUCLE_AGENT_ENV` adds
+consumer names (names, never values) and an invalid name refuses the launch.
+Log scrubbing remains a separate guarantee. Swapping to another coding agent
+= editing this one file.
 
 **Invocation** (`bin/jc:1160`):
 

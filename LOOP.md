@@ -834,7 +834,53 @@ release-tag pattern guard. The variables of this lane:
 
 ### Agent environment allowlist (#202)
 
-<!-- ops-docs(#202): this section is written by the #202 lane. -->
+`bin/jc` launches jcode under `env -i` with an explicit allowlist built by one
+function (`jc_agent_env`). The child process and every shell its tools open
+see only:
+
+- the LLM key variables named by the generated `config.toml` (`api_key_env`):
+  `BOUCLE_LLM_API_KEY`, `BOUCLE_FALLBACK_API_KEY`, plus the freeride catalog
+  keys (`BOUCLE_NVIDIA_API_KEY`, `BOUCLE_GROQ_API_KEY`,
+  `BOUCLE_CEREBRAS_API_KEY`, `BOUCLE_ZHIPU_API_KEY`,
+  `BOUCLE_CLOUDFLARE_API_KEY`, `BOUCLE_HUGGINGFACE_API_KEY`,
+  `BOUCLE_MISTRAL_API_KEY`) — derived from the catalog, never a second list;
+- `BOUCLE_TOKEN` (and `BOUCLE_BOT_TOKEN` where the CI sets it), the forge
+  credential the agent's `bin/forge-note` tool needs. It stays on the
+  log-scrub list;
+- the non-secret `JCODE_*` runtime block `bin/jc` exports;
+- `PATH`, `HOME` and `TMPDIR`;
+- the enumerated non-secret `BOUCLE_*` configuration the child and its tool
+  shells read by name: forge identity, role/model selection, workspace/state
+  paths and prompt context, `BOUCLE_DEPLOY_MODE`/`BOUCLE_REVIEW_MODE`, the
+  navigation/e2e tools and the retro helpers. The exact list lives in the
+  comment block above `jc_agent_env` in `bin/jc`, with each name's reader.
+
+MUST NOT add wildcard passthrough (`BOUCLE_*`, `JCODE_*` globs): the list is
+enumerated, and every launch site — primary, `BOUCLE_DRY_RUN=true`, the
+provider retry and the fallback launch — MUST go through `jc_agent_env`. Each
+launch emits one `[boucle:env-allowlist] names=N` line: a count, never a value
+and never the full name list. `test/jc-env-allowlist.bats` pins the behavior
+with a stub `jcode` that dumps its environment.
+
+Variables that MUST stay outside: `CLOUDFLARE_API_TOKEN` (deploy wrapper),
+`BOUCLE_UPSTREAM_TOKEN` (retro/upstream stage), `BOUCLE_TRIGGER_TOKEN`,
+`BOUCLE_GITHUB_TOKEN`, `GITHUB_TOKEN` and any other runner secret. The
+log-content scrub in `bin/jc` is a separate guarantee and is unchanged — the
+environment gate and the transcript scrub are two layers, not one.
+
+**Extending the allowlist.** A consumer that needs one more non-secret name in
+the agent environment sets `BOUCLE_AGENT_ENV` to a whitespace-separated list
+of variable NAMES (never values). Each name MUST match
+`[A-Za-z_][A-Za-z0-9_]*`; an invalid name refuses the launch with a clear
+message. A listed name passes its value only when the job environment sets it;
+an unset name leaves nothing behind and jcode still starts. Consumers that
+today pass custom names to their agents MUST move them to `BOUCLE_AGENT_ENV`
+at their next `bin/update`: an unlisted variable no longer crosses the launch
+line.
+
+The gate is engine-owned. To change the engine list, edit `bin/jc` upstream;
+a consumer edit is overwritten by the next `bin/update`. See
+[ARCHITECTURE.md](ARCHITECTURE.md) §5 (agent runtime).
 
 ### Fleet snapshot: `ops-observe` (#204)
 
