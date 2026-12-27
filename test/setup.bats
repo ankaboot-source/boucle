@@ -222,3 +222,63 @@ run_wrapper_source="source <(awk 'BEGIN{p=0} /^(redact_secrets|run)\(\) \{/{p=1;
   run grep -n -F '[dry-run] $*' bin/setup
   assert_failure
 }
+
+# ── default-branch protection on GitHub ─────────────────────────────────────
+# The protection request carries JSON with real nulls for its optional fields,
+# and the stage reports the answer of the forge, not the attempt.
+
+forge_branch_protect_source() {
+  awk -v fn="forge_branch_protect" '$0 ~ "^"fn"\\(\\) \\{" {p=1} p {print} p && /^}/ {exit}' bin/forge/github.sh
+}
+
+protect_stage_source="source <(awk 'BEGIN{p=0} /^(setup_protect_default_branch|run|log_pass|log_fail)\(\) \{/{p=1; print; next} p==1 && /^\}/{print; p=0; next} p==1{print}' bin/setup)"
+
+@test "forge_branch_protect sends a JSON body with real nulls for the optional fields" {
+  gh() { cat > "$BATS_TEST_TMPDIR/body"; }
+  export -f gh
+  run env BOUCLE_PROJECT_ID=owner/repo bash -c "$(forge_branch_protect_source); forge_branch_protect main 40 30"
+  assert_success
+  assert [ -s "$BATS_TEST_TMPDIR/body" ]
+  run jq -e '.required_pull_request_reviews.required_approving_review_count == 1
+    and .required_pull_request_reviews.dismiss_stale_reviews == true
+    and .allow_force_pushes == false
+    and .required_status_checks == null
+    and .enforce_admins == false
+    and .restrictions == null' "$BATS_TEST_TMPDIR/body"
+  assert_success
+}
+
+@test "forge_branch_protect fails when the forge call fails" {
+  gh() { return 1; }
+  export -f gh
+  run env BOUCLE_PROJECT_ID=owner/repo bash -c "$(forge_branch_protect_source); forge_branch_protect main 40 30"
+  assert_failure
+}
+
+@test "the protection stage reports a pass when the forge call succeeds" {
+  run env DRY_RUN=false DEFAULT_BRANCH=main PROTECT_PUSH=40 PROTECT_MERGE=30 PASS=0 FAIL=0 SKIP=0 \
+    bash -c "$protect_stage_source; forge_branch_protect() { return 0; }; setup_protect_default_branch"
+  assert_success
+  assert_output --partial "main protected (required PR reviews, no direct push)"
+  refute_output --partial "protection not applied"
+}
+
+@test "the protection stage reports the failure of the forge call" {
+  run env DRY_RUN=false DEFAULT_BRANCH=main PROTECT_PUSH=40 PROTECT_MERGE=30 PASS=0 FAIL=0 SKIP=0 \
+    bash -c "$protect_stage_source; forge_branch_protect() { return 1; }; setup_protect_default_branch"
+  assert_success
+  assert_output --partial "main protection not applied"
+  refute_output --partial "main protected"
+}
+
+@test "the setup stage prints its pass line only inside the branch of a successful call" {
+  run grep -c '^  setup_protect_default_branch$' bin/setup
+  assert_success
+  refute_output "0"
+  run bash -c "awk '/^setup_protect_default_branch\(\) \{/{p=1} p{print} p&&/^\}/{exit}' bin/setup"
+  assert_success
+  assert_line --regexp '^  if run "forge_branch_protect '
+  assert_line --regexp '^    log_pass "\$DEFAULT_BRANCH protected'
+  refute_line --regexp '^  log_pass '
+  assert_line --regexp '^    log_fail "\$DEFAULT_BRANCH protection not applied'
+}
