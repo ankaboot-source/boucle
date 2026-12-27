@@ -226,7 +226,134 @@ dockerfile() {
   assert_output --partial "unknown option: --rebuild"
 }
 
-# ── 6. the rule still covers the real Dockerfile ──────────────────────
+# ── 6. the job as declared ────────────────────────────────────────────
+
+need_yaml() {
+  command -v python3 > /dev/null 2>&1 || skip "python3 not installed"
+  python3 -c 'import yaml' 2> /dev/null || skip "PyYAML not installed"
+}
+
+# job_step_run <step-name-substring> — the `run:` body of the agents-image step
+# whose name contains the substring.
+job_step_run() {
+  need_yaml
+  python3 - "$1" <<'PY'
+import sys, yaml
+want = sys.argv[1]
+job = yaml.safe_load(open(".github/workflows/boucle.yml"))["jobs"]["agents-image"]
+for step in job["steps"]:
+    if want in step.get("name", ""):
+        print(step.get("run", ""))
+        break
+else:
+    sys.exit(f"no agents-image step whose name contains {want!r}")
+PY
+}
+
+@test "agents-image job: runs on a default-branch push only, never on a release tag or a fork event" {
+  need_yaml
+  run python3 - <<'PY'
+import sys, yaml
+job = yaml.safe_load(open(".github/workflows/boucle.yml"))["jobs"]["agents-image"]
+cond = " ".join(str(job["if"]).split())
+for fragment in (
+    "github.event_name == 'push'",
+    "github.event.repository.default_branch",
+    "vars.BOUCLE_ENABLED != 'false'",
+):
+    if fragment not in cond:
+        sys.exit(f"missing from the if condition: {fragment}\n{cond}")
+print(cond)
+PY
+  assert_success
+}
+
+@test "agents-image job: its own concurrency group, never cancelled — two pushes must not race :latest" {
+  need_yaml
+  run python3 - <<'PY'
+import sys, yaml
+job = yaml.safe_load(open(".github/workflows/boucle.yml"))["jobs"]["agents-image"]
+c = job.get("concurrency") or {}
+assert c.get("group") == "agents-image", c
+assert c.get("cancel-in-progress") is False, c
+print("ok")
+PY
+  assert_success
+}
+
+@test "agents-image job: the token reaches docker only on stdin, never on a command line" {
+  run job_step_run "Push to Docker Hub"
+  assert_success
+  assert_output --partial "--password-stdin"
+  refute_output --partial '--password "'
+  refute_output --partial "--password $"
+  refute_output --partial '-p "$token"'
+}
+
+@test "agents-image job: a missing secret fails the step before any write command runs" {
+  run job_step_run "Push to Docker Hub"
+  assert_success
+  # The guard names the missing secret and exits BEFORE login/tag/push.
+  local body="$output"
+  local guard_exit push_line
+  guard_exit="$(printf '%s\n' "$body" | grep -n 'exit 1' | head -1 | cut -d: -f1)"
+  push_line="$(printf '%s\n' "$body" | grep -n 'docker login' | head -1 | cut -d: -f1)"
+  [ -n "$guard_exit" ] || fail "no 'exit 1' guard in the push step"
+  [ -n "$push_line" ] || fail "no 'docker login' in the push step"
+  [ "$guard_exit" -lt "$push_line" ] \
+    || fail "the missing-secret guard ($guard_exit) must exit before docker login ($push_line)"
+  assert_output --partial "missing repository secret"
+}
+
+@test "agents-image job: login, tag x2, push x2, logout — in that order" {
+  run job_step_run "Push to Docker Hub"
+  assert_success
+  local order
+  order="$(printf '%s\n' "$output" \
+    | grep -oE '(^|[|&; ])docker (login|tag|push|logout)([ "]|$)' \
+    | awk '{print $2}' | tr '\n' ' ')"
+  [ "$order" = "login tag tag push push logout " ] \
+    || fail "docker call order is '$order', expected 'login tag tag push push logout '"
+}
+
+@test "agents-image job: every file the Dockerfile must stay in sync with is an image input" {
+  run job_step_run "Decide whether an input of the image changed"
+  assert_success
+  # The Dockerfile's header names the files whose pins it mirrors; each of them
+  # must trigger a rebuild, or a pin bump lands without the image following.
+  assert_output --partial "docker/Dockerfile.agents"
+  assert_output --partial ".gitlab-ci.yml"
+  assert_output --partial "bin/lib/moli.sh"
+  assert_output --partial "bin/check-mermaid"
+}
+
+@test "agents-image job: an unavailable before-commit rebuilds, never silently skips" {
+  run job_step_run "Decide whether an input of the image changed"
+  assert_success
+  assert_output --partial "0000000000000000000000000000000000000000"
+  assert_output --partial "git cat-file -e"
+  assert_output --partial "before-commit unavailable"
+}
+
+@test "agents-image job: the built image is verified against the Dockerfile before it is pushed" {
+  need_yaml
+  run python3 - <<'PY'
+import sys, yaml
+job = yaml.safe_load(open(".github/workflows/boucle.yml"))["jobs"]["agents-image"]
+names = [s.get("name", "") for s in job["steps"]]
+runs = {s.get("name", ""): s.get("run", "") for s in job["steps"]}
+verify = next(i for i, n in enumerate(names) if "Verify" in n)
+push = next(i for i, n in enumerate(names) if "Push" in n)
+if verify > push:
+    sys.exit(f"verify ({verify}) must come before push ({push}): {names}")
+if "check-agents-image --no-pull" not in runs[names[verify]]:
+    sys.exit(f"the verify step must judge the LOCAL build: {runs[names[verify]]!r}")
+print("ok")
+PY
+  assert_success
+}
+
+# ── 7. the rule still covers the real Dockerfile ──────────────────────
 
 @test "agents-image: the real Dockerfile's tool pins are all covered by the rule" {
   # Counted a DIFFERENT way than the script does it (grep/sed, not the script's
