@@ -10,7 +10,7 @@ Two reference documents for acceptance-test authoring and accessibility auditing
 ## References
 
 - **`references/testing-patterns.md`** — JavaScript/TypeScript testing patterns: Arrange-Act-Assert structure, naming conventions, common assertions, mock discipline, React/component testing, API/integration testing, Playwright E2E, and test anti-patterns. Stack-agnostic principles with JS/TS-specific syntax.
-- **`references/accessibility-checklist.md`** — WCAG 2.1 AA compliance checklist: keyboard navigation, focus management, ARIA patterns, live regions, testing tools (axe-core, pa11y, Lighthouse), and common anti-patterns.
+- **`references/accessibility-checklist.md`** — WCAG 2.2 AA compliance checklist: keyboard navigation, focus management, ARIA patterns, live regions, testing tools (axe-core, pa11y, Lighthouse), and common anti-patterns.
 
 ## When to load
 
