@@ -170,7 +170,12 @@ oneline() {
 # Needs jq; without it the message simply carries no position.
 fail_position() {
   command -v jq > /dev/null 2>&1 || return 0
-  "$MERMAN" lint --format json "$1" --compat "$COMPAT" 2> /dev/null \
+  # Under the same time limit as the parse: this is a decoration on a verdict
+  # the gate already holds, so a lint that hangs must cost the limit, never
+  # the job. Every other misbehaviour (non-JSON output, a crash, warnings
+  # with no error) simply yields no prefix.
+  # shellcheck disable=SC2086 # unquoted on purpose: empty when no timeout(1)
+  $TIMEOUT_BIN ${TIMEOUT_BIN:+$SECS} "$MERMAN" lint --format json "$1" --compat "$COMPAT" 2> /dev/null \
     | jq -r '[.diagnostics[]? | select(.severity == "error")] | first
            | if . == null then empty else "line \(.span.line), column \(.span.column): " end' 2> /dev/null \
     || true
