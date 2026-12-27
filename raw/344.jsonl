@@ -120,3 +120,4 @@
 {"timestamp":"2026-12-27T11:46:19Z","role":"gate","outcome":"unavailable","detail":"head abcdef1: checkout failed"}
 {"timestamp":"2026-12-27T11:57:22Z","role":"gate","outcome":"unavailable","detail":"head abcdef1: checkout failed"}
 {"timestamp":"2026-12-27T12:12:34Z","role":"gate","outcome":"unavailable","detail":"head abcdef1: checkout failed"}
+{"timestamp":"2026-12-27T12:20:23Z","role":"gate","outcome":"unavailable","detail":"head abcdef1: checkout failed"}
