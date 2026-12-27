@@ -173,6 +173,38 @@ forge_issue_list_all() {
     "/projects/$BOUCLE_PROJECT_ID/issues?state=$state&per_page=100" 2> /dev/null || echo "[]"
 }
 
+# forge_issue_list_closed_recent: one page of closed issues, newest-created
+# first (contract: bin/forge/common.sh). GitLab's /issues endpoint excludes
+# merge requests by nature. One request; on any failure (non-zero exit,
+# empty output, non-array JSON) print [] and return non-zero so callers can
+# tell an outage from a project without closed issues.
+forge_issue_list_closed_recent() {
+  local raw rc=0 out
+  raw=$(glab api --hostname "${BOUCLE_FORGE_HOST:-}" \
+    "/projects/${BOUCLE_PROJECT_ID:-}/issues?state=closed&per_page=100&order_by=created_at&sort=desc" 2> /dev/null) || rc=$?
+  if [ "$rc" -ne 0 ] || [ -z "$raw" ]; then
+    echo "[]"
+    return 1
+  fi
+  out=$(printf '%s' "$raw" | jq -c '
+    if type == "array" then
+      .[0:100] | map(select(type == "object") | {
+        iid: .iid,
+        title: (.title // ""),
+        description: (.description // ""),
+        state: (.state // ""),
+        labels: (.labels // []),
+        closed_at: (.closed_at // null)
+      })
+    else empty end
+  ' 2> /dev/null) || out=""
+  if [ -z "$out" ]; then
+    echo "[]"
+    return 1
+  fi
+  printf '%s\n' "$out"
+}
+
 forge_issue_count_by_label() {
   local label_csv="$1" state="$2"
   local data
