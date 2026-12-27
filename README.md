@@ -29,6 +29,7 @@ never touch the engine itself.
   - [Running without a bot account (mono-user)](#running-without-a-bot-account-mono-user)
   - [Advanced — dedicated runners](#advanced--dedicated-runners)
   - [Advanced — non-site installs](#advanced--non-site-installs)
+  - [Advanced — ops installs](#advanced--ops-installs)
 - [🗺️ Roadmap](#-roadmap)
 - [⚖️ License](#-license)
 - [📚 Docs](#-docs)
@@ -553,6 +554,40 @@ evidence and the exact variables it will set), waits for a 👍/👎 reaction or
 `profile: site|infra` reply, and applies the preset on confirmation — no agent
 run is burned while it waits. See [LOOP.md](LOOP.md) §First-issue profile
 determination (#186).
+
+### Advanced — ops installs
+
+An ops consumer runs boucle against a real fleet over SSH. The `ops` profile
+is the `infra` preset plus forge hardening: protected release tags, a
+Maintainer-only default branch, three environment-scoped SSH identities and
+pinned host keys.
+
+```bash
+.boucle/bin/setup --profile ops \
+  --ops-runner-tag <dedicated-runner-label> \
+  --ops-runner-ip <stable-egress-ip> \
+  --ops-hosts host1.example.org,host2.example.org \
+  --ops-accept-fingerprints
+```
+
+The install refuses before provisioning when `BOUCLE_OPS_RUNS_ON` is unset,
+when `BOUCLE_AUTOMERGE_ENABLED=true`, when the release-tag pattern would also
+match the worker's `boucle/*/discarded-*` tags, or when the GitHub plan
+cannot scope a secret to an environment. It names every violated gate and
+changes nothing.
+
+Setup prints the two public keys as complete `authorized_keys` lines and
+publishes them as the ordinary variables `BOUCLE_OPS_OBSERVE_PUBKEY` and
+`BOUCLE_OPS_APPLY_PUBKEY`. Install those lines on the fleet hosts; the private
+keys exist only as environment-scoped secrets and are never printed. The
+collector and apply jobs use them to tell the human exactly what is missing.
+
+Re-run setup to refresh the public variables in place; the private keys are
+never regenerated unless you pass `--ops-observe-key-path` or
+`--ops-apply-key-path`. Verify the tag guard with
+`.boucle/bin/setup --profile ops --verify` and audit the whole contract with
+`.boucle/bin/doctor --audit`. See [LOOP.md](LOOP.md) §Ops setup and forge
+protection (`bin/setup --profile ops`, #203).
 
 ## 🗺️ Roadmap
 

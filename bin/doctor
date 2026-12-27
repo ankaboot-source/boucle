@@ -503,6 +503,25 @@ run_config_audit() {
       ;;
     *) ;;
   esac
+  # ── Ops profile (#203) ───────────────────────────────────────────────
+  # The ops lane is fail-closed and has its own invariants. The same
+  # functions produce bin/setup's final audit lines, so the wording cannot
+  # drift. A non-ops install is completely untouched: the helper returns no
+  # finding unless BOUCLE_PROFILE=ops.
+  if [ "${BOUCLE_PROFILE:-}" = "ops" ] && type ops_audit_env_findings > /dev/null 2>&1; then
+    local ops_severity ops_title ops_remedy
+    while IFS=$'\t' read -r ops_severity ops_title ops_remedy; do
+      [ -n "${ops_title:-}" ] || continue
+      case "$ops_severity" in
+        BLOCKER) audit_blocker "$ops_title" "$ops_remedy" ;;
+        DEGRADED) audit_degraded "$ops_title" "$ops_remedy" ;;
+        *) audit_advisory "$ops_title" "$ops_remedy" ;;
+      esac
+    done < <(
+      ops_audit_env_findings
+      ops_audit_forge_findings
+    )
+  fi
 
   # Weighted so blockers dominate: a repo that cannot complete a loop must
   # not score well because everything else is tidy.
@@ -546,6 +565,14 @@ if [ "$AUDIT_MODE" -eq 1 ]; then
   fi
   # shellcheck source=/dev/null
   . "${BOUCLE_HOME:-.}/lib/boucle-ci/onboarding.sh" 2> /dev/null || true
+  # Ops audit helpers (#203): shared with bin/setup so the install and the
+  # doctor report the same wording. Function-only file; safe before a project
+  # is reachable.
+  # shellcheck source=/dev/null
+  . "${BOUCLE_HOME:-.}/lib/boucle-ci/doctor.sh" 2> /dev/null || true
+  # The release-pattern guard lives in ops-common.sh.
+  # shellcheck source=/dev/null
+  . "${BOUCLE_HOME:-.}/lib/boucle-ci/ops-common.sh" 2> /dev/null || true
   run_config_audit
   exit $?
 fi
