@@ -182,13 +182,13 @@ check_diagram_gate() {
 # was asked to approve a spec whose diagram rendered as an error box.
 #
 # "Looks right to the agent that wrote it" is not a check. This gate runs
-# the REAL Mermaid parser (bin/check-mermaid) over every ```mermaid fence in
-# the comment and blocks on a parse error, exactly the way the file and
-# diagram gates block on a marker mismatch.
+# a Mermaid parser that gives the forge's own verdict (bin/check-mermaid)
+# over every ```mermaid fence in the comment and blocks on a parse error,
+# exactly the way the file and diagram gates block on a marker mismatch.
 #
 # Fail-open on infrastructure, fail-closed on content:
 #   - no fence in the comment, gate disabled, checker missing, parser
-#     unavailable (exit 3: no node, no modules, no network) → return 0
+#     unavailable (exit 3: no merman-cli, no network) → return 0
 #   - a fence the parser REJECTS (exit 1) → block + re-trigger triage
 #
 # Retry bound: unlike the missing-diagram gate, a syntax error can be one

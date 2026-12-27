@@ -99,6 +99,7 @@ shaped the design.
 | Models | glm-5.3-flash (triage, e2e, retro), deepseek-v4.1-flash (worker, reviewer, retro-impl) — open-weight preference |
 | Knowledge graph | codebase-memory-mcp |
 | Browser | [Moli](https://github.com/lexmount/moli) — one Apache-2.0 Rust binary (V8 + Servo/Stylo + Taffy + Parley) for both preview rendering (`moli fetch`, one process per viewport) and the functional parcours (`moli serve`, WebDriver Classic over `curl` + `jq`). No Chromium, no Node on the browser path. |
+| Diagram syntax gate | [merman-cli](https://github.com/Latias94/merman) — one static Rust binary (MIT OR Apache-2.0), pinned and baked into the agents image. `bin/check-mermaid` runs one `parse` per ```mermaid fence; no Mermaid or jsdom npm tree, no Node on the gate path. |
 | Deployment | Pluggable: Cloudflare Pages (default), GitHub Pages, GitLab Pages, external (consumer's own CI) |
 | Tests | bats (shell), `bin/check-shell` (bash -n + shellcheck at info severity + trap-handler ordering + case exhaustiveness), shfmt |
 | Hooks | pre-commit |

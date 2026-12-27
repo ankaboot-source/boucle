@@ -114,7 +114,8 @@ caption that the Mermaid is a structural sketch of a type the skill renders as H
 
 A diagram the Mermaid parser rejects renders as an **error box**, not as a diagram
 (a real spec shipped one). `bin/check-mermaid` parses every `mermaid` fence in the
-spec with the real Mermaid parser and blocks the spec gate on a parse error, so these
+spec with a Mermaid parser that gives the forge's own verdict (`merman-cli`, parity-tested
+against mermaid.js 12.x) and blocks the spec gate on a parse error, so these
 are not style preferences — a spec that breaks one of them goes back to triage.
 
 Every rule below was verified against the parser; the wrong column is a real error,

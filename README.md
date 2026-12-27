@@ -506,7 +506,7 @@ BOUCLE_RUNS_ON = ["self-hosted", "linux", "x64"]
 
 **GitLab.** Agent jobs run on the pre-baked
 `docker.io/ankabootops/boucle-agents` image (node 22, glab, jcode, moli,
-mermaid/jsdom, python3, make/g++, codebase-memory-mcp), so
+merman-cli, python3, make/g++, codebase-memory-mcp), so
 docker executors skip the toolchain download. Every job pins `tags: []` to
 stay on a docker runner: a shell executor ignores `image:` entirely, and the
 `before_script` reinstalls glab/jcode/node but *not* the browser and diagram
