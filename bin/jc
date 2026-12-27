@@ -1430,7 +1430,10 @@ CI rejects any verdict whose marker SHA does not match the MR head."
       # (MET/NOT MET/UNCLEAR) in .image-descriptions.md. The reviewer
       # grades against those text descriptions, not a deployed URL.
       if [ -z "${BOUCLE_PREVIEW_URL:-}" ]; then
-        if [ "$(boucle_review_mode)" = "screenshot" ]; then
+        # BOUCLE_FRONT_IMPACT_NONE=1 (reviewer stage): the worker skipped the
+        # preview and the screenshots because the change has no front impact
+        # (#386). There is nothing visual to grade, whatever the review mode.
+        if [ "$(boucle_review_mode)" = "screenshot" ] && [ "${BOUCLE_FRONT_IMPACT_NONE:-}" != 1 ]; then
           prompt="${prompt}
 SCREENSHOT review mode (no deployed preview URL). The worker captured screenshots of the impacted pages and uploaded them to the MR. The vision model has reviewed each screenshot against the acceptance criteria — its per-criterion verdicts (MET/NOT MET/UNCLEAR with justifications) are in the image descriptions section below. Grade each acceptance criterion against those descriptions. Also review the MR diff (\$BOUCLE_MR_DIFF) for code quality. Note in your verdict that this was a screenshot review (no deployed preview).
 "
