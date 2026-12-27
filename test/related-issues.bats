@@ -745,6 +745,23 @@ hidden outline" '{iid: 15, title: "T", description: $d, labels: []}')
   refute_output --partial "OFFSET"
 }
 
+@test "ri_full: every answer comes with its questions, uncut" {
+  local issue notes long
+  long=$(printf 'w%.0s' {1..300})
+  issue=$(jq -n '{iid: 7, state: "closed", labels: ["boucle:done"], description: "Ask."}')
+  notes=$(jq -n --arg long "$long" '[
+    {body: "<!-- boucle:triage v=1 -->\n## Questions\nnone", author: {username: "bot"},
+      system: false, created_at: "2026-01-01T03:00:00Z"},
+    {body: "1 - yes, 2 - ALL", author: {username: "alice"},
+      system: false, created_at: "2026-01-01T02:00:00Z"},
+    {body: ("<!-- boucle:triage v=1 -->\n## Questions\n1. First \($long)END?\n2. Which scope?"),
+      author: {username: "bot"}, system: false, created_at: "2026-01-01T01:00:00Z"}]')
+  run bash -c 'forge_init() { :; }; source bin/related-issues; ri_full "$1" "$2"' _ "$issue" "$notes"
+  assert_success
+  [[ "$output" == *"[triage asked]"*"wEND?"*"2. Which scope?"*"[alice] 1 - yes, 2 - ALL"* ]]
+  [ "$(printf '%s\n' "$output" | grep -c 'triage asked')" -eq 1 ]
+}
+
 @test "digest and full view: a validated issue without its spec note says so" {
   local issue notes view
   issue=$(jq -n '{iid: 7, state: "closed", labels: ["boucle:done"],
