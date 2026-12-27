@@ -706,7 +706,7 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_METRICS_BRANCH` | `boucle/metrics` | Orphan branch holding the append-only measurement log. Shares no history with the consumer's code. |
 | `BOUCLE_METRICS_FILE` | `metrics.jsonl` | File on that branch: one JSON object per issue, plus `event=heartbeat` liveness rows with no issue data. |
 | `BOUCLE_METRICS_RAW_DIR` | `raw` | Directory on that branch holding `<issue>.jsonl` — the raw per-run health lines the summary row is computed from, pushed as they are written so they outlive the ephemeral job that produced them. ALWAYS compute a terminal summary row from the UNION of this durable log and the job-local `health.jsonl`, counting exact-duplicate lines once. A terminal job that runs without the state cache MUST NOT publish a `runs=0` row for a run this log proves happened. |
-| `BOUCLE_METRICS_SYNC` | `true` | Push each health line to the branch as it is appended. Opt-out, same falsy spellings as `BOUCLE_METRICS_ENABLED`. Turning it off costs a network round-trip per agent run and gives up the summary row for any issue whose terminal label is applied by a different job than the one that did the work — which is most of them. |
+| `BOUCLE_METRICS_SYNC` | `true` | Push each health line to the branch as it is appended. Opt-out, same falsy spellings as `BOUCLE_METRICS_ENABLED`. Turning it off costs a network round-trip per agent run and gives up the summary row for any issue whose terminal label is applied by a different job than the one that did the work — which is most of them. It also leaves a summary-only window: the retro digest then reads no per-issue file and flags the window `metrics_digest=degraded` (a warning, not a blackout). |
 | `BOUCLE_PROFILE` | *(empty)* | Install profile: `site` (a static site boucle builds and deploys), `infra` (a non-site repo: external deploy, diff review, command-mode e2e, neutral build — see [Non-site consumer (infra)](#non-site-consumer-infra)), or `auto` (defer the decision to the first triaged issue, #186 — see [First-issue profile determination](#first-issue-profile-determination-186)). Set by `bin/setup --profile ...` (written into the root shim as an explicit variable); an empty value is treated as `auto`. An explicit `site`/`infra` permanently suppresses the first-issue determination. |
 | `BOUCLE_DEPLOY_MODE` | `self` | Deploy mode: `self` (boucle runs `BOUCLE_DEPLOY_CMD`) or `external` (consumer's own CI/CD deploys). A repo that publishes nothing MUST use `external` — see [Non-static-site consumers](#non-static-site-consumers). |
 | `BOUCLE_DEPLOY_INLINE` | `false` | **GitLab only.** `true` builds inside the `deploy` job and excludes `build-site`, removing the `$BOUCLE_BUILD_OUTPUT` artifact upload/download (the slow part on slow runners). Ignored with `BOUCLE_DEPLOY_PROVIDER=gitlab-pages` — the `pages` job needs `build-site`'s artifact. See [Inline deploy](#inline-deploy-gitlab-only). |
@@ -1261,13 +1261,37 @@ its own completeness** before it renders:
   `fetched: yes`, `fetched: yes, 0 issue rows on the branch`, `fetch failed —
   <branch> unavailable (branch, credential or
   remote missing)` — plus the issue-row counts (in window / whole branch), the
-  **heartbeat count**, the per-issue row count and **two** timestamps: the
-  **last metrics row** (any row, heartbeat included) separates "the collector
-  stopped at date X" from "the collector never ran"; the **last issue row**
-  separates "the push path is alive" from "the measurement layer has produced a
-  row". A heartbeat is liveness evidence, never a measurement: it is excluded
-  from every issue-row count, from the coverage reconciliation and from the
-  per-issue list;
+  **measurement count**, the **heartbeat count**, the per-issue row count and
+  **two** timestamps: the **last metrics row** (any row, heartbeat included)
+  separates "the collector stopped at date X" from "the collector never ran";
+  the **last issue row** separates "the push path is alive" from "the
+  measurement layer has produced a row". A heartbeat is liveness evidence,
+  never a measurement: it is excluded from every issue-row count, from the
+  coverage reconciliation and from the per-issue list. A **measurement** is an
+  issue row that carries run facts — a coverage row (`coverage: no-data`) and a
+  degenerate shell row (`runs = 0`) are the gap, never a measurement, and the
+  last issue row MUST be the newest measurement;
+- the bounded per-issue fetch is **observable**: the line prints how many ids
+  the window query matched **before** the 40-issue bound, how many per-issue
+  files it read / found missing / found empty, and how many of the selected
+  issues **required** a file (the in-window measurements; a coverage/shell row
+  needs none). `fetch:` names why the fetch read zero or was partial —
+  `no-measurement`, `source-unavailable`, `empty-window`, `query-miss`,
+  `query-error`, `bound`, `raw-missing`, `raw-empty`, `raw-unusable`,
+  `partial`. `list:` names the id source; when the window query produced no id
+  the digest names the fallback it used (`raw-scan`, `raw-scan-empty`) instead
+  of compensating silently;
+- `issue rows: 0` beside a **window-internal** `last issue row` is an internal
+  **contradiction**, never a quiet window: the metrics summary backs at least
+  one measurement, yet the bounded fetch read no per-issue row. The data-source
+  line says `INCONSISTENT` (or `DEGRADED` for a partial/fallback fetch) and the
+  digest prints a machine-readable
+  `metrics_digest=degraded reason=<class> fetch=<state> fallback=<name>` line
+  on stdout. The retro stage turns it into a `::warning::` annotation and a
+  GitHub run-summary entry but stays green: the summary evidence exists and the
+  agent still analyses the window, and a deliberate `BOUCLE_METRICS_SYNC=false`
+  produces the same summary-only state. This is NOT a blackout class below; a
+  blackout remains the only digest condition that fails the stage;
 - the coverage denominator is **delivery issues only**, and a delivery is an
   issue the loop brought to a **terminal state**: it carries `boucle:done` or
   `boucle:human` when it closes. Every other close can have no collector row by
@@ -1332,7 +1356,10 @@ its own completeness** before it renders:
   for a fetch failure with no mirrored event either;
 - when the window has delivery issues, zero issue rows in it, **and** the branch
   has never carried an issue row, the digest also prints a **machine-readable**
-  `metrics_blackout=<cause>` line on stdout: `never-populated` (the branch was
+  `metrics_blackout=<cause>` line on stdout. That marker is reserved for the
+  total-evidence blackout; a degraded digest (above) prints its own
+  `metrics_digest=degraded …` line and never `metrics_blackout`. The causes are
+  `never-populated` (the branch was
   read and holds no issue row), `unreachable` (the branch could not be read at
   all), `wired-mid-window` (the hook is defined at the synced engine tip but
   landed after every terminal in this window) or `wired-failing` (a previous
