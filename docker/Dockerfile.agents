@@ -13,9 +13,9 @@
 #   - curl, jq, git, ca-certificates
 #   - make + g++                    — node-gyp (npm ci), and `make check`
 #   - procps + time                 — bin/jc peak-RSS accounting
-#   - glab 1.118.0                  — GitLab CLI (API calls)
-#   - gh 2.89.0                     — GitHub CLI (retro upstream posts, B4)
-#   - jcode v0.84.0                 — agent runtime (Rust binary, replaces opencode/pi)
+#   - glab 1.141.0                  — GitLab CLI (API calls)
+#   - gh 2.108.0                    — GitHub CLI (retro upstream posts, B4)
+#   - jcode v1.12.0                 — agent runtime (Rust binary, replaces opencode/pi)
 #   - codebase-memory-mcp           — knowledge-graph MCP server
 #   - moli 1.1.36                   — Rust browser: bin/render-preview (triage
 #                                     preview, worker screenshots) and
@@ -73,7 +73,7 @@ RUN apt-get update \
 # Keep in sync with GLAB_VER in .gitlab-ci.yml's before_script: that guard
 # reinstalls glab whenever the installed version differs, so a stale pin here
 # means every job re-downloads it and the bake buys nothing.
-ARG GLAB_VERSION=1.118.0
+ARG GLAB_VERSION=1.141.0
 RUN mkdir -p /tmp/glab \
     && curl -fsSL "https://gitlab.com/gitlab-org/cli/-/releases/v${GLAB_VERSION}/downloads/glab_${GLAB_VERSION}_linux_amd64.tar.gz" -o /tmp/glab.tar.gz \
     && tar -xzf /tmp/glab.tar.gz -C /tmp/glab \
@@ -87,7 +87,7 @@ RUN mkdir -p /tmp/glab \
 # in .gitlab-ci.yml's before_script (that guard reinstalls on mismatch, and
 # the before_script install is offline-safe: gh is fail-open for every
 # GitLab-native job).
-ARG GH_VERSION=2.89.0
+ARG GH_VERSION=2.108.0
 RUN mkdir -p /tmp/gh \
     && curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz" -o /tmp/gh.tar.gz \
     && tar -xzf /tmp/gh.tar.gz -C /tmp/gh \
@@ -100,10 +100,10 @@ RUN mkdir -p /tmp/gh \
 # .github/workflows/boucle.yml: that guard compares `jcode --version` to the
 # pin and reinstalls on a mismatch, so a stale pin here is a re-download on
 # every single job.
-# The version check runs with the same three env vars bin/jc exports: v0.84.0
+# The version check runs with the same three env vars bin/jc exports: jcode
 # phones home and prints a telemetry banner on first run, and an image build
 # is not the place to do either.
-ARG JCODE_VERSION=v0.84.0
+ARG JCODE_VERSION=v1.12.0
 RUN mkdir -p /tmp/jcode \
     && curl -fsSL "https://github.com/1jehuang/jcode/releases/download/${JCODE_VERSION}/jcode-linux-x86_64.tar.gz" -o /tmp/jcode.tar.gz \
     && tar -xzf /tmp/jcode.tar.gz -C /tmp/jcode \
