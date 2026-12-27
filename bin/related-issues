@@ -276,7 +276,10 @@ ri_cap() {
 # a TL;DR. HTML comments and details/summary lines never reach the output.
 #
 # Every character cap goes through ri_cap; the section extraction is a
-# line-oriented state machine on ^## / ^### headers and details lines.
+# line-oriented state machine on ^## / ^### headers and details lines. An
+# asked line splits its Questions section into items, caps each item at 110
+# characters, then caps the joined items at 600 / the number of asked lines,
+# so every question of every round keeps its beginning visible.
 ri_digest() {
   local issue_json="${1:-}"
   local notes_json="${2:-}"
@@ -305,6 +308,27 @@ ri_digest() {
         gsub("\\s+"; " ")
         | sub("^ "; "")
         | sub(" $"; "");
+
+      # Split a Questions section into items. A new item starts on a line
+      # beginning with <number>. / <number>) or "- " / "* " at column 1;
+      # every other line continues the current item. Text before the first
+      # item is an item of its own. Whitespace inside an item is collapsed.
+      def question_items:
+        split("\n")
+        | reduce .[] as $line (
+            {items: [], current: null};
+            if ($line | test("^([0-9]+[.)]|- |[*] )")) then
+              (if .current != null then .items += [.current] else . end)
+              | .current = $line
+            elif .current == null then
+              .current = $line
+            else
+              .current = (.current + " " + $line)
+            end
+          )
+        | (if .current != null then .items + [.current] else .items end)
+        | map(oneline)
+        | map(select(. != ""));
 
       def section($names):
         (split("\n") | map(sub("\r$"; "")))
@@ -358,10 +382,12 @@ ri_digest() {
       | ([ $notes[]
            | select(is_triage)
            | . as $t
-           | (($t.body | section(["Questions"])) | oneline) as $q
+           | ($t.body | section(["Questions"])) as $qs
+           | ($qs | oneline) as $q
            | {
                chrono: $t.chrono,
-               questions: (if ($q == "" or ($q | test("^(- )?none$"; "i"))) then "" else $q end)
+               questions: (if ($q == "" or ($q | test("^(- )?none$"; "i"))) then []
+                           else ($qs | question_items) end)
              }
          ]) as $triage
       | ([ $notes[]
@@ -375,9 +401,9 @@ ri_digest() {
            {items: [], asked: []};
            ([ $triage[] | select(.chrono < $h.chrono) ] | .[-1]) as $t
            | (if $t == null then .
-              elif $t.questions == "" then .
+              elif ($t.questions | length) == 0 then .
               elif (.asked | index($t.chrono)) != null then .
-              else .items += [{kind: "asked", text: $t.questions}]
+              else .items += [{kind: "asked", items: $t.questions}]
                 | .asked += [$t.chrono]
               end)
            | .items += [{kind: "note", user: $h.user, text: $h.text}]
@@ -427,18 +453,37 @@ ri_digest() {
     lines+=("$spec_block")
   fi
 
-  local count i kind user text
+  local count asked_count ask_limit i kind user text item n_items j questions
   count=$(jq -r '.exchange | length' <<< "$plan")
+  # Each asked line gets an equal share of the 600-character budget, so a
+  # reader still sees the beginning of every question of every round.
+  asked_count=$(jq -r '[.exchange[] | select(.kind == "asked")] | length' <<< "$plan")
+  ask_limit=600
+  if [ "$asked_count" -gt 0 ]; then
+    ask_limit=$((600 / asked_count))
+  fi
   if [ "$count" -gt 0 ]; then
     lines+=("Exchange:")
     i=0
     while [ "$i" -lt "$count" ]; do
       kind=$(jq -r ".exchange[$i].kind // \"\"" <<< "$plan")
-      text=$(jq -r ".exchange[$i].text // \"\"" <<< "$plan")
       if [ "$kind" = "asked" ]; then
-        lines+=("[triage asked] $(ri_cap "$text" 200)")
+        n_items=$(jq -r ".exchange[$i].items | length" <<< "$plan")
+        questions=""
+        j=0
+        while [ "$j" -lt "$n_items" ]; do
+          item=$(jq -r ".exchange[$i].items[$j] // \"\"" <<< "$plan")
+          if [ -z "$questions" ]; then
+            questions=$(ri_cap "$item" 110)
+          else
+            questions="$questions $(ri_cap "$item" 110)"
+          fi
+          j=$((j + 1))
+        done
+        lines+=("[triage asked] $(ri_cap "$questions" "$ask_limit")")
       else
         user=$(jq -r ".exchange[$i].user // \"\"" <<< "$plan")
+        text=$(jq -r ".exchange[$i].text // \"\"" <<< "$plan")
         lines+=("[$user] $(ri_cap "$text" 250)")
       fi
       i=$((i + 1))
