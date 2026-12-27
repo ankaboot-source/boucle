@@ -257,6 +257,14 @@ variables:
   BOUCLE_GATE_COMMAND: ""
   # Max seconds for the gate command (default 900). Exceeding it is a block.
   BOUCLE_GATE_COMMAND_TIMEOUT: "900"
+  # Front-impact gate (#386): a preview is published only when the change may
+  # touch the front. Space-separated globs (`*` inside one path segment, `**`
+  # across segments). Paths that prove a front impact whatever the other list
+  # says; `**` restores a preview for every change.
+  BOUCLE_FRONT_PATHS: ""
+  # Paths that never touch the front, added to the built-in defaults (your own
+  # non-site code). A path in neither list keeps its preview.
+  BOUCLE_NONFRONT_PATHS: ""
   # SHA marker probe path (relative to preview/live URL root)
   BOUCLE_PREVIEW_MARKER_PATH: "__boucle_commit__.txt"
   # Check out the engine submodule in consumer repos (.boucle/). No-op when

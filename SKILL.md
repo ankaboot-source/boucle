@@ -321,6 +321,7 @@ harness MUST use the markers correctly or dispatch will misroute its writes.
 |---|---|---|---|---|
 | `<!-- boucle:board v=1 -->` | `v=1` | boucle.sh:268 (status board body) | (informational — identifies the board issue) | Marks the status-board issue body. Dispatch skips `boucle:board`-labelled issues; this marker is the body's stamp. |
 | `<!-- boucle:catchup v=1 iid=N state=X target=Y -->` | `v=1 iid=<IID> state=<from> target=<to>` | catchup.sh (audit note on direct merge) | (informational — audit trail) | Posted when an MR is merged directly (not via the approval flow). `state` and `target` are bare detail words (`approval`, `done`) — no `boucle:` prefix. Records the state at merge time for audit. The `target` field is the terminal state the loop WOULD have applied pre-e2e-on-direct-merge; the actual terminal state is decided by the e2e verdict (PASS→done, FAIL/UNCERTAIN→human). An unrecognised detail state fails the catchup job non-zero instead of writing a note. |
+| `<!-- boucle:front-impact v=1 result=none -->` | `v=1 result=none` | worker job (`boucle_front_impact_preview_line`, at the end of the MR description's `Preview: none` line); `bin/boucle front-impact` prints the same line for a harness | reviewer stage (`boucle_mr_has_no_front_impact`; `bin/jc` reads the exported `BOUCLE_FRONT_IMPACT_NONE`) | The worker published no preview because the change has no front impact (#386). In screenshot mode only this marker tells a capture skipped on purpose from a missing one: the reviewer grades the MR diff. |
 | `<!-- boucle:commit sha=<hex> -->` | `sha=<short-sha>` | worker.sh:421-422 (in MR description + build marker) | (preview freshness assertion — worker.sh) | Anchors the MR/build to a commit SHA for preview freshness check (invariant I6-adjacent). |
 | `<!-- boucle:diagnostic v=1 iid=N class=X trigger=Y -->` | `v=1 iid=<IID> class=<failure-class> trigger=<trigger>` | boucle.sh:475 (escalation diagnostic) | (informational — structured escalation) | Replaces the generic "human intervention needed" note with a structured diagnostic (failure class + evidence + recommended action). |
 | `<!-- boucle:schedule id=<name> -->` | `id=<schedule-name>` | boucle.sh:201 (on scheduled issues) | boucle.sh (dedup — last firing marker) | Marks a scheduled issue with its template name. Used to prevent duplicate firings across sweeps. |
@@ -741,7 +742,7 @@ carry what `/boucle` observes.
 
 ### Commands
 
-The `bin/boucle` wrapper exposes nine verbs. Forge identity (project,
+The `bin/boucle` wrapper exposes ten verbs. Forge identity (project,
 host, forge type) is auto-detected from the `origin` git remote when CI
 vars are absent — see §Forge auth below.
 
@@ -756,6 +757,7 @@ vars are absent — see §Forge auth below.
 | `bin/boucle resume <iid>` | Loop resumes. If the worker branch (`boucle/<iid>-<slug>`) has commits ahead → `boucle:review` (reviewer + merger). Otherwise restores the previous label. |
 | `bin/boucle restart <iid>` | Loop takes the issue from scratch (`boucle:todo`). Does not restore previous state. |
 | `bin/boucle done <iid>` | Interactive-mode housekeeping. Closes an issue that carries **no** `boucle:*` label and is not bot-assigned (the harness owns it) once its work has landed: posts one stamped evidence note, deletes only the `boucle/<iid>` / `boucle/<iid>-*` branches, closes the issue and reads the state back, then cascades (parent close, dependent unblock). Refuses an issue the loop owns, and refuses to close without evidence of landed work (a merged MR on a `boucle/<iid>`-prefixed branch, or a commit on the default branch whose subject carries `(#<iid>)`). Idempotent on an already-closed issue. Shared primitive: dispatch calls it on the MR merge webhook for unowned issues, and the doctor's unlabelled scan calls it as a backstop (#357). |
+| `bin/boucle front-impact [branch]` | The deterministic front-impact verdict for the current branch (#386, LOOP.md §Front-impact gate): the rule the worker applies before publishing a preview, so a harness never decides by itself whether a change touches the front. Exit `1`: no front impact — prints the `Preview: none` line to paste in the MR description. Exit `0`: prints why the MR must carry a preview URL or an embedded screenshot. Reads `BOUCLE_PROFILE`, `BOUCLE_FRONT_PATHS` and `BOUCLE_NONFRONT_PATHS` from the environment, then the project's CI variables, then the root `.gitlab-ci.yml`. |
 
 ### Posting comments
 
