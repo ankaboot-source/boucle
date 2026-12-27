@@ -85,6 +85,21 @@ series_fixture() {
   [ "$(printf '%s\n' "$output" | cut -f2 | paste -sd, -)" = "10,20" ]
 }
 
+@test "ri_rank: a minimum shared-word count drops low-overlap documents" {
+  local fixture
+  fixture=$(printf 'Q\t100\t%s\t%s\nD\t10\t%s\t%s\nD\t11\t%s\t%s\n' \
+    'alpha bravo charlie delta echo' '' \
+    'alpha bravo charlie delta' 'unrelated prose here' \
+    'alpha bravo charlie delta echo' 'unrelated prose here')
+  run bash -c 'forge_init() { :; }; source bin/related-issues; ri_rank' <<< "$fixture"
+  assert_success
+  [ "$(printf '%s\n' "$output" | cut -f2 | sort | paste -sd, -)" = "10,11" ]
+
+  run bash -c 'forge_init() { :; }; source bin/related-issues; ri_rank 5' <<< "$fixture"
+  assert_success
+  [ "$(printf '%s\n' "$output" | cut -f2)" = "11" ]
+}
+
 @test "ri_select: keeps the best three above the floor and above half of the best" {
   local input expected
   input=$(printf '0.900\t41\n0.610\t42\n0.500\t43\n0.400\t44\n0.200\t45\n')
@@ -630,6 +645,123 @@ hidden outline" '{iid: 15, title: "T", description: $d, labels: []}')
   assert_output "short"
 }
 
+# ── delivery records are not exchange ─────────────────────────────────────
+
+@test "ri_digest: a delivery note at closing is dropped from the exchange, its MR URL stays" {
+  local issue notes
+  issue='{"iid": 50, "title": "T", "description": "", "state": "closed", "closed_at": "2026-01-05T10:00:00Z", "labels": ["boucle:done"]}'
+  notes=$(jq -n '[
+    {id: 3, body: "Merge verified: commit 1a2b3c4, MR !583 https://forge.example/group/project/-/merge_requests/583",
+     author: {username: "tool"}, system: false, created_at: "2026-01-05T10:00:00.442Z"},
+    {id: 2, body: "<!-- boucle:triage v=1 -->\n## Questions\n1. Is it ready?",
+     author: {username: "triage"}, system: false, created_at: "2026-01-05T09:30:00Z"},
+    {id: 1, body: "We ship it.", author: {username: "alice"}, system: false,
+     created_at: "2026-01-05T09:00:00Z"}
+  ]')
+
+  run bash -c 'forge_init() { :; }; source bin/related-issues; ri_digest "$1" "$2"' _ "$issue" "$notes"
+  assert_success
+  assert_output --partial "MR: https://forge.example/group/project/-/merge_requests/583"
+  assert_output --partial "[alice] We ship it."
+  refute_output --partial "Merge verified"
+  refute_output --partial "[tool]"
+  # The dropped note does not drag in the questions it would have answered.
+  refute_output --partial "[triage asked]"
+}
+
+@test "ri_digest: a refusal written at closing without an MR or commit reference is kept" {
+  local issue notes
+  issue='{"iid": 51, "title": "T", "description": "", "state": "closed", "closed_at": "2026-01-05T10:00:00Z", "labels": []}'
+  notes=$(jq -n '[
+    {id: 1, body: "I refuse this: it is not ready to ship.",
+     author: {username: "alice"}, system: false, created_at: "2026-01-05T10:05:00Z"}
+  ]')
+
+  run bash -c 'forge_init() { :; }; source bin/related-issues; ri_digest "$1" "$2"' _ "$issue" "$notes"
+  assert_success
+  assert_output --partial "[alice] I refuse this: it is not ready to ship."
+}
+
+@test "ri_digest: a note with an MR reference an hour before closing is kept" {
+  local issue notes
+  issue='{"iid": 52, "title": "T", "description": "", "state": "closed", "closed_at": "2026-01-05T10:00:00Z", "labels": []}'
+  notes=$(jq -n '[
+    {id: 1, body: "Merge verified: commit 1a2b3c4, MR !583",
+     author: {username: "tool"}, system: false, created_at: "2026-01-05T09:00:00Z"}
+  ]')
+
+  run bash -c 'forge_init() { :; }; source bin/related-issues; ri_digest "$1" "$2"' _ "$issue" "$notes"
+  assert_success
+  assert_output --partial "[tool] Merge verified: commit 1a2b3c4, MR !583"
+}
+
+@test "ri_digest: an open issue drops no delivery-like note" {
+  local issue notes
+  issue='{"iid": 53, "title": "T", "description": "", "state": "open", "closed_at": null, "labels": []}'
+  notes=$(jq -n '[
+    {id: 1, body: "Merge verified: commit 1a2b3c4, MR !583",
+     author: {username: "tool"}, system: false, created_at: "2026-01-05T10:00:00Z"}
+  ]')
+
+  run bash -c 'forge_init() { :; }; source bin/related-issues; ri_digest "$1" "$2"' _ "$issue" "$notes"
+  assert_success
+  assert_output --partial "[tool] Merge verified: commit 1a2b3c4, MR !583"
+}
+
+@test "ri_digest: each delivery reference form is recognised" {
+  local issue notes body
+  issue='{"iid": 54, "title": "T", "description": "", "state": "closed", "closed_at": "2026-01-05T10:00:00Z", "labels": []}'
+  for body in "MR !583 DELIVERED" "see https://forge.example/x/pull/42 DELIVERED" \
+    "commit abc1234 DELIVERED"; do
+    notes=$(jq -n --arg body "$body" '[
+      {id: 2, body: $body, author: {username: "tool"}, system: false,
+       created_at: "2026-01-05T10:00:00Z"},
+      {id: 1, body: "We ship it.", author: {username: "alice"}, system: false,
+       created_at: "2026-01-05T09:00:00Z"}
+    ]')
+    run bash -c 'forge_init() { :; }; source bin/related-issues; ri_digest "$1" "$2"' _ "$issue" "$notes"
+    assert_success
+    assert_output --partial "[alice] We ship it."
+    refute_output --partial "DELIVERED"
+  done
+}
+
+@test "ri_digest: delivery timestamps accept offsets and are kept when unparseable" {
+  local issue notes
+  issue='{"iid": 55, "title": "T", "description": "", "state": "closed", "closed_at": "2026-01-05T10:05:00Z", "labels": []}'
+  notes=$(jq -n '[
+    {id: 3, body: "OFFSET commit 9876abc", author: {username: "tool"},
+     system: false, created_at: "2026-01-05T11:02:00+01:00"},
+    {id: 2, body: "GARBAGE commit def5678", author: {username: "tool"},
+     system: false, created_at: "not-a-date"},
+    {id: 1, body: "We ship it.", author: {username: "alice"},
+     system: false, created_at: "2026-01-05T09:00:00Z"}
+  ]')
+
+  run bash -c 'forge_init() { :; }; source bin/related-issues; ri_digest "$1" "$2"' _ "$issue" "$notes"
+  assert_success
+  assert_output --partial "[alice] We ship it."
+  assert_output --partial "GARBAGE commit def5678"
+  refute_output --partial "OFFSET"
+}
+
+@test "ri_full: keeps a delivery note hidden from the digest" {
+  local issue notes
+  issue='{"iid": 56, "title": "T", "description": "", "state": "closed", "closed_at": "2026-01-05T10:00:00Z", "labels": ["boucle:done"]}'
+  notes=$(jq -n '[
+    {id: 2, body: "Merge verified: commit 1a2b3c4, MR !583",
+     author: {username: "tool"}, system: false, created_at: "2026-01-05T10:00:00Z"},
+    {id: 1, body: "We ship it.", author: {username: "alice"}, system: false,
+     created_at: "2026-01-05T09:00:00Z"}
+  ]')
+
+  run bash -c 'forge_init() { :; }; source bin/related-issues; ri_full "$1" "$2"' _ "$issue" "$notes"
+  assert_success
+  assert_output --partial "Exchange:"
+  assert_output --partial "[tool] Merge verified: commit 1a2b3c4, MR !583"
+  assert_output --partial "[alice] We ship it."
+}
+
 # ── CLI fixtures ──────────────────────────────────────────────────────────
 #
 # The CLI tests stub the forge contract with shell functions that read JSON
@@ -1072,6 +1204,44 @@ digest_lines() {
   assert_success
   assert_output --partial "#518 — Frise histoire alternance cartes slider jalons"
   [ "$(cat "$STUB_DIR/calls.log" | grep -c '^window$')" = "1" ]
+}
+
+@test "auto: a similar issue sharing four query words is filtered out, search keeps it" {
+  issue_fixture 600 "alpha bravo charlie delta echo foxtrot" "golf hotel zulu" open ""
+  jq -n '[{iid: 601, title: "alpha bravo charlie delta",
+    description: "unrelated prose here", state: "closed",
+    closed_at: "2026-01-05T10:00:00Z", labels: []}]' > "$STUB_DIR/window.json"
+
+  ri_cli 600 --state "$STUB_DIR/state"
+
+  assert_success
+  assert_output ""
+  [ -z "$stderr" ]
+  [ "$(cat "$STUB_DIR/state")" = "$(printf 'source=none\nrefs=')" ]
+
+  ri_cli search "alpha bravo charlie delta echo foxtrot"
+  assert_success
+  [ -z "$stderr" ]
+  assert_output --partial "#601 — alpha bravo charlie delta — closed 2026-01-05 — similarity "
+}
+
+@test "auto: a similar issue sharing five query words is kept by both modes" {
+  issue_fixture 600 "alpha bravo charlie delta echo foxtrot" "golf hotel zulu" open ""
+  jq -n '[{iid: 602, title: "alpha bravo charlie delta echo",
+    description: "unrelated prose here", state: "closed",
+    closed_at: "2026-01-05T10:00:00Z", labels: []}]' > "$STUB_DIR/window.json"
+
+  ri_cli 600 --state "$STUB_DIR/state"
+
+  assert_success
+  [ -z "$stderr" ]
+  assert_output --partial "#602 — alpha bravo charlie delta echo — closed 2026-01-05 — similarity "
+  [ "$(cat "$STUB_DIR/state")" = "$(printf 'source=matched\nrefs=602')" ]
+
+  ri_cli search "alpha bravo charlie delta echo foxtrot"
+  assert_success
+  [ -z "$stderr" ]
+  assert_output --partial "#602 — alpha bravo charlie delta echo — closed 2026-01-05 — similarity "
 }
 
 @test "auto: BOUCLE_RELATED_MAX=1 lists one similar issue" {
