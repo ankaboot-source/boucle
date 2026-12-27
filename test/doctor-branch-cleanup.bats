@@ -101,7 +101,7 @@ assert_call_count() {
   assert_success
   refute_called "branch_delete boucle/77-x"
   assert_output --partial "Kept branch boucle/77-x"
-  assert_output --partial "open"
+  assert_output --partial "(issue #77 is open, not closed)"
 }
 
 @test "2: a GitLab opened issue's branch with no open MR is kept" {
@@ -194,4 +194,15 @@ assert_call_count() {
   refute_called_prefix "branch_delete boucle/77"
   assert_call_count "branch_delete " 1
   assert_output --partial "CLEANUP_COUNT=1"
+}
+
+@test "9: boucle_ci_doctor calls the sweep and accounts for its deletions" {
+  # A refactor could drop the call and leave the sweep dead while the
+  # behavioural tests above stay green: pin the call site and the
+  # RECOVERED accounting that consumes the global it sets.
+  run grep -nE '^\s+boucle_doctor_branch_cleanup' lib/boucle-ci/doctor.sh
+  assert_success
+
+  run grep -nF 'RECOVERED=$((RECOVERED + CLEANUP_COUNT))' lib/boucle-ci/doctor.sh
+  assert_success
 }
