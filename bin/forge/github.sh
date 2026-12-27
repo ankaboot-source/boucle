@@ -1005,16 +1005,19 @@ forge_ci_var_list() {
 
 forge_branch_protect() {
   local branch="$1" push_level="$2" merge_level="$3"
-  # GitHub branch protection via API is complex. Use gh CLI for simplicity.
-  # push_level/merge_level are GitLab-specific; on GitHub we map to:
-  # - require PR reviews (merge_level >= 30 → require at least 1 review)
-  # - restrict direct push (push_level >= 30 → no direct push)
+  # The body is JSON on standard input. gh's -f flags send strings: the API
+  # answered 422 to the string "null" on two optional fields and applied
+  # nothing. The call's status is this function's status; the caller reports it.
   GH_TOKEN="${BOUCLE_TOKEN:-}" gh api -X PUT "/repos/$BOUCLE_PROJECT_ID/branches/$branch/protection" \
-    -f required_pull_request_reviews='{"required_approving_review_count":1,"dismiss_stale_reviews":true}' \
-    -f allow_force_pushes=false \
-    -f required_status_checks=null \
-    -f enforce_admins=false \
-    -f restrictions=null > /dev/null 2>&1 || true
+    --input - > /dev/null << 'JSON'
+  {
+    "required_pull_request_reviews": {"required_approving_review_count": 1, "dismiss_stale_reviews": true},
+    "allow_force_pushes": false,
+    "required_status_checks": null,
+    "enforce_admins": false,
+    "restrictions": null
+  }
+JSON
 }
 
 # ── Runner check ─────────────────────────────────────────────────────────
