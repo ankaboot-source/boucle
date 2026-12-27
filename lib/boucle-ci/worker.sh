@@ -806,7 +806,7 @@ issue instead of churning code."
   # per-branch preview — github-pages, gitlab-pages), the worker builds the
   # site, serves it locally (python3 -m http.server — zero dependencies,
   # available on every CI runner), captures screenshots of impacted pages via
-  # a browser (reusing bin/render-preview with HTTP URL support),
+  # Moli (reusing bin/render-preview with HTTP URL support),
   # and uploads them as MR attachments. The reviewer then receives the
   # screenshots as text descriptions (via describe-images --criteria) —
   # no deployed preview URL, no token, no CDN propagation wait.
@@ -841,9 +841,9 @@ issue instead of churning code."
       [ -z "$impacted_path" ] && impacted_path="/"
       echo "[boucle] Screenshotting: $impacted_path"
 
-      # Screenshot the impacted page. bin/render-preview drives
-      # agent-browser against the Chromium baked into the agents image, so
-      # there is no per-job npm install or /tmp extraction any more.
+      # Screenshot the impacted page. bin/render-preview runs one `moli
+      # fetch` per viewport against the Moli binary baked into the agents
+      # image — one Rust process, no daemon, nothing downloaded at job time.
       local render_stderr
       render_stderr="$BOUCLE_WORKSPACE/.boucle-state/$BOUCLE_ISSUE/screenshot-stderr.log"
       mkdir -p "$(dirname "$render_stderr")"
@@ -885,6 +885,15 @@ issue instead of churning code."
                 fi
                 ;;
             esac
+            # bin/render-preview writes a `<png>.dpr` sidecar when it had to
+            # capture at a reduced device scale factor — the page exceeded
+            # Moli's 128 MiB decoded-image budget at full resolution and was
+            # captured smaller rather than lost. Say so in the caption: the
+            # reviewer grades this image, and a silently downscaled capture
+            # would be read as pixel-exact. No sidecar means full resolution.
+            if [ -s "${png}.dpr" ]; then
+              label="$label — ⚠️ captured at $(tr -d '[:space:]' < "${png}.dpr")× resolution (page too tall for a full-resolution capture)"
+            fi
             screenshot_urls="${screenshot_urls}**${label}**
 
 ![Screenshot ${dims}](${img_path})
