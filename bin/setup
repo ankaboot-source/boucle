@@ -2074,6 +2074,17 @@ if [ "$FORGE" = "gitlab" ]; then
   echo ""
 fi
 
+# setup_protect_default_branch — protect the default branch on GitHub and
+# report what the forge answered. forge_branch_protect returns the status of
+# its API call: the pass line follows a call that succeeded, never the attempt.
+setup_protect_default_branch() {
+  if run "forge_branch_protect '$DEFAULT_BRANCH' $PROTECT_PUSH $PROTECT_MERGE"; then
+    log_pass "$DEFAULT_BRANCH protected (required PR reviews, no direct push)"
+  else
+    log_fail "$DEFAULT_BRANCH protection not applied: the forge rejected or failed the request"
+  fi
+}
+
 # ── 4. Branch Protection ─────────────────────────────────────────────
 echo "=== Branch Protection ==="
 
@@ -2122,8 +2133,7 @@ else
   # Detect default branch
   GH_INFO=$(forge_project_get 2> /dev/null || echo '{"default_branch":"main"}')
   DEFAULT_BRANCH=$(echo "$GH_INFO" | jq -r '.default_branch // "main"' 2> /dev/null || echo "main")
-  run "forge_branch_protect '$DEFAULT_BRANCH' $PROTECT_PUSH $PROTECT_MERGE"
-  log_pass "$DEFAULT_BRANCH protected (required PR reviews, no direct push)"
+  setup_protect_default_branch
 fi
 
 echo ""
