@@ -1055,6 +1055,13 @@ boucle_health_record() {
   # (nothing matched, critical set substituted), "withheld" (experiment none
   # arm) or "unbuilt" (the run exited before the prompt reached that stage).
   local lessons="${15:-}" lessons_source="${16:-}"
+  # THE GATE STATUS THE REVIEWER WAS GIVEN (arg 17): "pass" when CI handed
+  # the reviewer an established gate result (BOUCLE_GATE_EVIDENCE), "none"
+  # when the review ran ungated. Every other role passes nothing, and an
+  # absent key is not a status: the retro counts gated and ungated reviews
+  # from this field alone.
+  local gate="${17:-}" gate_json=""
+  [ -z "$gate" ] || gate_json=$(printf ',"gate":"%s"' "$gate")
   local file="${BOUCLE_WORKSPACE:-.}/.boucle-state/${iid}/health.jsonl"
   mkdir -p "$(dirname "$file")" 2> /dev/null || true
   local ts skills_json lessons_json
@@ -1079,10 +1086,10 @@ boucle_health_record() {
       | paste -sd, - 2> /dev/null || true)]"
     [ -n "$lessons_json" ] || lessons_json="[]"
   fi
-  printf '{"timestamp":"%s","role":"%s","iteration":%s,"exit_code":%s,"prompt_chars":%s,"tokens":"%s","cost_usd":"%s","model":"%s","provider":"%s","skills":%s,"skills_evidence":"%s","arm":"%s","setup_fail":"%s","swarm_spawns":%s,"lessons":%s,"lessons_source":"%s"}\n' \
+  printf '{"timestamp":"%s","role":"%s","iteration":%s,"exit_code":%s,"prompt_chars":%s,"tokens":"%s","cost_usd":"%s","model":"%s","provider":"%s","skills":%s,"skills_evidence":"%s","arm":"%s","setup_fail":"%s","swarm_spawns":%s,"lessons":%s,"lessons_source":"%s"%s}\n' \
     "$ts" "$role" "$iteration" "$exit_code" "$prompt_chars" "${tokens:-n/a}" "${cost:-n/a}" "$model" "$provider" \
     "$skills_json" "$skills_evidence" "${arm:-full}" "$setup_fail" "$swarm" \
-    "$lessons_json" "$lessons_source" \
+    "$lessons_json" "$lessons_source" "$gate_json" \
     >> "$file" 2> /dev/null || true
   boucle_metrics_sync_health "$iid" || true
 }
