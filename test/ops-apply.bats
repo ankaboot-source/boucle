@@ -728,6 +728,13 @@ for name, job in doc["jobs"].items():
     if "github.ref_type != 'tag'" not in cond:
         bad.append(name)
 assert not bad, "jobs that can start on a tag push: %s" % ", ".join(sorted(bad))
+# The two ops jobs are the only ones that hold an ops environment (#191); no
+# agent job (triage, worker, reviewer, e2e, …) may ever declare one.
+ops_env = sorted(
+    name for name, job in doc["jobs"].items()
+    if "ops-" in str(job.get("environment") or "")
+)
+assert ops_env == ["ops-apply", "ops-observe"], "jobs with an ops environment: %s" % ", ".join(ops_env)
 print("ok")
 PY
   assert_success
@@ -853,12 +860,15 @@ bad = []
 for name, job in ci.items():
     if not isinstance(job, dict) or name in {"stages", "variables", "default", "workflow", "include"}:
         continue
-    if name == "ops-apply":
-        continue
     env = job.get("environment")
-    if env is not None and "ops-" in str(env):
+    if env is not None and "ops-" in str(env) and name not in {"ops-apply", "ops-observe"}:
         bad.append(name)
 assert not bad, "agent jobs declaring an ops environment: %s" % ", ".join(sorted(bad))
+ops_env = sorted(
+    name for name, job in ci.items()
+    if isinstance(job, dict) and "ops-" in str(job.get("environment") or "")
+)
+assert ops_env == ["ops-apply", "ops-observe"], "jobs with an ops environment: %s" % ", ".join(ops_env)
 print("ok")
 PY
   assert_success

@@ -827,6 +827,7 @@ release-tag pattern guard. The variables of this lane:
 | `BOUCLE_PROFILE` | `site` | `ops` selects this lane (set by `bin/setup --profile ops`). |
 | `BOUCLE_OPS_RUNS_ON` | — (required) | Runner label of the credential-holding jobs. |
 | `BOUCLE_OPS_RUNNER_IP` | — (required at setup) | Stable egress IP of that runner, printed in the `from=` restriction of `authorized_keys`. |
+| `BOUCLE_OPS_EGRESS_URL` | — (optional) | HTTPS URL of the IP-echo endpoint `bin/setup --ops-detect-egress` asks. The engine names no third-party endpoint of its own: without this variable the helper refuses. Run it ON the dedicated ops runner, where the detected address is the one `from=` MUST allow. |
 | `BOUCLE_OPS_INVENTORY` | `ops/inventory.yml` | Inventory path in the consumer repo, read from the default branch. |
 | `BOUCLE_OPS_KNOWN_HOSTS` | `ops/known_hosts` | Pinned host keys. |
 | `BOUCLE_OPS_OBSERVE_USER` | `boucle-observe` | Login of the observe identity (an inventory `ansible_user` wins). The observe user holds no sudo except one exact `docker ps --format {{json .}}` line and is not in the `docker` group. |

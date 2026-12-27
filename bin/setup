@@ -295,12 +295,25 @@ fi
 # --ops-detect-egress is a pure helper: print what an IP-echo endpoint sees,
 # set nothing, provision nothing. The operator pastes the value into
 # --ops-runner-ip after confirming the runner actually egresses through it.
+# The engine names no third-party endpoint of its own (the engine carries no
+# consumer-side or vendor infrastructure: test/no-consumer-traces.bats): the
+# operator supplies the endpoint in BOUCLE_OPS_EGRESS_URL, an HTTPS URL of a
+# service they chose. Run it ON the dedicated ops runner — only there does the
+# detected address say what `from=` must allow.
 if [ "$OPS_DETECT_EGRESS" = "true" ]; then
-  egress_url="${BOUCLE_OPS_EGRESS_URL:-https://api.ipify.org}"
+  egress_url="${BOUCLE_OPS_EGRESS_URL:-}"
+  case "$egress_url" in
+    https://*) ;;
+    *)
+      echo "Error: --ops-detect-egress needs the IP-echo endpoint to ask: set BOUCLE_OPS_EGRESS_URL to an HTTPS URL you trust (the engine picks no third party for you)." >&2
+      echo "Hint: any plain-text HTTPS IP-echo service works, for example one you host yourself." >&2
+      exit 1
+      ;;
+  esac
   detected_ip="$(curl -fsS --max-time 10 "$egress_url" 2> /dev/null || true)"
   detected_ip="${detected_ip//[[:space:]]/}"
-  if [ -z "$detected_ip" ]; then
-    echo "Error: could not detect the egress IP from $egress_url" >&2
+  if ! [[ "$detected_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "Error: $egress_url did not return an IPv4 address" >&2
     exit 1
   fi
   echo "$detected_ip"
