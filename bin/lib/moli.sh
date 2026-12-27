@@ -45,7 +45,12 @@
 # capability. It runs for an explicit $BOUCLE_MOLI override too: an override
 # pointing at an old binary is exactly the mistake worth catching, and a test
 # stub costs one line to comply (`fetch --help` must print `--viewport`).
-set -u
+#
+# NEVER call `set` here. bin/nav-assert sources this file and is itself
+# sourced by a CONSUMER's parcours script, so a shell option set at this depth
+# lands in code this repo does not own: `set -u` here makes a consumer's
+# parcours die on its own first unset variable, with a message that names
+# neither boucle nor the parcours. Guard every expansion individually instead.
 
 # Pin. Keep in sync with MOLI_VERSION in docker/Dockerfile.agents;
 # test/runner-toolchain.bats fails on drift. 1.1.36 is the floor that has
@@ -80,7 +85,10 @@ boucle_moli_download() {
     return 1
   fi
 
-  _moli_found="$(find "$_moli_tmp" -type f -name moli -perm -u+x 2> /dev/null | head -1)"
+  # Match on the NAME only — a tarball's mode bits are not a contract, and a
+  # release packed without the executable bit would otherwise read as "no
+  # binary in the archive". chmod below is what makes it runnable.
+  _moli_found="$(find "$_moli_tmp" -type f -name moli 2> /dev/null | head -1)"
   if [ -z "$_moli_found" ]; then
     rm -rf "$_moli_tmp"
     return 1

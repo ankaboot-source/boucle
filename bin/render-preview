@@ -238,6 +238,12 @@ for entry in $(printf '%s' "${BOUCLE_PREVIEW_VIEWPORTS:-$DEFAULT_VIEWPORTS}" | t
       fi
     done
     [ "$_rp_done" = "1" ] && continue
+    # Still over the budget at 0.25 (a page past 372 827 px at 1440). The
+    # sweep retry below cannot help — it changes what the page contains, not
+    # how many bytes the image needs — and running it would spend another
+    # page load to print a misleading "sweep failed". Report and move on.
+    echo "render-preview: viewport ${W}x${H} failed: over the decoded-image budget even at device scale factor 0.25" >&2
+    continue
   fi
 
   # The sweep is best-effort, as it was under agent-browser — but Moli fails
@@ -261,6 +267,9 @@ done
 # list that failed to render must surface that failure, not be retried.
 if [ "$PARSED" -eq 0 ] && [ "${BOUCLE_PREVIEW_VIEWPORTS:-$DEFAULT_VIEWPORTS}" != "$DEFAULT_VIEWPORTS" ]; then
   echo "render-preview: no usable viewport in BOUCLE_PREVIEW_VIEWPORTS — retrying with defaults" >&2
+  # `exec` replaces this process, so the EXIT trap never fires and the error
+  # log would be left in TMPDIR for the life of the runner. Clean up here.
+  rm -f "$ERRLOG"
   BOUCLE_PREVIEW_VIEWPORTS="$DEFAULT_VIEWPORTS" exec "$0" "$INPUT" "$OUTPUT"
 fi
 

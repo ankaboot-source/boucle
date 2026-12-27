@@ -86,10 +86,15 @@ _NAV_ERR=""
 # A WebDriver error arrives as a JSON body, not as a curl failure, so the
 # body is the only reliable signal.
 
+# A literal `{}` cannot be spelled inline as a parameter default: inside
+# double quotes the backslashes in "${2:-\{\}}" survive and the body goes
+# out as `\{}`, which no server accepts. Hold it in a variable instead.
+_NAV_EMPTY_JSON='{}'
+
 _nav_post() {
   curl -sS --max-time "${BOUCLE_NAV_HTTP_TIMEOUT:-30}" \
     -X POST -H 'Content-Type: application/json' \
-    -d "${2:-\{\}}" "http://127.0.0.1:${_NAV_PORT}${1}" 2>&1
+    -d "${2:-$_NAV_EMPTY_JSON}" "http://127.0.0.1:${_NAV_PORT}${1}" 2>&1
 }
 
 _nav_get() {
