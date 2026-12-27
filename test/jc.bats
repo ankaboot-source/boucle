@@ -389,6 +389,15 @@ extract_agent_resolution() { # $1 = outfile, $2 = engine dir, $3 = end regex
   rm -f "$TMPF"
 }
 
+@test "build_prompt: the related block tells triage how to read a past issue in full" {
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=27; BOUCLE_ISSUE_BODY='Amend the README'; BOUCLE_RELATED_ISSUES='#98 — README rewrite'; source '$TMPF'; build_prompt triage"
+  assert_success
+  assert_output --partial 'bin/related-issues show <iid> --full'
+  rm -f "$TMPF"
+}
+
 @test "build_prompt: no prior-notes section when BOUCLE_ISSUE_NOTES is empty" {
   TMPF=$(mktemp)
   extract_prompt_funcs "$TMPF"

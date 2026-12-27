@@ -102,17 +102,22 @@ How to use it:
   require it, make it a blocking question: name the past issue and what it decided.
 - Cite every past issue you used in `## Analysis`, one line each:
   `Prior decisions: #<iid> — <the decision, in one sentence>`.
+- **The worker sees neither this block nor your citations: it builds from your spec.** A
+  past decision that constrains the implementation MUST become an acceptance criterion or
+  a non-goal, written so that it stands without opening the past issue.
 - Ignore a digest that turns out unrelated, and do not mention it. Shared vocabulary is
   a hint, not a proof.
 
-When a reference is missing along the way, look it up instead of guessing:
+When a detail or a reference is missing along the way, look it up instead of guessing:
+- `bin/related-issues show <iid> --full` — the complete spec and every exchange of one
+  issue. Use it when a digest is cut (`[…]`) or too short on the point you are about to
+  specify, and before you write a criterion that relies on a past decision's exact terms.
 - `bin/related-issues show <iid>` — the digest of an issue cited in the body, the
-  discussion or a lesson but absent from the block. Add `--full` for its complete spec
-  and exchange.
+  discussion or a lesson but absent from the block.
 - `bin/related-issues search "<words>"` — the closed issues that best match your own
   words, when the need turns out different from the wording of the issue.
 
-At most **three** calls per run, and only **after** your draft is posted (post-early).
+At most **five** calls per run, and only **after** your draft is posted (post-early).
 
 **Recurring-theme detection (optional).** The "Related past issues" block and
 `bin/related-issues search` ARE the scan: do not list issues through the forge CLI.
