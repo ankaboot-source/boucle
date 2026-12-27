@@ -787,6 +787,62 @@ alerts). When you add stages before `verify`, the doctor still runs; if you
 need a consumer job to *block* an engine job, express it with an explicit
 `needs:` edge, never with stage ordering.
 
+## Ops consumer (fleet over SSH)
+
+An ops consumer runs the loop against a real fleet of Linux hosts (an Ansible
+inventory, playbooks that patch packages or update applications). The
+contract of this lane, stated once and enforced by code, not by prompts
+(#191):
+
+- **No agent process ever receives a host credential.** Two agent-free jobs
+  hold the SSH identities: `ops-observe` (read-only collector) and
+  `ops-apply` (runs the playbook). They run on `BOUCLE_OPS_RUNS_ON`, a
+  dedicated runner with a stable egress IP (`BOUCLE_OPS_RUNNER_IP`), and
+  never invoke `bin/jc`. Every agent job launches under the environment
+  allowlist (see [Agent environment allowlist](#agent-environment-allowlist-202)).
+- **Fail closed, never degrade.** A host key that no longer matches
+  `ops/known_hosts`, a job that ran without its environment secret, a forge
+  plan that cannot scope a secret to an environment: each refuses and names
+  the reason. There is no lenient mode.
+- **The release is the apply gate.** A human creates the release tag;
+  `ops-apply` runs the playbook at the tag's commit against `production`.
+  Agents never create tags or releases.
+- **Plain Ansible inventory, no boucle-owned format.** `ops/inventory.yml`
+  declares the `production` group, an optional `staging` group, and host vars
+  (`ops_smoke`, `ops_tier`, `ops_wave`).
+
+Shared helpers live in `lib/boucle-ci/ops-common.sh` (engine-owned): the
+inventory reader, the strict SSH options pinned to `ops/known_hosts`, and the
+release-tag pattern guard. The variables of this lane:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BOUCLE_PROFILE` | `site` | `ops` selects this lane (set by `bin/setup --profile ops`). |
+| `BOUCLE_OPS_RUNS_ON` | — (required) | Runner label of the credential-holding jobs. |
+| `BOUCLE_OPS_RUNNER_IP` | — (required at setup) | Stable egress IP of that runner, printed in the `from=` restriction of `authorized_keys`. |
+| `BOUCLE_OPS_INVENTORY` | `ops/inventory.yml` | Inventory path in the consumer repo, read from the default branch. |
+| `BOUCLE_OPS_KNOWN_HOSTS` | `ops/known_hosts` | Pinned host keys. |
+| `BOUCLE_OPS_SSH_USER` | `boucle-ops` | Login of the observe/apply identity (an inventory `ansible_user` wins). |
+| `BOUCLE_OPS_SSH_TIMEOUT` | `10` | SSH connection timeout, seconds. |
+| `BOUCLE_RELEASE_TAG_PATTERN` | `v*` | Glob of the release tags; MUST NOT match `boucle/*/discarded-*`. |
+| `BOUCLE_OPS_SSH_KEY` | secret | Private key of the identity, scoped to the environment `ops-observe`, `ops-apply-staging` or `ops-apply-production`. |
+
+### Ops setup and forge protection (`bin/setup --profile ops`, #203)
+
+<!-- ops-docs(#203): this section is written by the #203 lane. -->
+
+### Agent environment allowlist (#202)
+
+<!-- ops-docs(#202): this section is written by the #202 lane. -->
+
+### Fleet snapshot: `ops-observe` (#204)
+
+<!-- ops-docs(#204): this section is written by the #204 lane. -->
+
+### Apply on release: `ops-apply` (#205)
+
+<!-- ops-docs(#205): this section is written by the #205 lane. -->
+
 ## CI/CD variables
 
 Complete reference of all boucle CI/CD variables (set as repo secrets/variables). Defaults shown; override per-consumer. `bin/setup` seeds defaults where possible (e.g. `BOUCLE_DND_TZ` from the installing machine's timezone, fallback model variables).
