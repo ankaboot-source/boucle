@@ -14,11 +14,19 @@
 #
 # Fixed limits: window of 100 recently closed issues; at most 5 issues in the
 # injected block (cited first); a similar issue is kept while its score is
-# >= max(min score, 0.5 x best score); digest capped at 2000 characters.
+# >= max(min score, 0.5 x best score); digest capped at 2000 characters,
+# full view at 20000. --state writes source=<matched|none|disabled|error> and
+# refs=<iids in output order> for the triage job's measurement file.
 #
 # This file only defines functions when sourced; ri_main runs only when the
 # script is executed directly.
 set -euo pipefail
+
+# Fixed limits shared by the modes.
+RI_DIGEST_CAP=2000
+RI_FULL_CAP=20000
+RI_TITLE_CAP=120
+RI_MAX_ISSUES=5
 
 # ri_rank — score corpus lines against the query line.
 #
@@ -265,22 +273,20 @@ ri_cap() {
     '
 }
 
-# ri_digest <issue_json> <notes_json> — the digest body of one past issue.
+# ri_plan <issue_json> <notes_json> — one normalized plan for every renderer.
 #
-# Blocks are printed in this order because the caller caps header + body at
-# 2000 characters and cuts the tail: MR line, spec status + TL;DR, Exchange
-# (the last three human notes, oldest first, with the triage questions they
-# answer), Non-goals. Without a triage spec: MR, Exchange, then Objective
-# (the Objective/Objectif section of the body) or else Original request (the
-# body). Empty blocks are omitted; a spec's status line is kept even without
-# a TL;DR. HTML comments and details/summary lines never reach the output.
-#
-# Every character cap goes through ri_cap; the section extraction is a
-# line-oriented state machine on ^## / ^### headers and details lines. An
-# asked line splits its Questions section into items, caps each item at 110
-# characters, then caps the joined items at 600 / the number of asked lines,
-# so every question of every round keeps its beginning visible.
-ri_digest() {
+# A single jq program owns the definitions that the digest, the full view and
+# the citation collector must agree on: who is human, which note is the triage
+# spec, and what "validated" means. It returns:
+#   mr, has_spec, validated, tldr, non_goals, exchange, body_label, body_text
+#     — the digest fields (exchange pairs each human note with the questions
+#       it answers);
+#   body_full, spec_full, humans_full
+#     — the full view: the sanitized body, the sanitized newest spec note and
+#       every human note oldest first, line breaks kept; also the citation
+#       source, so the human filter is never duplicated.
+# HTML comments are stripped and details/summary lines dropped everywhere.
+ri_plan() {
   local issue_json="${1:-}"
   local notes_json="${2:-}"
   if [ -z "$issue_json" ]; then issue_json='{}'; fi
@@ -292,8 +298,7 @@ ri_digest() {
     mono_user=true
   fi
 
-  local plan
-  plan=$(printf '%s\n%s\n' "$issue_json" "$notes_json" \
+  printf '%s\n%s\n' "$issue_json" "$notes_json" \
     | jq -sc --arg bot "$bot_username" --argjson mono "$mono_user" '
       def sanitize:
         gsub("(?s)<!--.*?-->"; "")
@@ -345,7 +350,7 @@ ri_digest() {
           )
         | (.out | join("\n") | sanitize);
 
-      def is_triage: (.body | contains("<!-- boucle:triage v=1"));
+      def is_triage: ((.body // "") | contains("<!-- boucle:triage v=1"));
 
       def is_human($bot; $mono):
         ((.system // false) | not)
@@ -375,14 +380,14 @@ ri_digest() {
            | if type == "object" then (.name // "") else tostring end ]) as $labels
       | ($validated_labels | map(. as $v | ($labels | index($v)) != null) | any) as $validated
       | ($notes | map(select(is_triage)) | .[-1] // null) as $spec
-      | ([ $notes[] | .body
+      | ([ $notes[] | (.body // "")
            | scan("https?://[^\\s]*(?:merge_requests|pull)/[0-9]+") ] | .[0] // "") as $mr
-      | (if $spec == null then "" else ($spec.body | section(["TL;DR"])) end) as $tldr
-      | (if $spec == null then "" else ($spec.body | section(["Non-goals"])) end) as $non_goals
+      | (if $spec == null then "" else (($spec.body // "") | section(["TL;DR"])) end) as $tldr
+      | (if $spec == null then "" else (($spec.body // "") | section(["Non-goals"])) end) as $non_goals
       | ([ $notes[]
            | select(is_triage)
            | . as $t
-           | ($t.body | section(["Questions"])) as $qs
+           | (($t.body // "") | section(["Questions"])) as $qs
            | ($qs | oneline) as $q
            | {
                chrono: $t.chrono,
@@ -393,10 +398,12 @@ ri_digest() {
       | ([ $notes[]
            | select(is_human($bot; $mono))
            | . as $n
-           | (($n.body | sanitize) | oneline) as $txt
+           | (($n.body // "") | sanitize) as $full
+           | (($full | oneline)) as $txt
            | select($txt != "")
-           | { chrono: $n.chrono, user: $n.username, text: $txt }
-         ] | .[-3:]) as $humans
+           | { chrono: $n.chrono, user: $n.username, text: $txt, full: $full }
+         ]) as $human_notes
+      | ($human_notes | .[-3:]) as $humans
       | (reduce $humans[] as $h (
            {items: [], asked: []};
            ([ $triage[] | select(.chrono < $h.chrono) ] | .[-1]) as $t
@@ -426,10 +433,32 @@ ri_digest() {
           non_goals: $non_goals,
           exchange: $exchange.items,
           body_label: $body_label,
-          body_text: $body_text
+          body_text: $body_text,
+          body_full: $body_clean,
+          spec_full: (if $spec == null then "" else (($spec.body // "") | sanitize) end),
+          humans_full: ($human_notes | map({user: .user, text: .full}))
         }
-    ')
+    '
+}
 
+# ri_digest <issue_json> <notes_json> — the digest body of one past issue.
+#
+# Blocks are printed in this order because the caller caps header + body at
+# 2000 characters and cuts the tail: MR line, spec status + TL;DR, Exchange
+# (the last three human notes, oldest first, with the triage questions they
+# answer), Non-goals. Without a triage spec: MR, Exchange, then Objective
+# (the Objective/Objectif section of the body) or else Original request (the
+# body). Empty blocks are omitted; a spec's status line is kept even without
+# a TL;DR. HTML comments and details/summary lines never reach the output.
+#
+# Every character cap goes through ri_cap; the section extraction is a
+# line-oriented state machine on ^## / ^### headers and details lines. An
+# asked line splits its Questions section into items, caps each item at 110
+# characters, then caps the joined items at 600 / the number of asked lines,
+# so every question of every round keeps its beginning visible.
+ri_digest() {
+  local plan
+  plan=$(ri_plan "${1:-}" "${2:-}" 2> /dev/null) || plan='{}'
   local -a lines=()
   local mr
   mr=$(jq -r '.mr // ""' <<< "$plan")
@@ -510,10 +539,619 @@ ri_digest() {
   fi
 }
 
-# ri_main — command-line entry point (filled in by the CLI task).
+# ri_full <issue_json> <notes_json> — the unbounded view behind show --full:
+# the request body, the whole newest triage note when there is one, and every
+# human note in full, oldest first. HTML comments are removed; line breaks are
+# kept. Empty blocks are omitted with their label.
+ri_full() {
+  local plan
+  plan=$(ri_plan "${1:-}" "${2:-}" 2> /dev/null) || plan='{}'
+  local -a blocks=()
+  local body spec has_spec status count i user text exchange
+
+  body=$(jq -r '.body_full // ""' <<< "$plan")
+  if [ -n "$body" ]; then
+    blocks+=("Request:"$'\n'"$body")
+  fi
+
+  has_spec=$(jq -r '.has_spec // false' <<< "$plan")
+  if [ "$has_spec" = true ]; then
+    status="not confirmed as validated"
+    if [ "$(jq -r '.validated // false' <<< "$plan")" = true ]; then
+      status="validated"
+    fi
+    spec=$(jq -r '.spec_full // ""' <<< "$plan")
+    if [ -n "$spec" ]; then
+      blocks+=("Spec ($status):"$'\n'"$spec")
+    else
+      blocks+=("Spec ($status):")
+    fi
+  fi
+
+  count=$(jq -r '.humans_full | if type == "array" then length else 0 end' <<< "$plan")
+  if [ "$count" -gt 0 ]; then
+    exchange="Exchange:"
+    i=0
+    while [ "$i" -lt "$count" ]; do
+      user=$(jq -r ".humans_full[$i].user // \"\"" <<< "$plan")
+      text=$(jq -r ".humans_full[$i].text // \"\"" <<< "$plan")
+      if [ "$i" -eq 0 ]; then
+        exchange+=$'\n'"[${user}] ${text}"
+      else
+        exchange+=$'\n\n'"[${user}] ${text}"
+      fi
+      i=$((i + 1))
+    done
+    blocks+=("$exchange")
+  fi
+
+  local out="" block
+  for block in ${blocks[@]+"${blocks[@]}"}; do
+    if [ -z "$out" ]; then
+      out="$block"
+    else
+      out+=$'\n\n'"$block"
+    fi
+  done
+  if [ -n "$out" ]; then
+    printf '%s\n' "$out"
+  fi
+}
+
+# ── Forge bootstrap ───────────────────────────────────────────────────────
+
+# ri_forge_init — load the forge abstraction for a standalone call.
+#
+# Same resolution as bin/fetch-issue-attachments: BOUCLE_HOME from the
+# environment, else .boucle under CI_PROJECT_DIR, else the parent of this
+# script (which follows a consumer's symlinked bin/ directory). Skipped when a
+# caller already defined forge_issue_get — the bats suite stubs the contract.
+ri_forge_init() {
+  if declare -F forge_issue_get > /dev/null 2>&1; then
+    return 0
+  fi
+  local home="${BOUCLE_HOME:-}"
+  if [ -z "$home" ]; then
+    if [ -d "${CI_PROJECT_DIR:-}/.boucle/bin" ]; then
+      home="$CI_PROJECT_DIR/.boucle"
+    else
+      home="$(cd "$(dirname "$0")/.." && pwd)"
+    fi
+  fi
+  export BOUCLE_HOME="$home"
+  export BOUCLE_FORGE="${BOUCLE_FORGE:-gitlab}"
+  # shellcheck source=forge/common.sh
+  . "$BOUCLE_HOME/bin/forge/common.sh"
+  type forge_init &> /dev/null && {
+    type forge_issue_get &> /dev/null || forge_init
+  } || true
+  export BOUCLE_FORGE_HOST="${BOUCLE_FORGE_HOST:-${GITLAB_HOST:-gitlab.example.com}}"
+  export BOUCLE_PROJECT_ID="${BOUCLE_PROJECT_ID:-${CI_PROJECT_ID:?CI_PROJECT_ID must be set}}"
+}
+
+# ── CLI helpers ────────────────────────────────────────────────────────────
+
+# ri_issue_valid <json> — true when the forge answer is an issue, not a pull
+# request or an error object. GitHub names the IID .number; .pull_request
+# marks a pull request.
+ri_issue_valid() {
+  local json="${1:-}"
+  if [ -z "$json" ]; then
+    return 1
+  fi
+  printf '%s' "$json" | jq -e '
+    type == "object"
+    and ((.iid // .number) != null)
+    and (.pull_request == null)
+  ' > /dev/null 2>&1
+}
+
+# ri_normalize_notes <json> — the notes array, or [] when the forge returned
+# nothing usable.
+ri_normalize_notes() {
+  local notes="${1:-}"
+  if [ -z "$notes" ] \
+    || ! printf '%s' "$notes" | jq -e 'type == "array"' > /dev/null 2>&1; then
+    printf '[]\n'
+    return 0
+  fi
+  printf '%s\n' "$notes"
+}
+
+# ri_related_max / ri_related_min_score — the configured values, with the
+# documented defaults for an unset or invalid value.
+ri_related_max() {
+  local value="${BOUCLE_RELATED_MAX:-3}"
+  if [[ "$value" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$value"
+  else
+    printf '3\n'
+  fi
+}
+
+ri_related_min_score() {
+  local value="${BOUCLE_RELATED_MIN_SCORE:-0.25}"
+  if [[ "$value" =~ ^[0-9]*\.?[0-9]+$ ]]; then
+    printf '%s\n' "$value"
+  else
+    printf '0.25\n'
+  fi
+}
+
+# ri_issue_header <iid> <issue_json> [suffix] — the first line of a digest.
+# The state reads "open" for opened/open and "closed <date>" when a close date
+# is known. The title is capped at RI_TITLE_CAP characters.
+ri_issue_header() {
+  local iid="$1"
+  local json="${2:-}"
+  local suffix="${3:-}"
+  local title state closed_at state_label date_part="" header
+  title=$(printf '%s' "$json" | jq -r '.title // ""' 2> /dev/null) || title=""
+  title=$(ri_cap "$title" "$RI_TITLE_CAP")
+  state=$(printf '%s' "$json" | jq -r '.state // ""' 2> /dev/null) || state=""
+  closed_at=$(printf '%s' "$json" | jq -r '.closed_at // ""' 2> /dev/null) || closed_at=""
+  case "$state" in
+    opened | open)
+      state_label="open"
+      ;;
+    closed)
+      state_label="closed"
+      if [[ "$closed_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2} ]]; then
+        date_part=" ${closed_at:0:10}"
+      fi
+      ;;
+    *)
+      state_label="${state:-unknown}"
+      ;;
+  esac
+  header="#$iid — $title — $state_label$date_part"
+  if [ -n "$suffix" ]; then
+    header+=" — $suffix"
+  fi
+  printf '%s' "$header"
+}
+
+# ri_rank_line <kind> <iid> <issue_json> — one ri_rank input line. Tabs, CR
+# and LF in the title and body become spaces so the TSV stays well formed.
+ri_rank_line() {
+  local kind="$1"
+  local iid="$2"
+  local json="${3:-}"
+  if [ -z "$json" ]; then json='{}'; fi
+  printf '%s' "$json" | jq -r --arg kind "$kind" --arg iid "$iid" '
+    def flat: tostring | gsub("[\\t\\r\\n]+"; " ");
+    "\($kind)\t\($iid)\t\((.title // "") | flat)\t\((.description // .body // "") | flat)"
+  ' 2> /dev/null
+}
+
+# ri_rank_window <window_json> <skip_csv> — the D lines of a window, minus the
+# comma-wrapped IIDs in skip_csv.
+ri_rank_window() {
+  local window="${1:-}"
+  local skip="${2:-,}"
+  if [ -z "$window" ]; then window='[]'; fi
+  printf '%s' "$window" | jq -r --arg skip "$skip" '
+    def flat: tostring | gsub("[\\t\\r\\n]+"; " ");
+    .[]
+    | select(type == "object")
+    | (.iid // null) as $i
+    | select($i != null)
+    | ($i | tostring) as $iid
+    | select(($skip | index("," + $iid + ",")) == null)
+    | "D\t\($iid)\t\((.title // "") | flat)\t\((.description // .body // "") | flat)"
+  ' 2> /dev/null
+}
+
+# ri_window_lookup <window_json> <iid> — the window entry for an IID, or
+# empty when it is not in the window.
+ri_window_lookup() {
+  local window="${1:-}"
+  if [ -z "$window" ]; then window='[]'; fi
+  printf '%s' "$window" | jq -c --arg iid "$2" '
+    first(.[] | select(type == "object") | select((.iid | tostring) == $iid))
+  ' 2> /dev/null
+}
+
+# ri_cited_from_issue <issue_json> <notes_json> — cited IIDs from the body
+# first, then from the human notes oldest first, through the same plan filter
+# as the digest (bot notes carry sibling indexes, not issues).
+ri_cited_from_issue() {
+  local plan
+  plan=$(ri_plan "${1:-}" "${2:-}" 2> /dev/null) || plan='{}'
+  {
+    jq -r '.body_full // ""' <<< "$plan"
+    jq -r '.humans_full[]? | .text // ""' <<< "$plan"
+  } | ri_cited_refs
+}
+
+# ri_search_line <query> — the Q line of a free-text search.
+ri_search_line() {
+  local query="${1:-}"
+  jq -rn --arg query "$query" '
+    def flat: gsub("[\\t\\r\\n]+"; " ");
+    "Q\t0\t\($query | flat)\t"
+  ' 2> /dev/null
+}
+
+# ri_render_digest / ri_render_full — header plus body, capped at the digest
+# or full-view budget.
+ri_render_digest() {
+  local header="$3"
+  local body text
+  body=$(ri_digest "${1:-}" "${2:-}")
+  text="$header"
+  if [ -n "$body" ]; then
+    text+=$'\n'"$body"
+  fi
+  ri_cap "$text" "$RI_DIGEST_CAP"
+}
+
+ri_render_full() {
+  local header="$3"
+  local body text
+  body=$(ri_full "${1:-}" "${2:-}")
+  text="$header"
+  if [ -n "$body" ]; then
+    text+=$'\n'"$body"
+  fi
+  ri_cap "$text" "$RI_FULL_CAP"
+}
+
+# ri_write_state <path> <source> <refs_csv> — the measurement file. A state
+# file that cannot be written is a warning, never a failure.
+ri_write_state() {
+  local path="${1:-}"
+  local source="${2:-}"
+  local refs="${3:-}"
+  if [ -z "$path" ]; then
+    return 0
+  fi
+  local dir
+  dir=$(dirname "$path")
+  if ! mkdir -p "$dir" 2> /dev/null; then
+    echo "related-issues: warning: cannot create the state directory: $dir" >&2
+    return 0
+  fi
+  if ! printf 'source=%s\nrefs=%s\n' "$source" "$refs" > "$path" 2> /dev/null; then
+    echo "related-issues: warning: cannot write the state file: $path" >&2
+  fi
+  return 0
+}
+
+# ── Modes ──────────────────────────────────────────────────────────────────
+
+# ri_auto <iid> [state_file] — automatic selection for the triage job.
+ri_auto() {
+  local iid="$1"
+  local state_path="${2:-}"
+  local max min_score
+  max=$(ri_related_max)
+  min_score=$(ri_related_min_score)
+
+  if [ "${BOUCLE_RELATED_ENABLED:-true}" = "false" ]; then
+    ri_write_state "$state_path" disabled ""
+    return 0
+  fi
+
+  local issue_json notes_json
+  issue_json=$(forge_issue_get "$iid" 2> /dev/null) || issue_json=""
+  if ! ri_issue_valid "$issue_json"; then
+    echo "related-issues: cannot read issue #$iid" >&2
+    ri_write_state "$state_path" error ""
+    return 0
+  fi
+  notes_json=$(forge_issue_notes "$iid" 2> /dev/null) || notes_json="[]"
+  notes_json=$(ri_normalize_notes "$notes_json")
+
+  local -a cited=()
+  local ref
+  while IFS= read -r ref; do
+    if [ -z "$ref" ] || [ "$ref" = "$iid" ]; then
+      continue
+    fi
+    cited+=("$ref")
+    if [ "${#cited[@]}" -ge "$RI_MAX_ISSUES" ]; then
+      break
+    fi
+  done < <(ri_cited_from_issue "$issue_json" "$notes_json")
+
+  local window_json window_ok=1 window_count
+  window_json=$(forge_issue_list_closed_recent 2> /dev/null) || window_ok=0
+  if [ "$window_ok" -eq 1 ] && [ -z "$window_json" ]; then
+    window_ok=0
+  fi
+  if [ "$window_ok" -eq 1 ] \
+    && ! printf '%s' "$window_json" | jq -e 'type == "array"' > /dev/null 2>&1; then
+    window_ok=0
+  fi
+  if [ "$window_ok" -eq 0 ]; then
+    window_json='[]'
+    echo "related-issues: cannot list recently closed issues - continuing with cited issues only" >&2
+  fi
+  window_count=$(printf '%s' "$window_json" | jq -r 'length' 2> /dev/null) || window_count=0
+  if [ -z "$window_count" ]; then window_count=0; fi
+
+  local skip=",$iid,"
+  for ref in ${cited[@]+"${cited[@]}"}; do
+    skip+="$ref,"
+  done
+
+  local rank_out
+  rank_out=$(
+    {
+      ri_rank_line Q "$iid" "$issue_json"
+      ri_rank_window "$window_json" "$skip"
+    } | ri_rank | ri_select "$max" "$min_score"
+  ) || rank_out=""
+
+  local -a similar_ids=() similar_scores=()
+  local score sid
+  while IFS=$'\t' read -r score sid; do
+    if [ -z "$sid" ]; then continue; fi
+    similar_ids+=("$sid")
+    similar_scores+=("$score")
+    if [ "${#similar_ids[@]}" -ge "$RI_MAX_ISSUES" ]; then break; fi
+  done <<< "$rank_out"
+
+  local -a out_ids=() out_kinds=() out_scores=()
+  local total=0 idx=0
+  for ref in ${cited[@]+"${cited[@]}"}; do
+    if [ "$total" -lt "$RI_MAX_ISSUES" ]; then
+      out_ids+=("$ref")
+      out_kinds+=("cited")
+      out_scores+=("")
+      total=$((total + 1))
+    fi
+  done
+  while [ "$idx" -lt "${#similar_ids[@]}" ] && [ "$total" -lt "$RI_MAX_ISSUES" ]; do
+    out_ids+=("${similar_ids[$idx]}")
+    out_kinds+=("similar")
+    out_scores+=("${similar_scores[$idx]}")
+    total=$((total + 1))
+    idx=$((idx + 1))
+  done
+
+  local -a out_blocks=()
+  local refs_csv="" cited_csv="" similar_csv=""
+  local json kind suffix header block
+  idx=0
+  while [ "$idx" -lt "${#out_ids[@]}" ]; do
+    ref="${out_ids[$idx]}"
+    kind="${out_kinds[$idx]}"
+    json=$(ri_window_lookup "$window_json" "$ref") || json=""
+    if [ -z "$json" ]; then
+      json=$(forge_issue_get "$ref" 2> /dev/null) || json=""
+      if ! ri_issue_valid "$json"; then
+        echo "related-issues: cannot read issue #$ref - skipped" >&2
+        idx=$((idx + 1))
+        continue
+      fi
+    fi
+    notes_json=$(forge_issue_notes "$ref" 2> /dev/null) || notes_json="[]"
+    notes_json=$(ri_normalize_notes "$notes_json")
+    if [ "$kind" = "cited" ]; then
+      suffix="cited in this issue"
+    else
+      suffix="similarity ${out_scores[$idx]}"
+    fi
+    header=$(ri_issue_header "$ref" "$json" "$suffix")
+    block=$(ri_render_digest "$json" "$notes_json" "$header")
+    out_blocks+=("$block")
+    if [ -n "$refs_csv" ]; then refs_csv+=","; fi
+    refs_csv+="$ref"
+    if [ "$kind" = "cited" ]; then
+      if [ -n "$cited_csv" ]; then cited_csv+=","; fi
+      cited_csv+="$ref"
+    else
+      if [ -n "$similar_csv" ]; then similar_csv+=","; fi
+      similar_csv+="$ref:${out_scores[$idx]}"
+    fi
+    idx=$((idx + 1))
+  done
+
+  local source
+  if [ "$window_ok" -eq 0 ]; then
+    source=error
+  elif [ "${#out_blocks[@]}" -gt 0 ]; then
+    source=matched
+  else
+    source=none
+  fi
+  ri_write_state "$state_path" "$source" "$refs_csv"
+
+  if [ "${#out_blocks[@]}" -eq 0 ]; then
+    return 0
+  fi
+  if [ -z "$cited_csv" ]; then cited_csv="-"; fi
+  if [ -z "$similar_csv" ]; then similar_csv="-"; fi
+  local out="[related] cited=$cited_csv similar=$similar_csv window=$window_count"$'\n\n'
+  idx=0
+  while [ "$idx" -lt "${#out_blocks[@]}" ]; do
+    out+="${out_blocks[$idx]}"$'\n'
+    idx=$((idx + 1))
+    if [ "$idx" -lt "${#out_blocks[@]}" ]; then
+      out+=$'\n'
+    fi
+  done
+  printf '%s' "$out"
+}
+
+# ri_show <full:true|false> <iid>... — the digest (or full view) of each
+# named issue. An unknown IID is an error on stderr and a non-zero status,
+# after the valid ones have been printed.
+ri_show() {
+  local full="$1"
+  shift
+  local -a iids=("$@")
+  local rc=0 first=1 idx=0
+  local iid issue_json notes_json header block
+  while [ "$idx" -lt "${#iids[@]}" ]; do
+    iid="${iids[$idx]}"
+    issue_json=$(forge_issue_get "$iid" 2> /dev/null) || issue_json=""
+    if ! ri_issue_valid "$issue_json"; then
+      echo "related-issues: issue #$iid not found" >&2
+      rc=1
+      idx=$((idx + 1))
+      continue
+    fi
+    notes_json=$(forge_issue_notes "$iid" 2> /dev/null) || notes_json="[]"
+    notes_json=$(ri_normalize_notes "$notes_json")
+    header=$(ri_issue_header "$iid" "$issue_json" "")
+    if [ "$full" = true ]; then
+      block=$(ri_render_full "$issue_json" "$notes_json" "$header")
+    else
+      block=$(ri_render_digest "$issue_json" "$notes_json" "$header")
+    fi
+    if [ "$first" -eq 0 ]; then
+      printf '\n'
+    fi
+    printf '%s\n' "$block"
+    first=0
+    idx=$((idx + 1))
+  done
+  return "$rc"
+}
+
+# ri_search <query> — the closed issues that best match free text. The free
+# text is the query title. Nothing found is an empty success; a window
+# failure is a non-zero exit with the error on stderr.
+ri_search() {
+  local query="$1"
+  local window_json window_ok=1
+  window_json=$(forge_issue_list_closed_recent 2> /dev/null) || window_ok=0
+  if [ "$window_ok" -eq 0 ] || [ -z "$window_json" ] \
+    || ! printf '%s' "$window_json" | jq -e 'type == "array"' > /dev/null 2>&1; then
+    echo "related-issues: cannot list recently closed issues" >&2
+    return 1
+  fi
+
+  local min_score rank_out
+  min_score=$(ri_related_min_score)
+  rank_out=$(
+    {
+      ri_search_line "$query"
+      ri_rank_window "$window_json" ","
+    } | ri_rank | ri_select "$RI_MAX_ISSUES" "$min_score"
+  ) || rank_out=""
+  if [ -z "$rank_out" ]; then
+    echo "related-issues: no similar issue found for: $query" >&2
+    return 0
+  fi
+
+  local -a ids=() scores=()
+  local score sid
+  while IFS=$'\t' read -r score sid; do
+    if [ -z "$sid" ]; then continue; fi
+    ids+=("$sid")
+    scores+=("$score")
+  done <<< "$rank_out"
+
+  local first=1 idx=0 notes_json json header block
+  while [ "$idx" -lt "${#ids[@]}" ]; do
+    json=$(ri_window_lookup "$window_json" "${ids[$idx]}") || json=""
+    if [ -z "$json" ]; then
+      idx=$((idx + 1))
+      continue
+    fi
+    notes_json=$(forge_issue_notes "${ids[$idx]}" 2> /dev/null) || notes_json="[]"
+    notes_json=$(ri_normalize_notes "$notes_json")
+    header=$(ri_issue_header "${ids[$idx]}" "$json" "similarity ${scores[$idx]}")
+    block=$(ri_render_digest "$json" "$notes_json" "$header")
+    if [ "$first" -eq 0 ]; then
+      printf '\n'
+    fi
+    printf '%s\n' "$block"
+    first=0
+    idx=$((idx + 1))
+  done
+  return 0
+}
+
+# ri_main — command-line entry point.
+#
+#   related-issues <iid> [--state <file>]   automatic selection for an issue
+#   related-issues show <iid>… [--full]     digest (or full view) of issues
+#   related-issues search "<words>"         closed issues matching free text
+#
+# Automatic mode is fail-open: a forge failure is a warning on stderr and exit
+# 0. show with an unknown IID is the exception: exit 1, after the valid ones.
+# Usage errors exit 2.
 ri_main() {
-  echo "usage: related-issues <iid> [--state <file>] | show <iid>… | search <words>" >&2
-  return 2
+  if [ "$#" -eq 0 ]; then
+    ri_usage
+    return 2
+  fi
+
+  case "$1" in
+    show)
+      shift
+      local full=false
+      local -a iids=()
+      local arg
+      for arg in "$@"; do
+        case "$arg" in
+          --full) full=true ;;
+          -*) ri_usage && return 2 ;;
+          '' | *[!0-9]*) ri_usage && return 2 ;;
+          *) iids+=("$arg") ;;
+        esac
+      done
+      if [ "${#iids[@]}" -eq 0 ]; then
+        ri_usage
+        return 2
+      fi
+      ri_forge_init
+      ri_show "$full" "${iids[@]}"
+      ;;
+    search)
+      shift
+      if [ "$#" -ne 1 ]; then
+        ri_usage
+        return 2
+      fi
+      ri_forge_init
+      ri_search "$1"
+      ;;
+    -*)
+      ri_usage
+      return 2
+      ;;
+    *)
+      local iid="$1"
+      shift
+      local state_path=""
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          --state)
+            if [ "$#" -lt 2 ]; then
+              ri_usage
+              return 2
+            fi
+            state_path="$2"
+            shift 2
+            ;;
+          *)
+            ri_usage
+            return 2
+            ;;
+        esac
+      done
+      if [[ ! "$iid" =~ ^[0-9]+$ ]]; then
+        ri_usage
+        return 2
+      fi
+      ri_forge_init
+      ri_auto "$iid" "$state_path"
+      ;;
+  esac
+}
+
+ri_usage() {
+  cat >&2 << 'USAGE'
+usage: related-issues <iid> [--state <file>]
+       related-issues show <iid> [<iid>...] [--full]
+       related-issues search "<words>"
+USAGE
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
