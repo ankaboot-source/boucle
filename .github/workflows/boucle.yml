@@ -218,6 +218,13 @@ env:
   BOUCLE_E2E_COMMAND: ${{ vars.BOUCLE_E2E_COMMAND || '' }}
   BOUCLE_GATE_COMMAND: ${{ vars.BOUCLE_GATE_COMMAND || '' }}
   BOUCLE_GATE_COMMAND_TIMEOUT: ${{ vars.BOUCLE_GATE_COMMAND_TIMEOUT || '900' }}
+  # Related past issues for the triage spec (#385). A repository variable that
+  # is not mapped here never reaches a GitHub job: without these three lines
+  # the injection would silently keep its defaults on GitHub consumers. On
+  # GitLab, project variables reach every job — .gitlab-ci.yml stays unchanged.
+  BOUCLE_RELATED_ENABLED: ${{ vars.BOUCLE_RELATED_ENABLED || 'true' }}
+  BOUCLE_RELATED_MAX: ${{ vars.BOUCLE_RELATED_MAX || '3' }}
+  BOUCLE_RELATED_MIN_SCORE: ${{ vars.BOUCLE_RELATED_MIN_SCORE || '0.25' }}
   BOUCLE_E2E_COMMAND_TIMEOUT: ${{ vars.BOUCLE_E2E_COMMAND_TIMEOUT || '3600' }}
   BOUCLE_E2E_COMMAND_EVIDENCE_PARSER: ${{ vars.BOUCLE_E2E_COMMAND_EVIDENCE_PARSER || '' }}
   BOUCLE_EXTERNAL_DEPLOY_WAIT: ${{ vars.BOUCLE_EXTERNAL_DEPLOY_WAIT || '600' }}
