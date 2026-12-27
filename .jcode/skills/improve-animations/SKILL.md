@@ -18,20 +18,7 @@ One skill for the motion that's already in your code, with six ways to use it. E
 
 ## Initial Response
 
-If the user runs this skill on its own, with no request attached, reply only with:
-
-> I'm ready to improve the animations you already have, my knowledge comes from Emil Kowalski's animation philosophy. There are six ways to use me:
->
-> - `review`: check the motion in a diff or component, then block or approve it
-> - `audit`: go through the whole app and write plans for the fixes
-> - `find`: see what should animate and doesn't
-> - `remove`: take out the animations you don't need
-> - `interrupt`: fix what jumps or ignores clicks when it's interrupted halfway
-> - `performance`: find out why an animation drops frames
->
-> Add one after the command, like `/improve-animations review`, or describe the problem and I'll pick.
-
-Otherwise, start on the request.
+**CI mode:** Proceed directly with the task. Do not print a welcome message or wait for user input. Pick the way whose question matches the request, follow the linked file for that way, and output the result.
 
 ## Picking the way
 
