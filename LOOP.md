@@ -467,7 +467,11 @@ Two properties are deliberate:
 |----------|---------|---------|
 | `BOUCLE_REVIEW_COMMAND` | *(empty)* | Consumer-supplied functional check, run with `$BASE` = `BOUCLE_PREVIEW_URL`. Empty = no functional checks (reviewer behaves as before). Skipped with a log line when no preview URL exists. |
 | `BOUCLE_REVIEW_COMMAND_TIMEOUT` | `600` | Max seconds the command may run. Exceeding it kills the command and reports `TIMEOUT` (exit `124`). |
-| `BOUCLE_AGENT_BROWSER` | *(empty)* | Explicit path to the `agent-browser` CLI, bypassing PATH discovery. Used by the test suite to inject a stub; a consumer rarely needs it. |
+| `BOUCLE_MOLI` | *(empty)* | Explicit path to the Moli binary, bypassing PATH discovery. Used by the test suite to inject a stub; a consumer rarely needs it. The capability probe still runs — an override pointing at a Moli older than 1.1.29 is rejected, because `fetch --viewport` is what the renderer is built on. |
+| `BOUCLE_MOLI_VERSION` | `1.1.36` | Release downloaded when no binary is on PATH and none is cached. MUST match `ARG MOLI_VERSION` in `docker/Dockerfile.agents`; `test/runner-toolchain.bats` fails on drift. |
+| `BOUCLE_MOLI_CACHE` | `/tmp/boucle-moli` | Where a downloaded binary is cached for the rest of the job. |
+| `BOUCLE_MOLI_DOWNLOAD` | `true` | `false` forbids the download fallback — the lane then reports "moli unavailable" instead of reaching the network. |
+| `BOUCLE_NAV_PORT_BASE` | `9400` | Base port for `moli serve`. The actual port is derived from the PID inside a 500-port window and retried on collision, so concurrent issues on one shell executor never share a browser. |
 
 The parcours scripts themselves live in the consumer repo and are written by
 the **worker**, in the same MR as the feature — it already knows the selectors
@@ -493,14 +497,27 @@ One acceptance criterion, one assertion, the criterion's text as the label —
 the reviewer builds its verdict checklist from those labels. The same scripts
 run again post-merge through `BOUCLE_E2E_COMMAND`; only `$BASE` changes.
 
-**Why `bin/nav-assert` exists rather than calling the CLI directly:**
-`agent-browser`'s `is` commands are queries, not assertions. Measured on
-0.27.0, `is visible` prints `false` and **exits 0** for a `display:none`
-element (only an absent element exits non-zero), and `batch --bail` does not
-stop on it either. A parcours built on exit codes alone reports PASS on a
-broken UI. `nav_is` compares stdout to the literal `true` instead. A parcours
-that runs zero assertions also exits non-zero — an empty script must never
-read as PASS.
+**Why `bin/nav-assert` exists rather than driving the browser directly:**
+element-state endpoints are **queries, not assertions**, and that is a
+property of the protocol rather than of one client. Under WebDriver,
+`GET element/<display:none>/displayed` answers `{"value": false}` with
+**HTTP 200**; only an absent element is an error. Under the `agent-browser`
+CLI this file was first written against, `is visible` printed `false` and
+**exited 0** for the same element. Either way, a parcours built on "did the
+call succeed" reports PASS on a broken UI. `nav_is` compares the value to the
+literal `true` instead. A parcours that runs zero assertions also exits
+non-zero — an empty script must never read as PASS.
+
+The transport is WebDriver Classic over plain HTTP, which `moli serve`
+exposes, so the assertion layer needs only `curl` and `jq` — no WebSocket,
+therefore no CDP client and no Node. Unlike `bin/render-preview`, which
+spawns one short-lived `moli fetch` per viewport and holds nothing, a
+parcours keeps ONE session across many assertions, so this path does run a
+server: unique port, readiness probe on `/status`, session `DELETE` then
+server kill in the `EXIT` trap. `moli serve` runs with `--realtime`, which is
+load-bearing and not a tuning knob — without it a viewport change after load
+leaves computed styles stale (a 3-column grid still reports as 1 column) and
+an off-screen element is "not interactable".
 
 ### Deterministic gate (`BOUCLE_GATE_COMMAND`)
 
@@ -811,9 +828,12 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_E2E_COMMAND_EVIDENCE_PARSER` | *(empty)* | Optional command that takes the verify log as `$1` and emits a markdown evidence block for the verdict comment. Empty = no evidence block. |
 | `BOUCLE_PREVIEW_MARKER_PATH` | `__boucle_commit__.txt` | SHA marker probe path (relative to URL root). |
 | `BOUCLE_PREVIEW_PROPAGATION_WAIT` | `60` | Seconds to wait for preview CDN propagation. |
-| `BOUCLE_PREVIEW_DISABLE` | `false` | Skip Chromium visual preview in triage: `true` or `false`. |
+| `BOUCLE_PREVIEW_DISABLE` | `false` | Skip the visual preview in triage entirely: `true` or `false`. |
 | `BOUCLE_PREVIEW_VIEWPORTS` | `390x844,1440x900` | Viewports rendered for the triage mockup, comma-separated `WxH`. One screenshot per entry, labelled by device class in the triage comment. Total bytes respect `BOUCLE_IMAGE_TOTAL_MAX_BYTES`; a malformed entry is skipped, and one failing viewport never loses the others. |
 | `BOUCLE_PREVIEW_SETTLE_MS` | `1200` | Milliseconds to wait after `networkidle` before capturing a screenshot, so CSS/JS entrance animations (fade-in, slide-up) finish before the capture. Covers typical 300–800 ms entrance animations with headroom. Set `0` to disable the settle (capture immediately after network idle). |
+| `BOUCLE_PREVIEW_SWEEP_BUDGET_MS` | `10000` | Total milliseconds the pre-capture scroll sweep may take, per viewport. Moli evaluates the sweep under an internal deadline that `--timeout-ms` does NOT raise: a sweep that overruns it fails the whole viewport, so the renderer trades settle time, then step count, to stay inside this budget. |
+| `BOUCLE_PREVIEW_SWEEP_MIN_SETTLE_MS` | `120` | Floor for the per-step settle when the budget forces it down, so a threshold-based `IntersectionObserver` still gets an intersection sample rather than a blur past. |
+| `BOUCLE_PREVIEW_TIMEOUT_MS` | `120000` | Per-capture readiness timeout passed to `moli fetch --timeout-ms`. |
 | `BOUCLE_EXTERNAL_DEPLOY_WAIT` | `600` | Max seconds to wait for consumer's own CI on merged commit. |
 | `BOUCLE_FILE_GATE` | `true` | Enable the file-impact gate. MR 1: declared marker + `check_file_gate` defers a worker whose issue claims files already claimed by an in-flight issue. MR 2 (deferred): adds a `git merge-tree` safety-net gate. `false` = disabled (fail-open, legacy behavior). |
 | `BOUCLE_REVIEW_CHECKS_WAIT` | `900` | Max seconds to wait for PR check suites in diff mode. |
@@ -823,7 +843,11 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_GATE_COMMAND_TIMEOUT` | `900` | Max seconds the gate command may run; exceeding it blocks (`TIMEOUT`, exit `124`). |
 | `BOUCLE_GATE_EVIDENCE` | *(empty)* | Auto-managed — the gate PASS fact injected into the reviewer prompt. Do not set manually. |
 | `BOUCLE_GATE_FEEDBACK` | *(empty)* | Auto-managed — the latest gate block note (marker + log tail) injected into the worker prompt. Do not set manually. |
-| `BOUCLE_AGENT_BROWSER` | *(empty)* | Explicit path to the `agent-browser` CLI, bypassing PATH discovery (used by the test suite to inject a stub). |
+| `BOUCLE_MOLI` | *(empty)* | Explicit path to the Moli binary, bypassing PATH discovery (used by the test suite to inject a stub). The capability probe still runs: a Moli older than 1.1.29 has no `fetch --viewport` and is rejected. |
+| `BOUCLE_MOLI_VERSION` | `1.1.36` | Release downloaded when no binary is on PATH and none is cached. MUST match `ARG MOLI_VERSION` in `docker/Dockerfile.agents`. |
+| `BOUCLE_MOLI_CACHE` | `/tmp/boucle-moli` | Where a downloaded binary is cached for the rest of the job. |
+| `BOUCLE_MOLI_DOWNLOAD` | `true` | `false` forbids the download fallback; the lane reports "moli unavailable" instead of reaching the network. |
+| `BOUCLE_NAV_PORT_BASE` | `9400` | Base port for `moli serve` in `bin/nav-assert`. The port is derived from the PID and retried on collision. |
 | `BOUCLE_BUILD_CMD` | `npm ci && npm run build` | Build command. |
 | `BOUCLE_BUILD_OUTPUT` | `public` | Build output directory. |
 | `BOUCLE_BUILD_FEEDBACK` | *(empty)* | Build error tail from the previous failed `BOUCLE_BUILD_CMD` run, injected into the next worker iteration's prompt. Auto-managed — do not set manually. |

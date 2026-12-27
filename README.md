@@ -504,8 +504,8 @@ BOUCLE_RUNS_ON = ["self-hosted", "linux", "x64"]
 ```
 
 **GitLab.** Agent jobs run on the pre-baked
-`docker.io/ankabootops/boucle-agents` image (node 22, glab, jcode, chromium,
-agent-browser, mermaid/jsdom, python3, make/g++, codebase-memory-mcp), so
+`docker.io/ankabootops/boucle-agents` image (node 22, glab, jcode, moli,
+mermaid/jsdom, python3, make/g++, codebase-memory-mcp), so
 docker executors skip the toolchain download. Every job pins `tags: []` to
 stay on a docker runner: a shell executor ignores `image:` entirely, and the
 `before_script` reinstalls glab/jcode/node but *not* the browser and diagram
@@ -556,8 +556,13 @@ determination (#186).
 
 ## 🗺️ Roadmap
 
-- [ ] **servo rendering** — migrate preview rendering from Puppeteer to
-      [servo](https://github.com/servo/servo) (Rust-native, no Chromium)
+- [x] **Rust-native rendering** — preview rendering and the functional
+      parcours run on [Moli](https://github.com/lexmount/moli) (V8 +
+      Servo/Stylo + Taffy + Parley in one binary). No Chromium, no Node on
+      the browser path: one `moli fetch` per viewport for a capture, and
+      WebDriver Classic over `curl` + `jq` for the parcours. Measured at
+      11.05 s / 89 MB / 2 processes against 20.35 s / 909 MB / 13 for the
+      Chromium + `agent-browser` path it replaced (#391).
 - [ ] **cost estimate** — per-issue token-cost estimate and tracking
 
 ## ⚖️ License
