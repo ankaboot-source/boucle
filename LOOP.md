@@ -621,14 +621,21 @@ SSH to a remote host.
 
 ### Recipe 2: Ansible / infrastructure-as-code repo
 
-An Ansible playbook repo that deploys to localhost, with no live URL.
+An Ansible repository that manages a fleet over SSH. Agents implement and
+review playbook changes; the fleet is touched only by the agent-free
+`ops-apply` job on a release tag. See
+[Ops consumer (fleet over SSH)](#ops-consumer-fleet-over-ssh) and
+[Apply on release: `ops-apply` (#205)](#apply-on-release-ops-apply-205).
 
-- `BOUCLE_DEPLOY_MODE=external`
-- `BOUCLE_REVIEW_MODE=diff`
-- `BOUCLE_BUILD_CMD="ansible-playbook --check --diff playbook.yml"` — syntax
-  check as the "build".
+- `BOUCLE_DEPLOY_MODE=external` — the consumer's own CI (the ops job) deploys.
+- `BOUCLE_REVIEW_MODE=diff` — no preview URL per MR.
+- `BOUCLE_BUILD_CMD="ansible-playbook --syntax-check playbook.yml"` — an
+  OFFLINE syntax check only. NEVER run `ansible-playbook --check --diff`
+  against real hosts from an agent job: an agent holds no host credential by
+  contract, and a remote dry run would either fail or push the key into the
+  agent's environment. Fleets belong to the Ops consumer section.
 - `BOUCLE_E2E_COMMAND="true"` — no-op, always PASS, for repos with no e2e
-  verification.
+  verification; or a real verify command that needs no host credential.
 - No `BOUCLE_LIVE_URL` — command-mode e2e does not require it.
 
 ### Recipe 3: CLI tool / library
@@ -1049,7 +1056,80 @@ is [Apply on release: `ops-apply`](#apply-on-release-ops-apply-205).
 
 ### Apply on release: `ops-apply` (#205)
 
-<!-- ops-docs(#205): this section is written by the #205 lane. -->
+`ops-apply` is the only job that applies a playbook to the fleet. It runs on
+the credential-holding runner selected by `BOUCLE_OPS_RUNS_ON` (no fallback),
+holds the apply environment's `BOUCLE_OPS_SSH_KEY` only for the duration of
+the process, and NEVER invokes `bin/jc`, jcode or any agent toolchain. The
+fleet contract is simple: no host credential is reachable by a boucle agent.
+The two agent-free jobs hold the identities, and an agent job never declares
+an `ops-*` environment.
+
+Triggers and targets:
+
+- A **release tag** from the literal `v*` family (on both forges) selects
+  `BOUCLE_OPS_TARGET=production` and the `ops-apply-production` environment.
+  `BOUCLE_RELEASE_TAG_PATTERN` may narrow that family, NEVER widen it.
+- A **push to the default branch** selects `BOUCLE_OPS_TARGET=staging` and
+  the `ops-apply-staging` environment.
+- Every other job carries a tag-push guard, so a tag pipeline contains
+  `ops-apply` alone. A `boucle/<iid>/discarded-*` worker tag NEVER applies
+  anything (`ops_is_release_tag`), and a pattern broad enough to cover one is
+  refused.
+- `staging` with an empty group is a deliberate no-op: exit 0, no key
+  materialised, no host contacted.
+- `production` proves the checkout is the pushed tag's commit
+  (`git rev-parse HEAD` against the pushed SHA and
+  `git describe --tags --exact-match HEAD`) and refuses otherwise.
+
+Rollout:
+
+- `BOUCLE_OPS_SERIAL=1` (default) runs one `ansible-playbook` process per
+  host, in the inventory reader's order, with `--limit <host> --forks 1`,
+  `--private-key "$OPS_KEY_FILE" --ssh-extra-args "$(ops_ssh_opts)"`,
+  `-i <inventory> <playbook>`, and `-u <apply user>` only when the inventory
+  host has no `ansible_user`.
+- `BOUCLE_OPS_SERIAL=0` runs one process for the whole group with
+  `--limit <group>`; the playbook's own `serial` applies.
+- The first failing host stops the rollout: hosts after it are NEVER
+  contacted. The stage extracts the nearest preceding `TASK [name]` and the
+  fatal host from the default callback output.
+- `BOUCLE_OPS_PLAYBOOK` (default `ops/site.yml`) is the playbook. The runner
+  MUST provide `ansible-playbook`, `python3` with PyYAML, `git`, and the
+  pinned `BOUCLE_OPS_KNOWN_HOSTS` (default `ops/known_hosts`).
+- `ops-apply` uses the `boucle-apply` concurrency group
+  (`resource_group: boucle-apply`); it NEVER joins `boucle-merge`.
+
+Failure escalation:
+
+- The job creates one issue titled
+  `ops: rollout stopped on <host> (<target>, <ref>)`. The body names the
+  failing task and host, the hosts applied, the hosts left untouched and the
+  job URL.
+- When SSH reported "Permission denied", the body carries the exact
+  apply-identity commands for that host: create `boucle-ops` (or the
+  inventory `ansible_user`) only if the account does not exist, install the
+  `BOUCLE_OPS_APPLY_PUBKEY` line (when that variable is unset, the body says
+  to run `bin/setup --profile ops`, which prints it), and the
+  passwordless-sudo line with `chmod 440`.
+- When the host key changed, the body names the host, its current fingerprint
+  and the re-pin instruction
+  (`bin/setup --profile ops --ops-accept-fingerprints`). It NEVER suggests
+  disabling `StrictHostKeyChecking` or using a root key.
+- The stage posts the failure note BEFORE `boucle:human`. If the issue cannot
+  be created or the note cannot be posted, it does NOT label the issue and
+  exits non-zero: a retry, never a muted escalation. The issue is labelled
+  `boucle:human` only — never `boucle:triage`, never assigned to the bot.
+- Success prints `applied=<N> hosts (<target>)` and exits 0.
+
+`BOUCLE_DEPLOY_TRIGGER=release` is written by the ops preset, but the #196
+semantics (`boucle:awaiting-release`, release e2e fan-out) are NOT implemented
+in this layer. The release tag reaches this job through the `v*` push
+trigger; no agent creates the tag.
+
+The weekly fleet-audit template in
+[docs/schedules-example.md](docs/schedules-example.md) is a scheduled ISSUE
+(`BOUCLE_SCHEDULES_ENABLED=true`), not a gate for `ops-apply`: the template is
+disabled by default and NEVER controls whether a rollout runs.
 
 ## CI/CD variables
 

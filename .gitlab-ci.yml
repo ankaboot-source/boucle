@@ -236,7 +236,11 @@ variables:
   # Examples:
   #   pytest:           "pytest -m unit"
   #   make test:        "make test"
-  #   ansible check:    "ansible-playbook --check --diff playbook.yml"
+  #   ansible syntax:   "ansible-playbook --syntax-check playbook.yml"
+  #                     NEVER --check --diff against remote hosts from an
+  #                     agent job: agents hold no host credential; fleets
+  #                     belong to the Ops consumer (ops-apply), see LOOP.md
+  #                     Recipe 2.
   #   no-op:            "true"
   BOUCLE_E2E_COMMAND: ""
   # Max seconds for the e2e command (default 3600 = 1h).
@@ -778,6 +782,11 @@ check:
   # busy data runner never blocks the quality gate. The job is lightweight.
   tags: []
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     # Skip on webhook/trigger pipelines (the autonomous loop) and schedules.
@@ -873,6 +882,11 @@ dispatch:
   # Concurrent no-op dispatches are safe: they exit in ~2s, and
   # auto_cancel_pending_pipelines cancels the queued ones before they start.
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     # Only run dispatch on webhook triggers (no BOUCLE_ROLE set).
@@ -1009,6 +1023,11 @@ triage:
   # triage in every webhook pipeline is gone: such a pipeline now holds
   # dispatch alone.
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "triage"
@@ -1046,6 +1065,11 @@ worker:
     - job: dispatch
       optional: true
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "worker"
@@ -1081,6 +1105,11 @@ reviewer:
       optional: true
       artifacts: true
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "reviewer"
@@ -1115,6 +1144,11 @@ merger:
     - job: dispatch
       optional: true
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "merger"
@@ -1138,6 +1172,11 @@ automerge:
     - job: dispatch
       optional: true
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "automerge"
@@ -1160,6 +1199,11 @@ post-merge:
     - job: dispatch
       optional: true
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "post-merge"
@@ -1196,6 +1240,11 @@ catchup:
     - job: dispatch
       optional: true
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "catchup"
@@ -1229,6 +1278,11 @@ deploy:
   variables:
     npm_config_cache: .npm
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     # External deploy mode: the consumer's own CI ships the site. boucle
@@ -1286,6 +1340,11 @@ e2e:
     - job: dispatch
       optional: true
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "e2e"
@@ -1309,6 +1368,11 @@ cmd-log:
     - job: dispatch
       optional: true
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "cmd-log"
@@ -1324,6 +1388,11 @@ cmd-status:
     - job: dispatch
       optional: true
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "cmd-status"
@@ -1339,6 +1408,11 @@ cmd-help:
     - job: dispatch
       optional: true
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "cmd-help"
@@ -1384,6 +1458,11 @@ doctor:
   # `resource_group: boucle-doctor` still serialises consecutive doctor runs.
   needs: []
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     # Strict mode (opt-in, #373): with BOUCLE_DOCTOR_STRICT_SCHEDULE=true the
@@ -1428,6 +1507,11 @@ retro:
     - job: dispatch
       optional: true
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     - if: $CI_PIPELINE_SOURCE == "trigger" && $BOUCLE_ROLE == "retro"
@@ -1457,6 +1541,11 @@ build-site:
   stage: deploy
   tags: []
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     # Nothing consumes this artifact when boucle is not the one deploying.
@@ -1496,6 +1585,11 @@ pages:
   stage: deploy
   tags: []
   rules:
+    # A tag push is the release trigger (#205): only ops-apply may
+    # start on a tag pipeline. This guard is first so first-match-wins
+    # excludes the job before any allow rule can match.
+    - if: $CI_COMMIT_TAG
+      when: never
     - if: $BOUCLE_ENABLED != "true"
       when: never
     # pages needs build-site (non-optional). In external mode build-site is
@@ -1514,3 +1608,46 @@ pages:
     paths:
       - public
   pages: true
+
+# ── ops-apply: agent-free fleet rollout (#205) ─────────────────────────────
+# Release tag → production; push to the default branch → staging when that
+# inventory group is non-empty (an empty group is a deliberate no-op). This
+# job holds no agent toolchain and never invokes bin/jc: the host credential
+# is materialised only for the ansible-playbook process and wiped on exit.
+# It is a DAG root and its own resource group, so a rollout neither waits on
+# nor blocks the loop's merge serialization.
+ops-apply:
+  stage: deploy
+  # The credential-holding runner. No fallback: an empty variable expands to
+  # an empty tag, which matches no runner — the job MUST NOT silently land on
+  # an arbitrary shared runner.
+  tags:
+    - $BOUCLE_OPS_RUNS_ON
+  # Never the loop's boucle-merge lane: a rollout must not serialize merges.
+  resource_group: boucle-apply
+  needs: []
+  environment:
+    name: "ops-apply-$BOUCLE_OPS_TARGET"
+  variables:
+    # The production path proves HEAD is the pushed tag's commit; a shallow
+    # clone has no tags and cannot answer `git describe --tags --exact-match`.
+    GIT_DEPTH: "0"
+  rules:
+    # A tag push that is not in the literal release family never applies.
+    - if: $CI_COMMIT_TAG && $CI_COMMIT_TAG !~ /^v/
+      when: never
+    - if: $BOUCLE_ENABLED != "true"
+      when: never
+    - if: $BOUCLE_PROFILE != "ops"
+      when: never
+    - if: $CI_COMMIT_TAG
+      variables:
+        BOUCLE_OPS_TARGET: "production"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
+      variables:
+        BOUCLE_OPS_TARGET: "staging"
+    # Nothing else (schedule, webhook-trigger, MR) may start this job.
+    - when: never
+  script:
+    - boucle-ci ops-apply
+  timeout: 60m

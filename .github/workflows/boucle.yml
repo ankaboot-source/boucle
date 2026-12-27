@@ -60,6 +60,12 @@ on:
     # job instead, so the workflow works regardless of the consumer's default
     # branch name (main, master, etc.).
     branches: [main, master]
+    # Release tags are the ops-apply trigger (#205). The literal `v*` family
+    # is the trigger on both forges; BOUCLE_RELEASE_TAG_PATTERN may narrow it
+    # in the job, never widen it. EVERY other job guards against a tag push
+    # with `github.ref_type != 'tag'`, so a tag run contains ops-apply alone.
+    tags:
+      - 'v*'
   schedule:
     - cron: "*/10 * * * *"  # doctor runs every 10 min (retro is chained by the doctor — NEVER a second cron)
   workflow_dispatch:
@@ -336,6 +342,7 @@ jobs:
     # a consumer fails and sends spurious failure notifications.
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && github.repository == 'ankaboot-source/boucle'
       && (github.event_name == 'push' || github.event_name == 'pull_request')
       && !contains(github.event.head_commit.message, '[skip ci]')
@@ -392,7 +399,7 @@ jobs:
     # Only run on the engine repo itself (ankaboot-source/boucle), never on
     # consumers — the smoke test sources bin/forge/common.sh directly, which
     # only exists at the engine root, not inside the .boucle/ submodule.
-    if: vars.BOUCLE_ENABLED != 'false' && github.repository == 'ankaboot-source/boucle'
+    if: vars.BOUCLE_ENABLED != 'false' && github.repository == 'ankaboot-source/boucle' && github.ref_type != 'tag'
     runs-on: ubuntu-latest
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal (dispatch ABORT, reviewer re-trigger, etc.)
     steps:
@@ -425,6 +432,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal (dispatch ABORT, reviewer re-trigger, etc.)
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && (
         github.event_name == 'issues'
         || github.event_name == 'pull_request'
@@ -595,7 +603,9 @@ jobs:
     # workflow_dispatch branch lets the doctor's re-trigger reach triage
     # (GitHub parity with GitLab's `$CI_PIPELINE_SOURCE == "trigger"` rule).
     if: |
-      always() && vars.BOUCLE_ENABLED != 'false' && (
+      always() && vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
+      && (
         needs.dispatch.outputs.issue-iid != ''
         || (github.event_name == 'workflow_dispatch' && (github.event.inputs.BOUCLE_ROLE == '' || github.event.inputs.BOUCLE_ROLE == 'triage'))
       )
@@ -707,6 +717,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal (dispatch ABORT, reviewer re-trigger, etc.)
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && (
         (github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'worker')
         || (github.event_name == 'issues' && contains(github.event.action, 'labeled') && contains(github.event.label.name, 'boucle:todo'))
@@ -855,7 +866,7 @@ jobs:
     runs-on: ${{ vars.BOUCLE_RUNS_ON || 'ubuntu-latest' }}
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal (dispatch ABORT, reviewer re-trigger, etc.)
     if: |
-      always() && vars.BOUCLE_ENABLED != 'false'
+      always() && vars.BOUCLE_ENABLED != 'false' && github.ref_type != 'tag'
       && github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'reviewer'
     needs: [ops-observe]
     timeout-minutes: 30
@@ -975,6 +986,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal (dispatch ABORT, reviewer re-trigger, etc.)
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'merger'
     timeout-minutes: 10
     concurrency:
@@ -1069,6 +1081,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'automerge'
     timeout-minutes: 15
     concurrency:
@@ -1104,6 +1117,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal (dispatch ABORT, reviewer re-trigger, etc.)
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'post-merge'
     timeout-minutes: 30
     steps:
@@ -1185,6 +1199,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal (dispatch ABORT, reviewer re-trigger, etc.)
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && (
         (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged == true)
         || (github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'catchup')
@@ -1292,6 +1307,7 @@ jobs:
     runs-on: ${{ vars.BOUCLE_RUNS_ON || 'ubuntu-latest' }}
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && vars.BOUCLE_DEPLOY_MODE != 'external'
       && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     timeout-minutes: 10
@@ -1361,6 +1377,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal (dispatch ABORT, reviewer re-trigger, etc.)
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'e2e'
     timeout-minutes: 20
     # Job-level concurrency: serialize e2e runs per issue (mirrors GitLab's
@@ -1477,6 +1494,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'cmd-log'
     timeout-minutes: 2
     concurrency:
@@ -1504,6 +1522,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'cmd-status'
     timeout-minutes: 2
     concurrency:
@@ -1530,6 +1549,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'cmd-help'
     timeout-minutes: 2
     concurrency:
@@ -1557,6 +1577,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal (dispatch ABORT, reviewer re-trigger, etc.)
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && (
         github.event_name == 'schedule'
         || (github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'doctor')
@@ -1654,6 +1675,7 @@ jobs:
     continue-on-error: true  # boucle manages its own retries — exit 1 is normal
     if: |
       vars.BOUCLE_ENABLED != 'false'
+      && github.ref_type != 'tag'
       && github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'retro'
     timeout-minutes: 45
     steps:
@@ -1739,3 +1761,57 @@ jobs:
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
+
+  # ── ops-apply: agent-free fleet rollout (#205) ─────────────────────────────
+  # Release tag → production; push to the default branch → staging when that
+  # inventory group is non-empty (an empty group is a deliberate no-op). This
+  # job holds no agent toolchain and never invokes bin/jc: the host credential
+  # is materialised only for the ansible-playbook process and wiped on exit.
+  # It is independent of every agent job (no needs, its own concurrency lane),
+  # so a rollout neither waits on nor blocks the loop's merge serialization.
+  ops-apply:
+    runs-on: ${{ vars.BOUCLE_OPS_RUNS_ON }}
+    if: |
+      vars.BOUCLE_ENABLED != 'false'
+      && vars.BOUCLE_PROFILE == 'ops'
+      && github.event_name == 'push'
+      && (
+        github.ref_type == 'tag'
+        || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      )
+    timeout-minutes: 60
+    concurrency:
+      group: boucle-apply
+      cancel-in-progress: false
+    environment:
+      name: ${{ github.ref_type == 'tag' && 'ops-apply-production' || 'ops-apply-staging' }}
+    env:
+      BOUCLE_OPS_TARGET: ${{ github.ref_type == 'tag' && 'production' || 'staging' }}
+      BOUCLE_OPS_RUNS_ON: ${{ vars.BOUCLE_OPS_RUNS_ON }}
+      BOUCLE_OPS_INVENTORY: ${{ vars.BOUCLE_OPS_INVENTORY || 'ops/inventory.yml' }}
+      BOUCLE_OPS_KNOWN_HOSTS: ${{ vars.BOUCLE_OPS_KNOWN_HOSTS || 'ops/known_hosts' }}
+      BOUCLE_OPS_PLAYBOOK: ${{ vars.BOUCLE_OPS_PLAYBOOK || 'ops/site.yml' }}
+      BOUCLE_OPS_SSH_TIMEOUT: ${{ vars.BOUCLE_OPS_SSH_TIMEOUT || '10' }}
+      BOUCLE_OPS_APPLY_USER: ${{ vars.BOUCLE_OPS_APPLY_USER || 'boucle-ops' }}
+      BOUCLE_OPS_SERIAL: ${{ vars.BOUCLE_OPS_SERIAL || '1' }}
+      BOUCLE_RELEASE_TAG_PATTERN: ${{ vars.BOUCLE_RELEASE_TAG_PATTERN || 'v*' }}
+      # The public half of the apply identity, printed by bin/setup --profile
+      # ops (#203). Non-secret: the failure issue quotes it so the human can
+      # install the exact authorized_keys line. Empty until setup writes it;
+      # the stage then points the human at bin/setup --profile ops.
+      BOUCLE_OPS_APPLY_PUBKEY: ${{ vars.BOUCLE_OPS_APPLY_PUBKEY || '' }}
+      # The only secret this job needs: the apply environment's private key.
+      BOUCLE_OPS_SSH_KEY: ${{ secrets.BOUCLE_OPS_SSH_KEY }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Full history and tags: the production path proves HEAD is the
+          # pushed tag's commit (git describe --tags --exact-match HEAD).
+          fetch-depth: 0
+          fetch-tags: true
+          submodules: true
+      - name: Apply
+        run: |
+          export BOUCLE_PROJECT_ID="${{ github.repository }}"
+          [ -d .boucle ] && export BOUCLE_HOME="$PWD/.boucle"
+          "$BOUCLE_HOME/bin/boucle-ci" ops-apply
