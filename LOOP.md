@@ -2519,7 +2519,8 @@ flowchart LR
 - **Delivery records are left out.** A note written from 10 minutes before the
   close on that names a merge request or a commit is not a decision.
 
-The agent can look up a reference it meets along the way:
+The digests are a starting point. The triage agent looks up what it is missing
+along the way, a complete past spec included:
 
 ```
 bin/related-issues show <iid> [<iid>...] [--full]
@@ -2535,6 +2536,9 @@ Invariants:
 - **Fail-open.** A forge failure is a warning in the job log, never a failed
   triage. When only the list of closed issues cannot be read, the cited issues
   are still injected and the state file says `error`.
+- **Triage only.** The worker builds from the spec and never sees the block, so
+  a past decision that constrains the implementation MUST be written in the spec
+  as a criterion or a non-goal.
 - **Never a gate.** No label, no marker, no disposition depends on it.
 - **Injected text is data.** Past issues are written by whoever could open an
   issue, and the issue allow list does not filter them. The prompt tells the

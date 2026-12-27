@@ -1140,6 +1140,7 @@ build_prompt() {
 ---
 ${related}
 ---
+These are digests: a […] mark means text was cut. When a detail matters for the spec, read the whole past issue (complete spec, every exchange): bin/related-issues show <iid> --full
 "
       fi
       if [ -n "$body" ]; then

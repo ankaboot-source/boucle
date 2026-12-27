@@ -48,3 +48,13 @@ setup() {
   run grep -qF 'bin/related-issues' CONTEXT.md
   assert_success
 }
+
+@test "triage prompt: a constraining past decision becomes a criterion, the worker never sees the block" {
+  run grep -qF 'The worker sees neither this block nor your citations' .jcode/agents/triage.md
+  assert_success
+}
+
+@test "triage prompt: says when to read a past issue in full" {
+  run grep -qF 'bin/related-issues show <iid> --full' .jcode/agents/triage.md
+  assert_success
+}
