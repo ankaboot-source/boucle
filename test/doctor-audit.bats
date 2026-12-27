@@ -127,6 +127,58 @@ audit() {
   assert_output "0"
 }
 
+# ── Onboarding state that never persists (#410) ────────────────────────
+#
+# A GitLab Developer bot cannot write a project CI variable, so its
+# BOUCLE_ONBOARDED write fails silently. The advisory fires only on evidence
+# (a welcome issue already exists) and stays an advisory, never a blocker.
+
+# fake_glab <json-or-exit> — install a glab stub first in PATH and echo the
+# directory. The onboarding lookup shells out to `glab api`.
+fake_glab() {
+  local dir
+  dir=$(mktemp -d)
+  printf '#!/usr/bin/env bash\n%s\n' "$1" > "$dir/glab"
+  chmod +x "$dir/glab"
+  printf '%s' "$dir"
+}
+
+@test "audit: onboarding enabled without a persisted state is advisory when a welcome issue exists" {
+  local fake
+  fake=$(fake_glab 'printf "%s\n" "[{\"iid\":5,\"description\":\"<!-- boucle:onboard v=1 user=bob -->\",\"state\":\"opened\"}]"')
+  run env -i PATH="$fake:$PATH" HOME="$HOME" BOUCLE_LLM_API_KEY=k \
+    BOUCLE_PROJECT_ID=123 BOUCLE_FORGE_HOST=gitlab.example.com \
+    BOUCLE_ONBOARD_ENABLED=true bash bin/doctor --audit
+  rm -rf "$fake"
+  assert_success
+  assert_output --partial "ADVISORY onboarding is enabled but BOUCLE_ONBOARDED is absent while welcome issues already exist"
+  assert_output --partial "Maintainer"
+  refute_output --partial "BLOCKER"
+}
+
+@test "audit: a persisted onboarding state raises no advisory" {
+  local fake
+  fake=$(fake_glab 'printf "%s\n" "[{\"iid\":5,\"description\":\"<!-- boucle:onboard v=1 user=bob -->\"}]"')
+  run env -i PATH="$fake:$PATH" HOME="$HOME" BOUCLE_LLM_API_KEY=k \
+    BOUCLE_PROJECT_ID=123 BOUCLE_FORGE_HOST=gitlab.example.com \
+    BOUCLE_ONBOARD_ENABLED=true BOUCLE_ONBOARDED=v1:bob bash bin/doctor --audit
+  rm -rf "$fake"
+  assert_success
+  refute_output --partial "BOUCLE_ONBOARDED is absent"
+  assert_output --partial "onboarding state persists"
+}
+
+@test "audit: onboarding that never ran raises no advisory" {
+  local fake
+  fake=$(fake_glab 'printf "%s\n" "[]"')
+  run env -i PATH="$fake:$PATH" HOME="$HOME" BOUCLE_LLM_API_KEY=k \
+    BOUCLE_PROJECT_ID=123 BOUCLE_FORGE_HOST=gitlab.example.com \
+    BOUCLE_ONBOARD_ENABLED=true bash bin/doctor --audit
+  rm -rf "$fake"
+  assert_success
+  refute_output --partial "BOUCLE_ONBOARDED is absent"
+}
+
 @test "audit: bin/setup prints it without failing the install" {
   run grep -q 'doctor" --audit || true' bin/setup
   assert_success
