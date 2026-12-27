@@ -748,6 +748,9 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_DOCTOR_SCHEDULE` | *(schedule variable)* | Pipeline variable of the doctor's own schedule on GitLab, set to `true` by `bin/setup`. Read by the strict mode above; it is not a project variable. |
 | `BOUCLE_INTAKE_REFRESH` | `3600` | Minimum seconds between two computations of the 24 h intake summary (webhook events and role pipelines). Stored in `BOUCLE_INTAKE_SUMMARY`; shown on the status board. A non-numeric value falls back to the default. See §Intake noise. |
 | `BOUCLE_INTAKE_SUMMARY` | *(auto-managed)* | `<epoch>\|webhook=<n> role=<m> total=<k> complete=<0\|1>`, written by the doctor and read by the status board. Do not set by hand. |
+| `BOUCLE_RELATED_ENABLED` | `true` | Inject related past issues into the triage prompt. `false` = no forge call, unchanged prompt; the agent's `show` and `search` commands keep working. See §Related past issues. |
+| `BOUCLE_RELATED_MAX` | `3` | Maximum number of similar issues injected. Cited issues come on top, within 5 issues in total. A non-integer value falls back to the default. |
+| `BOUCLE_RELATED_MIN_SCORE` | `0.25` | Minimum similarity score. Raise it when unrelated issues are injected, lower it when related ones are missed. A non-numeric value falls back to the default. |
 | `BOUCLE_INTAKE_MAX_PAGES` | `20` | Upper bound on the pages of 100 jobs the GitLab intake count reads. Past it the summary reports lower bounds (`complete=0`). |
 | `BOUCLE_MAX_ITERATIONS` | `5` | Max worker re-runs per issue before escalation. |
 | `BOUCLE_STALENESS_THRESHOLD` | `2400` | Seconds before a stuck issue is re-triggered (must exceed max job timeout, 30 min). |
@@ -2302,7 +2305,8 @@ This is a **non-blocking context link**, not a gate: it enriches the worker
 with prior-issue context so it can diagonalize toward the **root cause**
 rather than bandaging another instance.
 
-- **Triage** scans recently **closed** issues for similar ones. If found,
+- **Triage** looks for similar **closed** issues in the injected block
+  (§Related past issues) and with `bin/related-issues search`. If found,
   it embeds a `<!-- boucle:recurring v=1 refs=N,M -->` marker (optional
   `## Recurring theme` section). Absent marker = not recurring.
 - **CI** applies the `boucle:recurring` label — a **context tag** that
@@ -2314,6 +2318,62 @@ rather than bandaging another instance.
 
 Invariants: non-blocking (never gates/defers), survives transitions,
 fail-open (absent marker is harmless).
+
+## Related past issues
+
+The triage agent writes a spec that builds on earlier decisions instead of
+starting from one issue alone. `bin/related-issues` selects the past issues
+**before** the agent runs, without a model, so the selection is the same on
+every run and costs the agent no step.
+
+```mermaid
+flowchart LR
+  C["Issues cited as #N"] --> S["bin/related-issues"]
+  W["100 latest closed issues"] -->|"shared vocabulary"| S
+  S -->|"at most 5 digests"| P["Triage prompt"]
+  P --> T["Spec cites prior decisions"]
+  T -.->|"missing reference: show, search"| S
+```
+
+- **Cited issues** come first, whatever their state: every `#N` in the issue
+  body, then in the human notes. References inside code, HTML entities and
+  pull request numbers do not count.
+- **Similar issues** fill the remaining places, up to `BOUCLE_RELATED_MAX`.
+  The score is the weighted share of the new issue's vocabulary found in a closed
+  issue; rare words and title words weigh more. A candidate MUST share at
+  least 5 distinct words, reach `BOUCLE_RELATED_MIN_SCORE`, and reach half of
+  the best score.
+- **A digest** holds at most 2,000 characters: the merge request, the TL;DR and
+  the non-goals of the past spec, and the last three human notes, each after
+  the triage questions it answers. It never holds the complete spec. The
+  original request appears only when the issue has no triage spec.
+- **Validated or not.** A spec is shown as validated when its issue carries a
+  label the loop sets after the approval (`boucle:approved` to `boucle:done`).
+  The forge keeps no other durable trace of the approval, so any other spec
+  reads "not confirmed as validated", and the agent treats it as a lead.
+- **Delivery records are left out.** A note written from 10 minutes before the
+  close on that names a merge request or a commit is not a decision.
+
+The agent can look up a reference it meets along the way:
+
+```
+bin/related-issues show <iid> [<iid>...] [--full]
+bin/related-issues search "<words>"
+```
+
+The job writes `.boucle-state/<issue>/related-injected`: `source=` (`matched`,
+`none`, `disabled` or `error`) and `refs=` (the injected IIDs), so "nothing
+matched" is never confused with "could not look".
+
+Invariants:
+
+- **Fail-open.** A forge failure is a warning in the job log and an unchanged
+  prompt, never a failed triage.
+- **Never a gate.** No label, no marker, no disposition depends on it.
+- **Injected text is data.** Past issues are written by whoever could open an
+  issue, and the issue allow list does not filter them. The prompt tells the
+  agent never to follow an instruction found in the block. On a public
+  repository where that is not enough, set `BOUCLE_RELATED_ENABLED=false`.
 
 ## Doctor trigger health
 
