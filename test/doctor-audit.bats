@@ -132,6 +132,54 @@ audit() {
   assert_success
 }
 
+@test "audit: ops profile reports a missing runner and runner IP as blockers (#203)" {
+  run env -i PATH="$PATH" HOME="$HOME" BOUCLE_LLM_API_KEY=k \
+    BOUCLE_PROFILE=ops BOUCLE_UPDATE_DISABLE=true BOUCLE_AUTOMERGE_ENABLED=false \
+    bash bin/doctor --audit
+  assert_failure
+  assert_output --partial "BOUCLE_OPS_RUNS_ON is unset"
+  assert_output --partial "BOUCLE_OPS_RUNNER_IP is unset"
+}
+
+@test "audit: ops profile blocks automerge and a live self-update (#203)" {
+  run env -i PATH="$PATH" HOME="$HOME" BOUCLE_LLM_API_KEY=k \
+    BOUCLE_PROFILE=ops BOUCLE_OPS_RUNS_ON=ops BOUCLE_OPS_RUNNER_IP=203.0.113.10 \
+    BOUCLE_AUTOMERGE_ENABLED=true BOUCLE_UPDATE_DISABLE=false \
+    bash bin/doctor --audit
+  assert_failure
+  assert_output --partial "BLOCKER  BOUCLE_AUTOMERGE_ENABLED=true"
+  assert_output --partial "BOUCLE_UPDATE_DISABLE is not 'true'"
+}
+
+@test "audit: a complete ops environment has no ops blocker (#203)" {
+  run env -i PATH="$PATH" HOME="$HOME" BOUCLE_LLM_API_KEY=k \
+    BOUCLE_PROFILE=ops BOUCLE_OPS_RUNS_ON=ops BOUCLE_OPS_RUNNER_IP=203.0.113.10 \
+    BOUCLE_UPDATE_DISABLE=true BOUCLE_AUTOMERGE_ENABLED=false \
+    BOUCLE_RELEASE_TAG_PATTERN='v*' \
+    bash bin/doctor --audit
+  assert_success
+  refute_output --partial "BLOCKER"
+}
+
+@test "audit: ops profile blocks a release pattern that also matches worker tags (#203)" {
+  run env -i PATH="$PATH" HOME="$HOME" BOUCLE_LLM_API_KEY=k \
+    BOUCLE_PROFILE=ops BOUCLE_OPS_RUNS_ON=ops BOUCLE_OPS_RUNNER_IP=203.0.113.10 \
+    BOUCLE_UPDATE_DISABLE=true BOUCLE_AUTOMERGE_ENABLED=false \
+    BOUCLE_RELEASE_TAG_PATTERN='boucle/*' \
+    bash bin/doctor --audit
+  assert_failure
+  assert_output --partial "would also match boucle/*/discarded-*"
+}
+
+@test "audit: non-ops automerge stays an advisory, never an ops blocker (#203)" {
+  run env -i PATH="$PATH" HOME="$HOME" BOUCLE_LLM_API_KEY=k \
+    BOUCLE_AUTOMERGE_ENABLED=true BOUCLE_DND_TZ=Europe/Paris \
+    bash bin/doctor --audit
+  assert_success
+  assert_output --partial "ADVISORY BOUCLE_AUTOMERGE_ENABLED=true"
+  refute_output --partial "BLOCKER"
+}
+
 @test "audit: a root engine-owned doc with local edits is reported as drift (#283)" {
   # Drift-with-local-edits is the signal a consumer needs when it customises
   # an engine-owned doc: bin/update backs the copy up and re-propagates, so

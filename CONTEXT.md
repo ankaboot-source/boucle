@@ -155,6 +155,10 @@ Contributions to boucle must align with this line.
   defect.
 - **Label-driven**: the state machine is driven by forge labels. No
   external database, no separate state API. Labels are the source of truth.
+- **No agent process receives a host credential**: on an ops consumer the
+  two jobs that hold an SSH identity (`ops-observe`, `ops-apply`) are
+  agent-free, run on a dedicated runner, and never invoke `bin/jc`; every
+  agent job launches under the environment allowlist (#191, #202).
 - **Post-early**: agents must post FIRST, refine AFTER. Step waste is bug
   #1. An incomplete draft posted is ALWAYS better than a refinement never
   posted.
