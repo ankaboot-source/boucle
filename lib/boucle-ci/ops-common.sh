@@ -13,8 +13,11 @@
 #   BOUCLE_OPS_KNOWN_HOSTS      pinned host keys (default: ops/known_hosts)
 #   BOUCLE_OPS_RUNS_ON          runner label of the credential-holding jobs
 #   BOUCLE_OPS_RUNNER_IP        stable egress IP of that runner (authorized_keys from=)
-#   BOUCLE_OPS_SSH_USER         login of the observe/apply identity on the hosts
-#                               (default: boucle-ops; an inventory ansible_user wins)
+#   BOUCLE_OPS_OBSERVE_USER      login of the observe identity (default: boucle-observe)
+#   BOUCLE_OPS_APPLY_USER        login of the apply identity (default: boucle-ops)
+#                               — an inventory ansible_user wins over both; the
+#                               two identities are distinct system users because a
+#                               sudoers rule cannot tell two keys of one user apart
 #   BOUCLE_OPS_SSH_TIMEOUT      per-connection timeout, seconds (default: 10)
 #   BOUCLE_RELEASE_TAG_PATTERN  glob of the tags that deploy (default: v*)
 #
@@ -205,13 +208,25 @@ ops_inventory_hostvar() {
   printf '%s\n' "${out}"
 }
 
-# ops_ssh_user <host> — login used on a host: the inventory ansible_user, else
-# BOUCLE_OPS_SSH_USER, else boucle-ops.
+# ops_ssh_user <host> <default-user> — login used on a host by one identity:
+# the inventory ansible_user wins, else the given identity default
+# (${BOUCLE_OPS_OBSERVE_USER:-boucle-observe} for the collector,
+# ${BOUCLE_OPS_APPLY_USER:-boucle-ops} for the apply job).
 ops_ssh_user() {
-  local host="${1:?usage: ops_ssh_user <host>}"
+  local host="${1:?usage: ops_ssh_user <host> <default-user>}"
+  local default_user="${2:?usage: ops_ssh_user <host> <default-user>}"
   local user
   user="$(ops_inventory_query sshuser "${host}" 2> /dev/null || true)"
-  printf '%s\n' "${user:-${BOUCLE_OPS_SSH_USER:-boucle-ops}}"
+  printf '%s\n' "${user:-${default_user}}"
+}
+
+# The ONE privileged command of the observe identity. Its sudoers line,
+# printed by bin/setup --profile ops, is
+#   <observe user> ALL=(root) NOPASSWD: /usr/bin/docker ps --format "{{json .}}"
+# The collector runs that exact argument vector, never a variant, so the
+# sudoers rule is neither broader nor stale.
+ops_docker_ps_cmd() {
+  printf '%s\n' 'docker ps --format {{json .}}'
 }
 
 # ── SSH identity and host-key pinning ──────────────────────────────────────────

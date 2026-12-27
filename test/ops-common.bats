@@ -16,7 +16,7 @@ setup() {
   # shellcheck disable=SC1091
   source lib/boucle-ci/ops-common.sh
   unset BOUCLE_OPS_INVENTORY BOUCLE_OPS_KNOWN_HOSTS BOUCLE_OPS_SSH_KEY
-  unset BOUCLE_OPS_SSH_USER BOUCLE_OPS_SSH_TIMEOUT BOUCLE_RELEASE_TAG_PATTERN
+  unset BOUCLE_OPS_SSH_TIMEOUT BOUCLE_RELEASE_TAG_PATTERN
 }
 
 write_inventory() {
@@ -146,13 +146,16 @@ YAML
   assert_equal "$(ops_inventory_hostvar web1.example.org ops_smoke)" "systemctl is-active nginx"
 }
 
-@test "ops_ssh_user: the inventory ansible_user wins, else BOUCLE_OPS_SSH_USER, else boucle-ops" {
+@test "ops_ssh_user: the inventory ansible_user wins, else the identity default" {
   write_inventory
-  assert_equal "$(ops_ssh_user web2.example.org)" "ops-user"
-  assert_equal "$(ops_ssh_user web1.example.org)" "boucle-ops"
-  export BOUCLE_OPS_SSH_USER=fleet
-  assert_equal "$(ops_ssh_user web1.example.org)" "fleet"
-  assert_equal "$(ops_ssh_user web2.example.org)" "ops-user"
+  assert_equal "$(ops_ssh_user web2.example.org boucle-observe)" "ops-user"
+  assert_equal "$(ops_ssh_user web1.example.org boucle-observe)" "boucle-observe"
+  assert_equal "$(ops_ssh_user web1.example.org boucle-ops)" "boucle-ops"
+  assert_equal "$(ops_ssh_user web2.example.org boucle-ops)" "ops-user"
+}
+
+@test "ops_docker_ps_cmd: the exact argument vector of the sudoers rule" {
+  assert_equal "$(ops_docker_ps_cmd)" "docker ps --format {{json .}}"
 }
 
 # ── SSH options and key material ──────────────────────────────────────────────

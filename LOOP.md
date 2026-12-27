@@ -822,7 +822,8 @@ release-tag pattern guard. The variables of this lane:
 | `BOUCLE_OPS_RUNNER_IP` | — (required at setup) | Stable egress IP of that runner, printed in the `from=` restriction of `authorized_keys`. |
 | `BOUCLE_OPS_INVENTORY` | `ops/inventory.yml` | Inventory path in the consumer repo, read from the default branch. |
 | `BOUCLE_OPS_KNOWN_HOSTS` | `ops/known_hosts` | Pinned host keys. |
-| `BOUCLE_OPS_SSH_USER` | `boucle-ops` | Login of the observe/apply identity (an inventory `ansible_user` wins). |
+| `BOUCLE_OPS_OBSERVE_USER` | `boucle-observe` | Login of the observe identity (an inventory `ansible_user` wins). The observe user holds no sudo except one exact `docker ps --format {{json .}}` line and is not in the `docker` group. |
+| `BOUCLE_OPS_APPLY_USER` | `boucle-ops` | Login of the apply identity (an inventory `ansible_user` wins). It is the `become` user of the playbook, so it holds the sudo the playbook needs. |
 | `BOUCLE_OPS_SSH_TIMEOUT` | `10` | SSH connection timeout, seconds. |
 | `BOUCLE_RELEASE_TAG_PATTERN` | `v*` | Glob of the release tags; MUST NOT match `boucle/*/discarded-*`. |
 | `BOUCLE_OPS_SSH_KEY` | secret | Private key of the identity, scoped to the environment `ops-observe`, `ops-apply-staging` or `ops-apply-production`. |
