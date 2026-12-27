@@ -1,14 +1,21 @@
 #!/usr/bin/env bats
-# test/related-issues.bats — pure-function tests for bin/related-issues.
+# test/related-issues.bats — tests for bin/related-issues.
 #
 # The scoring, selection and citation helpers read standard input and write
-# standard output. Each test sources the script in a fresh bash with
-# forge_init stubbed, so no forge call can escape at source time.
+# standard output. The CLI tests stub the forge contract with shell functions
+# defined before the script is sourced, so no forge call can escape and every
+# call is recorded.
 
 setup() {
   load 'test_helper/bats-support/load'
   load 'test_helper/bats-assert/load'
   bats_require_minimum_version 1.5.0
+  STUB_DIR="$(mktemp -d)"
+  stub_forge
+}
+
+teardown() {
+  rm -rf "$STUB_DIR"
 }
 
 # New issue Q 519 about a history timeline, plus four earlier closed issues.
@@ -621,4 +628,656 @@ hidden outline" '{iid: 15, title: "T", description: $d, labels: []}')
   run bash -c 'forge_init() { :; }; source bin/related-issues; ri_cap "$1" 10' _ "short"
   assert_success
   assert_output "short"
+}
+
+# ── CLI fixtures ──────────────────────────────────────────────────────────
+#
+# The CLI tests stub the forge contract with shell functions that read JSON
+# fixtures from $STUB_DIR and append every call to $STUB_DIR/calls.log. The
+# stubs are defined before bin/related-issues is sourced, so its bootstrap
+# sees forge_issue_get already defined and never loads a backend. No network,
+# no gh/glab.
+
+stub_forge() {
+  cat > "$STUB_DIR/stub.sh" <<'STUB'
+forge_issue_get() {
+  printf 'get %s\n' "$1" >> "$STUB_DIR/calls.log"
+  if [ -f "$STUB_DIR/issue-$1.json" ]; then cat "$STUB_DIR/issue-$1.json"; fi
+  return 0
+}
+
+forge_issue_notes() {
+  printf 'notes %s\n' "$1" >> "$STUB_DIR/calls.log"
+  if [ -f "$STUB_DIR/notes-$1.json" ]; then
+    cat "$STUB_DIR/notes-$1.json"
+  else
+    echo '[]'
+  fi
+  return 0
+}
+
+forge_issue_list_closed_recent() {
+  printf 'window\n' >> "$STUB_DIR/calls.log"
+  if [ -f "$STUB_DIR/window.json" ]; then
+    cat "$STUB_DIR/window.json"
+  else
+    echo '[]'
+  fi
+  return "$(cat "$STUB_DIR/window-status" 2>/dev/null || echo 0)"
+}
+STUB
+}
+
+# issue_fixture <iid> <title> <body> [state] [closed_at] [labels_json]
+# closed_at defaults to a fixed date; pass "" for null.
+issue_fixture() {
+  local iid="$1" title="$2" body="$3" state="${4:-closed}"
+  local closed_at="${5-2026-01-05T10:00:00Z}" labels="${6:-[]}"
+  jq -n --argjson iid "$iid" --arg title "$title" --arg body "$body" \
+    --arg state "$state" --arg closed_at "$closed_at" --argjson labels "$labels" \
+    '{iid: $iid, title: $title, description: $body, state: $state,
+      closed_at: (if $closed_at == "" then null else $closed_at end),
+      labels: $labels}' > "$STUB_DIR/issue-$iid.json"
+}
+
+# series_window — three earlier issues of a series with decreasing overlap
+# (518 > 517 > 512) and two unrelated ones. Scores with the query below:
+# 518 1.873, 517 1.520, 512 1.126; the relative floor keeps all three.
+series_window() {
+  jq -n '[
+    {iid: 518, title: "Frise histoire alternance cartes slider jalons",
+     description: "Les cartes alternent slider date jalons",
+     state: "closed", closed_at: "2026-01-05T10:00:00Z", labels: []},
+    {iid: 517, title: "Frise histoire alternance cartes",
+     description: "slider date jalons",
+     state: "closed", closed_at: "2026-01-04T10:00:00Z", labels: []},
+    {iid: 512, title: "Frise histoire cartes",
+     description: "slider jalons",
+     state: "closed", closed_at: "2026-01-03T10:00:00Z", labels: []},
+    {iid: 508, title: "Taxonomie registres prise parole",
+     description: "Registres et prise de parole",
+     state: "closed", closed_at: "2026-01-02T10:00:00Z", labels: []},
+    {iid: 500, title: "Randonnee montagne",
+     description: "Sentiers balises",
+     state: "closed", closed_at: "2026-01-01T10:00:00Z", labels: []}
+  ]' > "$STUB_DIR/window.json"
+}
+
+# five_window — five issues that all clear the floor for the series query.
+five_window() {
+  jq -n '[
+    {iid: 518, title: "Frise histoire alternance cartes slider jalons",
+     description: "Les cartes alternent slider date jalons",
+     state: "closed", closed_at: "2026-01-05T10:00:00Z", labels: []},
+    {iid: 517, title: "Frise histoire alternance cartes slider",
+     description: "Les cartes alternent date jalons",
+     state: "closed", closed_at: "2026-01-04T10:00:00Z", labels: []},
+    {iid: 512, title: "Frise histoire alternance cartes jalons",
+     description: "slider date",
+     state: "closed", closed_at: "2026-01-03T10:00:00Z", labels: []},
+    {iid: 511, title: "Frise histoire cartes slider jalons",
+     description: "alternent date",
+     state: "closed", closed_at: "2026-01-02T10:00:00Z", labels: []},
+    {iid: 510, title: "Frise histoire alternance slider",
+     description: "cartes jalons",
+     state: "closed", closed_at: "2026-01-01T10:00:00Z", labels: []}
+  ]' > "$STUB_DIR/window.json"
+}
+
+# new_series_issue — the new issue the series tests rank against.
+new_series_issue() {
+  issue_fixture 519 "Frise histoire alternance cartes slider jalons" \
+    "Les cartes alternent slider date jalons" open ""
+}
+
+# ri_cli <ri_main args...> — run the CLI with the stubbed forge.
+ri_cli() {
+  run --separate-stderr env STUB_DIR="$STUB_DIR" bash -c '
+    . "$STUB_DIR/stub.sh"
+    source bin/related-issues
+    ri_main "$@"
+  ' _ "$@"
+}
+
+# ri_cli_env <VAR=value>... -- <ri_main args...>
+ri_cli_env() {
+  local -a vars=()
+  while [ "$1" != "--" ]; do
+    vars+=("$1")
+    shift
+  done
+  shift
+  run --separate-stderr env STUB_DIR="$STUB_DIR" "${vars[@]}" bash -c '
+    . "$STUB_DIR/stub.sh"
+    source bin/related-issues
+    ri_main "$@"
+  ' _ "$@"
+}
+
+# digest_lines <output> — the digest text after the [related] line and blank.
+digest_lines() {
+  printf '%s\n' "$1" | sed '1,2d'
+}
+
+# ── automatic mode ────────────────────────────────────────────────────────
+
+@test "auto: a cited issue is kept whatever its score or state" {
+  new_series_issue
+  issue_fixture 400 "Open feature request" "Unrelated words entirely" open ""
+  jq -n '[{iid: 508, title: "Taxonomie registres prise parole",
+    description: "Registres et prise de parole", state: "closed",
+    closed_at: "2026-01-02T10:00:00Z", labels: []}]' > "$STUB_DIR/window.json"
+  jq -n '[{id: 1, body: "Prior art: #400.", author: {username: "alice"},
+    system: false, created_at: "2026-01-01T00:00:00Z"}]' > "$STUB_DIR/notes-519.json"
+
+  ri_cli 519
+
+  assert_success
+  [ -z "$stderr" ]
+  [ "$(printf '%s\n' "$output" | head -n1)" = "[related] cited=400 similar=- window=1" ]
+  [ -z "$(printf '%s\n' "$output" | sed -n '2p')" ]
+  assert_output --partial "#400 — Open feature request — open — cited in this issue"
+  [ "$(printf '%s\n' "$output" | grep -o '^#[0-9]*')" = "#400" ]
+}
+
+@test "auto: the earlier issues of the series are the first three similar, with their score" {
+  new_series_issue
+  series_window
+
+  ri_cli 519
+
+  assert_success
+  [ -z "$stderr" ]
+  [ "$(printf '%s\n' "$output" | head -n1)" = \
+    "[related] cited=- similar=518:1.873,517:1.520,512:1.126 window=5" ]
+  [ "$(printf '%s\n' "$output" | grep -o '^#[0-9]*' | paste -sd, -)" = "#518,#517,#512" ]
+  assert_output --partial "#518 — Frise histoire alternance cartes slider jalons — closed 2026-01-05 — similarity 1.873"
+}
+
+@test "auto: nothing above the threshold gives the cited issues only" {
+  new_series_issue
+  jq -n '[{iid: 508, title: "Taxonomie registres prise parole",
+    description: "Registres et prise de parole", state: "closed",
+    closed_at: "2026-01-02T10:00:00Z", labels: []}]' > "$STUB_DIR/window.json"
+  issue_fixture 400 "Open feature request" "Unrelated words entirely" open ""
+  jq -n '[{id: 1, body: "Prior art: #400.", author: {username: "alice"},
+    system: false, created_at: "2026-01-01T00:00:00Z"}]' > "$STUB_DIR/notes-519.json"
+
+  ri_cli 519
+
+  assert_success
+  [ -z "$stderr" ]
+  [ "$(printf '%s\n' "$output" | grep -o '^#[0-9]*' | paste -sd, -)" = "#400" ]
+  [ "$(printf '%s\n' "$output" | head -n1)" = "[related] cited=400 similar=- window=1" ]
+}
+
+@test "auto: nothing at all when none is cited" {
+  new_series_issue
+  jq -n '[{iid: 508, title: "Taxonomie registres prise parole",
+    description: "Registres et prise de parole", state: "closed",
+    closed_at: "2026-01-02T10:00:00Z", labels: []}]' > "$STUB_DIR/window.json"
+
+  ri_cli 519 --state "$STUB_DIR/state"
+
+  assert_success
+  [ -z "$stderr" ]
+  assert_output ""
+  [ "$(cat "$STUB_DIR/state")" = "$(printf 'source=none\nrefs=')" ]
+}
+
+@test "auto: at most five digests, cited first, never the issue itself" {
+  new_series_issue
+  five_window
+  issue_fixture 1 "First cited" "Unrelated one" open ""
+  issue_fixture 2 "Second cited" "Unrelated two" open ""
+  issue_fixture 3 "Third cited" "Unrelated three" open ""
+  jq -n '[
+    {id: 2, body: "Also see my own #519.", author: {username: "alice"},
+     system: false, created_at: "2026-01-02T00:00:00Z"},
+    {id: 1, body: "Cited: #1 #2 #3", author: {username: "alice"},
+     system: false, created_at: "2026-01-01T00:00:00Z"}
+  ]' > "$STUB_DIR/notes-519.json"
+
+  ri_cli 519
+
+  assert_success
+  [ -z "$stderr" ]
+  [ "$(printf '%s\n' "$output" | grep -o '^#[0-9]*' | paste -sd, -)" = "#1,#2,#3,#518,#517" ]
+  [ "$(printf '%s\n' "$output" | head -n1)" = \
+    "[related] cited=1,2,3 similar=518:1.882,517:1.738 window=5" ]
+  refute_output --partial "#519"
+}
+
+@test "auto: an unknown cited IID is skipped with a warning and exit 0" {
+  new_series_issue
+  jq -n '[]' > "$STUB_DIR/window.json"
+  issue_fixture 400 "Open feature request" "Unrelated words entirely" open ""
+  jq -n '[{id: 1, body: "Prior art: #400 and #999.",
+    author: {username: "alice"}, system: false,
+    created_at: "2026-01-01T00:00:00Z"}]' > "$STUB_DIR/notes-519.json"
+
+  ri_cli 519 --state "$STUB_DIR/state"
+
+  assert_success
+  assert_output --partial "#400 — Open feature request — open — cited in this issue"
+  refute_output --partial "#999"
+  [ "$(printf '%s\n' "$output" | head -n1)" = "[related] cited=400 similar=- window=0" ]
+  [ "$(cat "$STUB_DIR/state")" = "$(printf 'source=matched\nrefs=400')" ]
+  printf '%s' "$stderr" | grep -qF '999'
+}
+
+@test "auto: a cited pull request number is skipped" {
+  new_series_issue
+  jq -n '[]' > "$STUB_DIR/window.json"
+  jq -n '{number: 123, title: "A pull request", state: "open", closed_at: null,
+    labels: [], description: "", pull_request: {url: "https://forge/pull/123"}}' \
+    > "$STUB_DIR/issue-123.json"
+  issue_fixture 400 "Open feature request" "Unrelated words entirely" open ""
+  jq -n '[{id: 1, body: "See #123 and #400.", author: {username: "alice"},
+    system: false, created_at: "2026-01-01T00:00:00Z"}]' > "$STUB_DIR/notes-519.json"
+
+  ri_cli 519
+
+  assert_success
+  assert_output --partial "#400 — Open feature request — open — cited in this issue"
+  refute_output --partial "#123"
+  printf '%s' "$stderr" | grep -qF '123'
+}
+
+@test "auto: a window failure keeps the cited issues" {
+  new_series_issue
+  echo '[]' > "$STUB_DIR/window.json"
+  echo 1 > "$STUB_DIR/window-status"
+  issue_fixture 400 "Open feature request" "Unrelated words entirely" open ""
+  jq -n '[{id: 1, body: "Prior art: #400.", author: {username: "alice"},
+    system: false, created_at: "2026-01-01T00:00:00Z"}]' > "$STUB_DIR/notes-519.json"
+
+  ri_cli 519 --state "$STUB_DIR/state"
+
+  assert_success
+  assert_output --partial "#400 — Open feature request — open — cited in this issue"
+  [ "$(printf '%s\n' "$output" | head -n1)" = "[related] cited=400 similar=- window=0" ]
+  [ "$(cat "$STUB_DIR/state")" = "$(printf 'source=error\nrefs=400')" ]
+  [ -n "$stderr" ]
+}
+
+@test "auto: a window failure with nothing cited prints nothing and reports error" {
+  new_series_issue
+  echo '[]' > "$STUB_DIR/window.json"
+  echo 1 > "$STUB_DIR/window-status"
+
+  ri_cli 519 --state "$STUB_DIR/state"
+
+  assert_success
+  assert_output ""
+  [ "$(cat "$STUB_DIR/state")" = "$(printf 'source=error\nrefs=')" ]
+  [ -n "$stderr" ]
+}
+
+@test "auto: a project without closed issues is not an error" {
+  new_series_issue
+  jq -n '[]' > "$STUB_DIR/window.json"
+
+  ri_cli 519 --state "$STUB_DIR/state"
+
+  assert_success
+  assert_output ""
+  [ -z "$stderr" ]
+  [ "$(cat "$STUB_DIR/state")" = "$(printf 'source=none\nrefs=')" ]
+}
+
+@test "auto: the issue itself cannot be read" {
+  jq -n '[]' > "$STUB_DIR/window.json"
+
+  ri_cli 519 --state "$STUB_DIR/state"
+
+  assert_success
+  assert_output ""
+  [ -n "$stderr" ]
+  [ "$(cat "$STUB_DIR/state")" = "$(printf 'source=error\nrefs=')" ]
+  # No window read after the new issue failed: the forge is called once.
+  [ "$(cat "$STUB_DIR/calls.log")" = "get 519" ]
+}
+
+@test "auto: one notes call per selected issue and one get per cited issue outside the window" {
+  new_series_issue
+  jq -n '[
+    {iid: 518, title: "Frise histoire alternance cartes slider jalons",
+     description: "Les cartes alternent slider date jalons",
+     state: "closed", closed_at: "2026-01-05T10:00:00Z", labels: []},
+    {iid: 508, title: "Taxonomie registres prise parole",
+     description: "Registres et prise de parole",
+     state: "closed", closed_at: "2026-01-02T10:00:00Z", labels: []}
+  ]' > "$STUB_DIR/window.json"
+  issue_fixture 400 "Open feature request" "Unrelated words entirely" open ""
+  jq -n '[{id: 1, body: "Prior art: #400 and #518.",
+    author: {username: "alice"}, system: false,
+    created_at: "2026-01-01T00:00:00Z"}]' > "$STUB_DIR/notes-519.json"
+
+  ri_cli 519
+
+  assert_success
+  [ "$(printf '%s\n' "$output" | grep -o '^#[0-9]*' | paste -sd, -)" = "#400,#518" ]
+  [ "$(cat "$STUB_DIR/calls.log")" = "$(printf 'get 519\nnotes 519\nwindow\nget 400\nnotes 400\nnotes 518')" ]
+}
+
+@test "auto: a digest never exceeds 2000 characters, header included, and says it was truncated" {
+  local fill digest
+  fill=$(printf 'x%.0s' {1..900})
+  new_series_issue
+  jq -n '[]' > "$STUB_DIR/window.json"
+  issue_fixture 777 "A very long history" "" closed "" '["boucle:done"]'
+  jq -n --arg fill "$fill" '[
+    {id: 6, body: ("NOTE3-" + $fill), author: {username: "carol"},
+     system: false, created_at: "2026-01-06T00:00:00Z"},
+    {id: 5, body: ("T3 <!-- boucle:triage v=1 -->\n## TL;DR\n" + $fill
+      + "\n\n## Questions\n1. QONE?\n2. QTWO?\n3. QTHREE?\n\n"
+      + "<details><summary>Detailed spec</summary>\n\n### Non-goals\n"
+      + $fill + "\n\n</details>"), author: {username: "triage"},
+     system: false, created_at: "2026-01-05T00:00:00Z"},
+    {id: 4, body: ("NOTE2-" + $fill), author: {username: "bob"},
+     system: false, created_at: "2026-01-04T00:00:00Z"},
+    {id: 3, body: ("T2 <!-- boucle:triage v=1 -->\n## Questions\n1. A?\n2. B?\n3. C?"),
+     author: {username: "triage"}, system: false, created_at: "2026-01-03T00:00:00Z"},
+    {id: 2, body: ("NOTE1-" + $fill), author: {username: "alice"},
+     system: false, created_at: "2026-01-02T00:00:00Z"},
+    {id: 1, body: ("T1 <!-- boucle:triage v=1 -->\n## Questions\n1. D?\n2. E?\n3. F?"),
+     author: {username: "triage"}, system: false, created_at: "2026-01-01T00:00:00Z"}
+  ]' > "$STUB_DIR/notes-777.json"
+  jq -n '[{id: 1, body: "See #777.", author: {username: "alice"},
+    system: false, created_at: "2026-01-01T00:00:00Z"}]' > "$STUB_DIR/notes-519.json"
+
+  ri_cli 519
+
+  assert_success
+  digest=$(digest_lines "$output")
+  [ "$(printf '%s' "$digest" | LC_ALL=C.utf8 wc -m | tr -d ' ')" -le 2000 ]
+  [[ "$digest" == *" […]"* ]]
+  assert_output --partial "#777 — A very long history — closed — cited in this issue"
+}
+
+@test "auto: invalid MIN_SCORE and MAX fallbacks" {
+  new_series_issue
+  series_window
+
+  ri_cli 519
+  assert_success
+  local default_output="$output"
+
+  ri_cli_env BOUCLE_RELATED_MAX=abc BOUCLE_RELATED_MIN_SCORE=x -- 519
+  assert_success
+  [ "$output" = "$default_output" ]
+}
+
+@test "auto: disabled makes no forge call" {
+  new_series_issue
+  series_window
+
+  ri_cli_env BOUCLE_RELATED_ENABLED=false -- 519 --state "$STUB_DIR/state"
+
+  assert_success
+  assert_output ""
+  [ "$(cat "$STUB_DIR/state")" = "$(printf 'source=disabled\nrefs=')" ]
+  [ ! -f "$STUB_DIR/calls.log" ]
+}
+
+@test "auto: the state file carries the source and the refs" {
+  new_series_issue
+  series_window
+  issue_fixture 400 "Open feature request" "Unrelated words entirely" open ""
+  jq -n '[{id: 1, body: "Prior art: #400.", author: {username: "alice"},
+    system: false, created_at: "2026-01-01T00:00:00Z"}]' > "$STUB_DIR/notes-519.json"
+
+  ri_cli_env BOUCLE_RELATED_MAX=1 -- 519 --state "$STUB_DIR/nested/dir/state"
+
+  assert_success
+  [ -z "$stderr" ]
+  [ "$(cat "$STUB_DIR/nested/dir/state")" = "$(printf 'source=matched\nrefs=400,518')" ]
+  [ "$(printf '%s\n' "$output" | grep -o '^#[0-9]*' | paste -sd, -)" = "#400,#518" ]
+}
+
+@test "auto: an unwritable state file is a warning, never a failure" {
+  new_series_issue
+  jq -n '[]' > "$STUB_DIR/window.json"
+  issue_fixture 400 "Open feature request" "Unrelated words entirely" open ""
+  jq -n '[{id: 1, body: "Prior art: #400.", author: {username: "alice"},
+    system: false, created_at: "2026-01-01T00:00:00Z"}]' > "$STUB_DIR/notes-519.json"
+  : > "$STUB_DIR/blocker"
+
+  ri_cli 519 --state "$STUB_DIR/blocker/state"
+
+  assert_success
+  assert_output --partial "#400 — Open feature request — open — cited in this issue"
+  [ -n "$stderr" ]
+}
+
+@test "auto: an empty body causes no error" {
+  issue_fixture 519 "fix" "" open ""
+  jq -n '[]' > "$STUB_DIR/window.json"
+
+  ri_cli 519 --state "$STUB_DIR/state"
+
+  assert_success
+  assert_output ""
+  [ -z "$stderr" ]
+  [ "$(cat "$STUB_DIR/state")" = "$(printf 'source=none\nrefs=')" ]
+}
+
+@test "auto: a title-only issue is ranked on its title" {
+  issue_fixture 519 "Frise histoire alternance cartes slider jalons" "" open ""
+  series_window
+
+  ri_cli 519
+
+  assert_success
+  assert_output --partial "#518 — Frise histoire alternance cartes slider jalons"
+  [ "$(cat "$STUB_DIR/calls.log" | grep -c '^window$')" = "1" ]
+}
+
+@test "auto: BOUCLE_RELATED_MAX=1 lists one similar issue" {
+  new_series_issue
+  series_window
+  issue_fixture 400 "Open feature request" "Unrelated words entirely" open ""
+  jq -n '[{id: 1, body: "Prior art: #400.", author: {username: "alice"},
+    system: false, created_at: "2026-01-01T00:00:00Z"}]' > "$STUB_DIR/notes-519.json"
+
+  ri_cli_env BOUCLE_RELATED_MAX=1 -- 519
+
+  assert_success
+  [ "$(printf '%s\n' "$output" | grep -o '^#[0-9]*' | paste -sd, -)" = "#400,#518" ]
+  [ "$(printf '%s\n' "$output" | head -n1)" = \
+    "[related] cited=400 similar=518:1.873 window=5" ]
+}
+
+@test "auto: BOUCLE_RELATED_MAX=0 lists no similar issue" {
+  new_series_issue
+  series_window
+  issue_fixture 400 "Open feature request" "Unrelated words entirely" open ""
+  jq -n '[{id: 1, body: "Prior art: #400.", author: {username: "alice"},
+    system: false, created_at: "2026-01-01T00:00:00Z"}]' > "$STUB_DIR/notes-519.json"
+
+  ri_cli_env BOUCLE_RELATED_MAX=0 -- 519
+
+  assert_success
+  [ "$(printf '%s\n' "$output" | grep -o '^#[0-9]*' | paste -sd, -)" = "#400" ]
+  [ "$(printf '%s\n' "$output" | head -n1)" = "[related] cited=400 similar=- window=5" ]
+}
+
+@test "auto: usage on a non-numeric IID or an unknown option" {
+  ri_cli abc
+  [ "$status" -eq 2 ]
+  [ -z "$output" ]
+  [ -n "$stderr" ]
+
+  ri_cli 519 --bogus
+  [ "$status" -eq 2 ]
+  [ -z "$output" ]
+  [ -n "$stderr" ]
+}
+
+# ── show mode ─────────────────────────────────────────────────────────────
+
+@test "show: prints the digest of each named issue" {
+  issue_fixture 42 "Quiz CTA" "Original request" closed "2026-01-05T10:00:00Z" '["boucle:done"]'
+  jq -n '[{id: 1, body: ("<!-- boucle:triage v=1 -->\n## TL;DR\n"
+      + "The CTA opens the quiz."), author: {username: "triage"},
+    system: false, created_at: "2026-01-01T00:00:00Z"}]' > "$STUB_DIR/notes-42.json"
+  jq -n '{number: 43, title: "Second issue", body: "", state: "closed",
+    closed_at: null, labels: [], description: ""}' > "$STUB_DIR/issue-43.json"
+  jq -n '[]' > "$STUB_DIR/notes-43.json"
+
+  ri_cli show 42 43
+
+  assert_success
+  [ -z "$stderr" ]
+  [ "$(printf '%s\n' "$output" | grep -o '^#[0-9]*' | paste -sd, -)" = "#42,#43" ]
+  assert_output --partial "#42 — Quiz CTA — closed 2026-01-05"
+  assert_output --partial "#43 — Second issue — closed"
+  assert_output --partial "Spec (validated):"
+  refute_output --partial "cited in this issue"
+  refute_output --partial "similarity "
+  [ "$(printf '%s\n' "$output" | grep -c "^#43 — Second issue — closed\$")" = "1" ]
+}
+
+@test "show: an unknown IID exits non-zero with the error on stderr" {
+  issue_fixture 42 "Quiz CTA" "" closed ""
+  jq -n '[]' > "$STUB_DIR/notes-42.json"
+  jq -n '{message: "404 Not Found"}' > "$STUB_DIR/issue-999.json"
+
+  ri_cli show 42 999
+
+  [ "$status" -eq 1 ]
+  assert_output --partial "#42 — Quiz CTA — closed"
+  refute_output --partial "#999"
+  printf '%s' "$stderr" | grep -qF '999'
+}
+
+@test "show: usage with no IID, a non-numeric IID or an unknown option" {
+  ri_cli show
+  [ "$status" -eq 2 ]
+  [ -z "$output" ]
+  [ -n "$stderr" ]
+
+  ri_cli show abc
+  [ "$status" -eq 2 ]
+  [ -z "$output" ]
+  [ -n "$stderr" ]
+
+  ri_cli show 42 --bogus
+  [ "$status" -eq 2 ]
+  [ -z "$output" ]
+  [ -n "$stderr" ]
+}
+
+@test "show --full: prints the whole request, spec and exchange, comments removed" {
+  local body
+  body=$(printf 'Original request line one\n<!-- hidden -->\nOriginal request line two')
+  issue_fixture 42 "Quiz CTA" "$body" closed "2026-01-05T10:00:00Z" '["boucle:done"]'
+  jq -n '[
+    {id: 6, body: "bob line one\nbob line two", author: {username: "bob"},
+     system: false, created_at: "2026-01-06T00:00:00Z"},
+    {id: 5, body: "alice first\n\nsecond paragraph", author: {username: "alice"},
+     system: false, created_at: "2026-01-05T00:00:00Z"},
+    {id: 4, body: "dave note", author: {username: "dave"},
+     system: false, created_at: "2026-01-04T00:00:00Z"},
+    {id: 3, body: ("<!-- boucle:triage v=1 -->\n## TL;DR\nSummary line.\n\n"
+      + "## Questions\n1. Q1?\n2. Q2?\n\n"
+      + "<details><summary>Detailed spec</summary>\n\n### Acceptance\n- AC one\n\n</details>"),
+     author: {username: "triage"}, system: false, created_at: "2026-01-03T00:00:00Z"},
+    {id: 2, body: "erin oldest note", author: {username: "erin"},
+     system: false, created_at: "2026-01-02T00:00:00Z"}
+  ]' > "$STUB_DIR/notes-42.json"
+
+  ri_cli show --full 42
+
+  assert_success
+  [ -z "$stderr" ]
+  assert_output --partial "Request:"
+  assert_output --partial "Original request line one"
+  assert_output --partial "Original request line two"
+  refute_output --partial "hidden"
+  assert_output --partial "Spec (validated):"
+  assert_output --partial "## TL;DR"
+  assert_output --partial "1. Q1?"
+  assert_output --partial "2. Q2?"
+  assert_output --partial "### Acceptance"
+  assert_output --partial "- AC one"
+  assert_output --partial "Exchange:"
+  assert_output --partial "[erin] erin oldest note"
+  assert_output --partial "[dave] dave note"
+  assert_output --partial "[alice] alice first"
+  assert_output --partial "second paragraph"
+  assert_output --partial "[bob] bob line one"
+  assert_output --partial "bob line two"
+  [ "$(line_of 'Request:')" -lt "$(line_of 'Spec (validated):')" ]
+  [ "$(line_of 'Spec (validated):')" -lt "$(line_of 'Exchange:')" ]
+  [ "$(line_of '[erin] erin oldest note')" -lt "$(line_of '[dave] dave note')" ]
+  [ "$(line_of '[dave] dave note')" -lt "$(line_of '[alice] alice first')" ]
+  [ "$(line_of '[alice] alice first')" -lt "$(line_of '[bob] bob line one')" ]
+
+  # --full is accepted at any position.
+  local first_output="$output"
+  ri_cli show 42 --full
+  assert_success
+  [ "$output" = "$first_output" ]
+}
+
+@test "show --full: caps the whole view at 20000 characters" {
+  local huge
+  huge=$(jq -n '"z" * 25000')
+  issue_fixture 42 "Huge" "$huge" closed "" '[]'
+  jq -n '[]' > "$STUB_DIR/notes-42.json"
+
+  ri_cli show --full 42
+
+  assert_success
+  [ "$(printf '%s' "$output" | LC_ALL=C.utf8 wc -m | tr -d ' ')" -le 20000 ]
+  [[ "$output" == *" […]"* ]]
+}
+
+@test "show: BOUCLE_RELATED_ENABLED=false does not disable it" {
+  issue_fixture 42 "Quiz CTA" "" closed ""
+  jq -n '[]' > "$STUB_DIR/notes-42.json"
+
+  ri_cli_env BOUCLE_RELATED_ENABLED=false -- show 42
+
+  assert_success
+  [ -z "$stderr" ]
+  assert_output --partial "#42 — Quiz CTA — closed"
+}
+
+# ── search mode ───────────────────────────────────────────────────────────
+
+@test "search: free text ranks the closed issues" {
+  series_window
+
+  ri_cli search "slider par date"
+
+  assert_success
+  [ -z "$stderr" ]
+  [ "$(printf '%s\n' "$output" | grep -o '^#[0-9]*' | paste -sd, -)" = "#518,#517" ]
+  assert_output --partial "#518 — Frise histoire alternance cartes slider jalons — closed 2026-01-05 — similarity 1.455"
+  assert_output --partial "#517 — Frise histoire alternance cartes — closed 2026-01-04 — similarity 1.000"
+  refute_output --partial "[related]"
+}
+
+@test "search: nothing found is a message on stderr and an empty success" {
+  series_window
+
+  ri_cli search "zzzz"
+
+  assert_success
+  assert_output ""
+  [ -n "$stderr" ]
+}
+
+@test "search: a window failure exits non-zero with the error on stderr" {
+  echo '[]' > "$STUB_DIR/window.json"
+  echo 1 > "$STUB_DIR/window-status"
+
+  ri_cli search "slider par date"
+
+  [ "$status" -eq 1 ]
+  assert_output ""
+  [ -n "$stderr" ]
 }
