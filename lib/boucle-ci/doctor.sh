@@ -150,6 +150,62 @@ doctor_intake_summary() {
   echo "[boucle:intake] 24h: ${webhook:-?} webhook events, ${role:-?} role pipelines${bound}"
 }
 
+# boucle_doctor_branch_cleanup — post-merge/closed leftovers backstop.
+#
+# The merger and catchup already delete worker branches after merge, but this
+# is best-effort: MWPS merges, race conditions, and pre-cleanup-era branches
+# accumulate. This scan is the "bretelles": it periodically sweeps boucle/*
+# branches whose issue is CLOSED and that have no open MR.
+#
+# An open issue's branch is work in progress — a worker lane before its MR
+# exists, an interactive lane between push and PR — and is NEVER deleted. An
+# unknown issue state (empty or an API failure) is kept, not swept: an
+# unreachable forge never deletes work. The open-MR check runs first, so a
+# branch with an open MR costs no issue fetch.
+#
+# Opt-in via BOUCLE_DOCTOR_BRANCH_CLEANUP (default: true). Sets the global
+# CLEANUP_COUNT to the number of branches deleted.
+boucle_doctor_branch_cleanup() {
+  CLEANUP_COUNT=0
+  if [ "${BOUCLE_DOCTOR_BRANCH_CLEANUP:-true}" != "true" ]; then
+    return 0
+  fi
+  echo "Scanning for stale boucle/* branches..."
+  local STALE_BRANCHES STALE_BRANCH STALE_IID OPEN_MR ISSUE_STATE
+  STALE_BRANCHES=$(forge_branch_list "boucle/" 2> /dev/null || true)
+  if [ -z "$STALE_BRANCHES" ]; then
+    echo "  No boucle/* branches found."
+    return 0
+  fi
+  while IFS= read -r STALE_BRANCH; do
+    [ -z "$STALE_BRANCH" ] && continue
+    # Extract the IID from the branch name: boucle/<iid> or boucle/<iid>-<slug>.
+    # A non-numeric branch (boucle/metrics) yields no IID and is skipped.
+    STALE_IID=$(printf '%s' "$STALE_BRANCH" | sed -n 's|^boucle/\([0-9]\+\).*|\1|p')
+    [ -z "$STALE_IID" ] && continue
+    # An open MR means work is still in flight: keep the branch without an
+    # extra issue fetch.
+    OPEN_MR=$(forge_mr_lookup_by_branch "boucle/$STALE_IID" opened 2> /dev/null || true)
+    if [ -n "$OPEN_MR" ]; then
+      continue
+    fi
+    # No open MR: only a branch of a CLOSED issue is stale. Every other state
+    # — open, opened, empty, an API failure — keeps the branch (fail-safe).
+    ISSUE_STATE=$(forge_issue_get "$STALE_IID" 2> /dev/null | jq -r '.state // empty' 2> /dev/null || true)
+    if [ "$ISSUE_STATE" != "closed" ]; then
+      echo "  → Kept branch $STALE_BRANCH (issue #$STALE_IID is ${ISSUE_STATE:-unknown}, not closed)"
+      continue
+    fi
+    if forge_branch_delete "$STALE_BRANCH"; then
+      echo "  → Deleted stale branch $STALE_BRANCH (no open MR for #$STALE_IID)"
+      CLEANUP_COUNT=$((CLEANUP_COUNT + 1))
+    else
+      echo "  → WARN: could not delete stale branch $STALE_BRANCH" >&2
+    fi
+  done <<< "$STALE_BRANCHES"
+  return 0
+}
+
 boucle_ci_doctor() {
   # Disable pipefail: grep in $(...) exits 1 on no-match, killing the script
   # under set -eo pipefail. Without pipefail, the var is just empty (which
@@ -1401,38 +1457,8 @@ boucle_ci_doctor() {
   boucle_retro_doctor_chain || true
 
   # ── Stale branch cleanup (backstop) ─────────────────────────────────────
-  # The merger and catchup already delete worker branches after merge, but
-  # this is best-effort: MWPS merges, race conditions, and pre-cleanup-era
-  # branches accumulate. This scan is the "bretelles" — it periodically
-  # sweeps stale boucle/* branches whose MR is already merged or closed.
-  # Opt-in via BOUCLE_DOCTOR_BRANCH_CLEANUP (default: true).
-  if [ "${BOUCLE_DOCTOR_BRANCH_CLEANUP:-true}" = "true" ]; then
-    echo "Scanning for stale boucle/* branches..."
-    STALE_BRANCHES=$(forge_branch_list "boucle/" 2> /dev/null || true)
-    if [ -n "$STALE_BRANCHES" ]; then
-      CLEANUP_COUNT=0
-      while IFS= read -r STALE_BRANCH; do
-        [ -z "$STALE_BRANCH" ] && continue
-        # Extract the IID from the branch name: boucle/<iid> or boucle/<iid>-<slug>
-        STALE_IID=$(printf '%s' "$STALE_BRANCH" | sed -n 's|^boucle/\([0-9]\+\).*|\1|p')
-        [ -z "$STALE_IID" ] && continue
-        # Check if there's an open MR for this branch. If not, the branch
-        # is stale (merged or closed MR, or no MR at all).
-        OPEN_MR=$(forge_mr_lookup_by_branch "boucle/$STALE_IID" opened 2> /dev/null || true)
-        if [ -z "$OPEN_MR" ]; then
-          if forge_branch_delete "$STALE_BRANCH"; then
-            echo "  → Deleted stale branch $STALE_BRANCH (no open MR for #$STALE_IID)"
-            CLEANUP_COUNT=$((CLEANUP_COUNT + 1))
-          else
-            echo "  → WARN: could not delete stale branch $STALE_BRANCH" >&2
-          fi
-        fi
-      done <<< "$STALE_BRANCHES"
-      RECOVERED=$((RECOVERED + CLEANUP_COUNT))
-    else
-      echo "  No boucle/* branches found."
-    fi
-  fi
+  boucle_doctor_branch_cleanup
+  RECOVERED=$((RECOVERED + CLEANUP_COUNT))
 
   # ── Status board (#36) ─────────────────────────────────────────────────
   # The sweep already holds the data; rendering it costs one read and, when
