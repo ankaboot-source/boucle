@@ -405,3 +405,59 @@ ops_ci_public_var_set BOUCLE_OPS_OBSERVE_PUBKEY 'ssh-ed25519 AAAA test'"
   assert_success
   assert_output --partial "--field value=ssh-ed25519 AAAA test"
 }
+
+@test "#418: the ops e2e command is written when the operator provides it (class 2)" {
+  local calls="$BATS_TEST_TMPDIR/glab.calls"
+  run env FORGE=gitlab HOST=gitlab.example.com PROJECT_ID=42 DRY_RUN=false PASS=0 FAIL=0 SKIP=0 \
+    SETUP_VAR_NAMES= SETUP_VAR_NAMES_READY=false GLAB_CALLS="$calls" \
+    E2E_CMD_PROVIDED='bash scripts/e2e-verify.sh' \
+    bash -c "$setup_vars_source
+glab() {
+  printf '%s\n' \"\$*\" >> \"\$GLAB_CALLS\"
+  case \"\$*\" in *--paginate*) printf '[{\"key\":\"BOUCLE_E2E_COMMAND\"}]' ;; esac
+}
+setup_var_env_or_default BOUCLE_E2E_COMMAND \"\${E2E_CMD_PROVIDED:-}\" 'bash bin/boucle-ci ops-observe --e2e'"
+  assert_success
+  refute_output --partial "kept (existing value)"
+  run grep -- '-X PUT /projects/42/variables/BOUCLE_E2E_COMMAND -f value=bash scripts/e2e-verify.sh' "$calls"
+  assert_success
+}
+
+@test "#418: the ops e2e command is kept when the run provides none (class 3)" {
+  local calls="$BATS_TEST_TMPDIR/glab.calls"
+  run env FORGE=gitlab HOST=gitlab.example.com PROJECT_ID=42 DRY_RUN=false PASS=0 FAIL=0 SKIP=0 \
+    SETUP_VAR_NAMES= SETUP_VAR_NAMES_READY=false GLAB_CALLS="$calls" E2E_CMD_PROVIDED= \
+    bash -c "$setup_vars_source
+glab() {
+  printf '%s\n' \"\$*\" >> \"\$GLAB_CALLS\"
+  case \"\$*\" in *--paginate*) printf '[{\"key\":\"BOUCLE_E2E_COMMAND\"}]' ;; esac
+}
+setup_var_env_or_default BOUCLE_E2E_COMMAND \"\${E2E_CMD_PROVIDED:-}\" 'bash bin/boucle-ci ops-observe --e2e'"
+  assert_success
+  assert_line "  = BOUCLE_E2E_COMMAND kept (existing value)"
+  run grep -c -E -- '-X (PUT|POST)' "$calls"
+  assert_output "0"
+}
+
+@test "#418: the ops e2e default is written on a first install (class 3)" {
+  local calls="$BATS_TEST_TMPDIR/glab.calls"
+  run env FORGE=gitlab HOST=gitlab.example.com PROJECT_ID=42 DRY_RUN=false PASS=0 FAIL=0 SKIP=0 \
+    SETUP_VAR_NAMES= SETUP_VAR_NAMES_READY=false GLAB_CALLS="$calls" E2E_CMD_PROVIDED= \
+    bash -c "$setup_vars_source
+glab() {
+  printf '%s\n' \"\$*\" >> \"\$GLAB_CALLS\"
+  case \"\$*\" in *--paginate*) printf '[]' ;; esac
+}
+setup_var_env_or_default BOUCLE_E2E_COMMAND \"\${E2E_CMD_PROVIDED:-}\" 'bash bin/boucle-ci ops-observe --e2e'"
+  assert_success
+  assert_output --partial "BOUCLE_E2E_COMMAND set (bash bin/boucle-ci ops-observe --e2e)"
+  run grep -- '-X POST /projects/42/variables -f key=BOUCLE_E2E_COMMAND -f value=bash bin/boucle-ci ops-observe --e2e' "$calls"
+  assert_success
+}
+
+@test "#418: the ops preset writes BOUCLE_E2E_COMMAND through the three-class seam" {
+  run grep -F 'setup_var_env_or_default BOUCLE_E2E_COMMAND "${E2E_CMD_PROVIDED:-}" "$E2E_CMD"' bin/setup
+  assert_success
+  run grep -E '^\s*ops_ci_var_set BOUCLE_E2E_COMMAND' bin/setup
+  assert_failure
+}
