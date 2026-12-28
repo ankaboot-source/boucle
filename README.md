@@ -170,7 +170,16 @@ curl -fsSL https://raw.githubusercontent.com/ankaboot-source/boucle/main/install
 ```
 
 `bin/setup` is idempotent — re-run it to change the bot, the runner tag
-(`--runner-tag`), or the allow list (`--allowed-users`).
+(`--runner-tag`), or the allow list (`--allowed-users`). A re-run MUST NOT
+replace a repository variable you configured: the installer writes its own
+defaults and its machine-detected values (timezone, fallback models, default
+runner) only when the variable does not exist yet, and prints one
+`  = <NAME> kept (existing value)` line per kept variable. A profile preset and
+any value passed in the run (`--flag` or `BOUCLE_*` environment variable) ARE
+written — that is what the re-run was asked to change. `bin/setup` reads the
+forge's variable names once per run and stops before writing anything when that
+listing fails, rather than guess between replacing a configured value and
+skipping a first-install default.
 
 ### Prerequisite
 
