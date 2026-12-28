@@ -1,7 +1,7 @@
 ---
 description: Retro agent — analyzes past boucle windows, proposes upstream improvements
 mode: primary
-model: ollama-cloud/glm-5.3-flash
+model: ollama-cloud/glm-5.4
 reasoning_effort: high
 temperature: 0.3
 steps: 30
