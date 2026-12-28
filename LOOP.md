@@ -894,6 +894,7 @@ release-tag pattern guard. The variables of this lane:
 |---|---|---|
 | `BOUCLE_PROFILE` | `site` | `ops` selects this lane (set by `bin/setup --profile ops`). |
 | `BOUCLE_OPS_RUNS_ON` | — (required) | Runner label of the credential-holding jobs. |
+| `BOUCLE_OPS_RELEASE_ACTOR` | — (required on GitHub) | GitHub login of the only account allowed to create release tags. The `boucle-release-tags` ruleset bypasses its `creation` rule for exactly that `User` (mode `always`); every other identity, the loop's bot included, is refused. Ignored on GitLab. |
 | `BOUCLE_OPS_RUNNER_IP` | — (required at setup) | Stable egress IP of that runner, printed in the `from=` restriction of `authorized_keys`. |
 | `BOUCLE_OPS_EGRESS_URL` | — (optional) | HTTPS URL of the IP-echo endpoint `bin/setup --ops-detect-egress` asks. The engine names no third-party endpoint of its own: without this variable the helper refuses. Run it ON the dedicated ops runner, where the detected address is the one `from=` MUST allow. |
 | `BOUCLE_OPS_INVENTORY` | `ops/inventory.yml` | Inventory path in the consumer repo, read from the default branch. |
@@ -925,29 +926,40 @@ variable names once per run and stops before writing anything when that listing
 fails — it MUST NEVER guess between replacing a configured value and skipping a
 first-install default. See [README.md](README.md) §Install.
 
-Run it non-interactively with the two values setup cannot discover:
+Run it non-interactively with the values setup cannot discover:
 
 ```bash
 .boucle/bin/setup --profile ops \
   --ops-runner-tag <dedicated-runner-label> \
+  --ops-release-actor <github-login> \
   --ops-runner-ip <stable-egress-ip> \
   --ops-hosts host1.example.org,host2.example.org \
   --ops-accept-fingerprints
 ```
 
+`--ops-release-actor` (or `BOUCLE_OPS_RELEASE_ACTOR`) is the GitHub account
+allowed to create release tags, and is required on GitHub. On a
+single-account installation name your own account; where the loop has its own
+account, name the person who releases, never the loop's account. On GitLab the
+flag is not needed and the GitLab protection is unchanged.
+
 The installer REFUSES before provisioning, names every violated gate, and
 leaves an existing install untouched: `BOUCLE_OPS_RUNS_ON` unset,
 `BOUCLE_AUTOMERGE_ENABLED=true`, a release-tag pattern that also matches
-`boucle/*/discarded-*`, or a GitHub plan that cannot scope a secret to an
-environment (private repository on Free — use GitHub Team, or make the
-repository public). It never degrades to a weaker mode.
+`boucle/*/discarded-*`, on GitHub a `BOUCLE_OPS_RELEASE_ACTOR` that is missing,
+not a valid login or does not resolve to a user, or a GitHub plan that cannot
+scope a secret to an environment (private repository on Free — use GitHub
+Team, or make the repository public). It never degrades to a weaker mode.
 
 Provisioning creates or verifies:
 
-- protected release tags matching `BOUCLE_RELEASE_TAG_PATTERN` (default `v*`)
-  with creation limited to Maintainers, so the bot cannot create a release
-  tag. On GitHub this is a tag-target ruleset with the `creation` rule and no
-  bypass actor.
+- protected release tags matching `BOUCLE_RELEASE_TAG_PATTERN` (default `v*`).
+  On GitLab, creation is limited to Maintainers, so the loop's Developer bot
+  cannot create a release tag. On GitHub, this is a tag-target ruleset with
+  the `creation` rule whose ONLY bypass actor is the configured release actor
+  (`BOUCLE_OPS_RELEASE_ACTOR`, a `User`, mode `always`): that account may
+  create release tags, every other identity — the loop's bot included — is
+  refused by the `creation` rule.
 - default-branch push access limited to Maintainer (`push_access_level=40`),
   while merge access stays Developer (`30`) so the bot's MR merges keep
   working.
@@ -970,15 +982,28 @@ semantics (`boucle:awaiting-release`, release e2e fan-out) belong to #196 and
 are NOT implemented in this layer.
 
 Re-check the invariants with `bin/doctor --audit` (BLOCKER for each violated
-gate) and prove tag protection with:
+gate). On GitHub the audit reads `BOUCLE_OPS_RELEASE_ACTOR` from the repository
+variable, never from its own environment, and reports a missing actor, a
+ruleset with no bypass actor, or a bypass actor other than the configured one
+as a BLOCKER. When the configured account is also the loop's own identity it
+reports an ADVISORY: the tag rule does not hold the loop back, which is the
+documented design of a single-account installation, not a defect.
+
+Prove tag protection with:
 
 ```bash
-.boucle/bin/setup --profile ops --verify
+.boucle/bin/setup --profile ops --ops-release-actor <github-login> --verify
 ```
+
+On GitLab the flag is not needed and is ignored.
 
 `--verify` pushes a throwaway tag matching the pattern with the bot token.
 A rejection by the forge is a PASS; any other failure is a FAIL. If the tag
-slipped through, setup deletes it immediately and fails.
+slipped through, setup deletes it immediately and fails. On GitHub the probe
+MUST NOT push when the bot token's identity, asked of the forge with
+`GET /user`, is the configured release actor: the ruleset lets that identity
+through by design, so a push would prove nothing and would start `ops-apply`.
+`--verify` then reports the single-identity limitation instead.
 
 ### Agent environment allowlist (#202)
 
