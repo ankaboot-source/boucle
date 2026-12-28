@@ -918,7 +918,9 @@ only when the variable does not exist yet, and the run prints one
 `  = <NAME> kept (existing value)` line per kept variable. A profile preset and
 every value passed in the run (`--flag` or `BOUCLE_*` environment variable) ARE
 written: the operator just chose them, so `BOUCLE_OPS_*` and the ops public-key
-variables are refreshed on every run. `bin/setup` fetches the repository's
+variables are refreshed on every run. `BOUCLE_E2E_COMMAND` is the exception: the
+ops preset's own command is a derived default, so a re-run that passes no
+command keeps the consumer's e2e command. `bin/setup` fetches the repository's
 variable names once per run and stops before writing anything when that listing
 fails — it MUST NEVER guess between replacing a configured value and skipping a
 first-install default. See [README.md](README.md) §Install.

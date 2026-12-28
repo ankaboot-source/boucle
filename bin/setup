@@ -1023,6 +1023,13 @@ echo "  Active profile: $PROFILE_ACTIVE"
 # the recommended doctor-schedule cadence (default */10, the current cadence) —
 # printed for the operator to create the GitLab schedule with.
 E2E_CMD="${BOUCLE_E2E_COMMAND:-}"
+# Whether the operator gave the e2e command in this run (environment/flag or a
+# typed interactive answer). Every other source — the ops preset default, the
+# documented `true`, an accepted prompt — is a class-3 derived default (#418):
+# the ops preset writes it only when the variable is absent, so a re-run MUST
+# NOT replace the consumer's own command with the installer's default. Captured
+# here because the ops block below exports BOUCLE_E2E_COMMAND for the preflight.
+E2E_CMD_PROVIDED="$E2E_CMD"
 UPDATE_DISABLE="${BOUCLE_UPDATE_DISABLE:-}"
 if [ "$PROFILE_ACTIVE" = "infra" ] || [ "$PROFILE_ACTIVE" = "ops" ]; then
   if [ "$PROFILE_ACTIVE" = "ops" ]; then
@@ -1037,7 +1044,12 @@ if [ "$PROFILE_ACTIVE" = "infra" ] || [ "$PROFILE_ACTIVE" = "ops" ]; then
   if [ -z "$E2E_CMD" ]; then
     if [ "$NON_INTERACTIVE" = "false" ]; then
       read -r -p "  e2e verify command (command-mode, no live URL needed) [true]: " _e2e_ans || true
-      E2E_CMD="${_e2e_ans:-true}"
+      if [ -n "${_e2e_ans:-}" ]; then
+        E2E_CMD="$_e2e_ans"
+        E2E_CMD_PROVIDED="$E2E_CMD"
+      else
+        E2E_CMD="true"
+      fi
     else
       E2E_CMD="true"
     fi
@@ -2575,7 +2587,10 @@ ops_provision() {
   ops_ci_var_set BOUCLE_OPS_APPLY_USER "$BOUCLE_OPS_APPLY_USER"
   ops_ci_var_set BOUCLE_RELEASE_TAG_PATTERN "$pattern"
   ops_ci_var_set BOUCLE_DEPLOY_TRIGGER release
-  ops_ci_var_set BOUCLE_E2E_COMMAND "$E2E_CMD"
+  # BOUCLE_E2E_COMMAND — operator-provided (class 2) or the ops preset default
+  # (class 3, #418). A re-run without a command keeps the consumer's own e2e
+  # command instead of replacing it with the installer's default.
+  setup_var_env_or_default BOUCLE_E2E_COMMAND "${E2E_CMD_PROVIDED:-}" "$E2E_CMD"
   echo ""
 
   if [ "$FORGE" = "gitlab" ]; then

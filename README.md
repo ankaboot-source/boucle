@@ -176,7 +176,10 @@ defaults and its machine-detected values (timezone, fallback models, default
 runner) only when the variable does not exist yet, and prints one
 `  = <NAME> kept (existing value)` line per kept variable. A profile preset and
 any value passed in the run (`--flag` or `BOUCLE_*` environment variable) ARE
-written — that is what the re-run was asked to change. `bin/setup` reads the
+written — that is what the re-run was asked to change. `BOUCLE_E2E_COMMAND` is
+the one preset value a re-run does not replace: the `ops` preset writes it only
+when the variable does not exist yet, so your own e2e command survives a re-run
+that passes no command. `bin/setup` reads the
 forge's variable names once per run and stops before writing anything when that
 listing fails, rather than guess between replacing a configured value and
 skipping a first-install default.
