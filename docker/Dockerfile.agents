@@ -51,6 +51,13 @@ FROM node:22-slim
 #      fonts — Moli is a browser too: without them it renders every glyph as a
 #      box, which would silently ruin the screenshot the human approves the
 #      spec on.
+#      libfontconfig1 — the LIBRARY moli is dynamically linked against
+#      (`ldd moli` lists libfontconfig.so.1), which node:22-slim does not ship.
+#      The fonts-* packages above are font FILES: they give moli something to
+#      render WITH, never the ability to start. Without this library every
+#      `moli` invocation dies with "error while loading shared libraries:
+#      libfontconfig.so.1" and exit 127, and the image cannot be built at all —
+#      the `moli --version` assertion below is what says so.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
@@ -67,6 +74,7 @@ RUN apt-get update \
         fonts-dejavu-core \
         fonts-liberation2 \
         fonts-noto-color-emoji \
+        libfontconfig1 \
     && rm -rf /var/lib/apt/lists/*
 
 # glab — GitLab CLI
