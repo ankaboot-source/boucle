@@ -510,7 +510,9 @@ mermaid/jsdom, python3, make/g++, codebase-memory-mcp), so
 docker executors skip the toolchain download. The image is rebuilt by the
 `agents-image` job of `.github/workflows/boucle.yml` whenever one of its
 inputs changes on the default branch — the Dockerfile, or a file whose pin
-it must match — and published as `:<commit>` and `:latest`. Pushing needs the
+it must match — and published as `:<commit>` and `:latest`. A human may also
+publish on demand by running the workflow with `BOUCLE_ROLE=agents-image`,
+which rebuilds unconditionally. Pushing needs the
 two repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`; without
 them the job builds and verifies the image, then fails naming the missing
 secret, so a stale image is never a quiet state (`bin/check-agents-image`

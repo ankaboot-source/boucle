@@ -74,7 +74,7 @@ on:
         description: "Issue IID"
         required: false
       BOUCLE_ROLE:
-        description: "Role to trigger (triage/worker/reviewer/merger/e2e/catchup/retro)"
+        description: "Role to trigger (triage/worker/reviewer/merger/e2e/catchup/retro/agents-image)"
         required: false
       BOUCLE_ITERATION:
         description: "Iteration number"
@@ -1855,7 +1855,9 @@ jobs:
     name: agents-image
     if: >-
       vars.BOUCLE_ENABLED != 'false' && github.ref_type != 'tag' &&
-      github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.BOUCLE_ROLE == 'agents-image'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     concurrency:
@@ -1872,8 +1874,21 @@ jobs:
         env:
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.event.after }}
+          EVENT: ${{ github.event_name }}
         run: |
           set -eu
+          # A manual run (BOUCLE_ROLE=agents-image) is the human saying "publish
+          # now", and it carries no pushed range to diff: it rebuilds
+          # unconditionally. Without this branch it would still build — an
+          # empty BEFORE falls through to the unavailable-before-commit case
+          # below — but the summary would blame a force-push for a deliberate
+          # trigger, and a job that cannot say WHY it built is the failure this
+          # whole job exists to remove.
+          if [ "${EVENT}" = "workflow_dispatch" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "manual trigger (BOUCLE_ROLE=agents-image): rebuilding whatever changed" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           # The Dockerfile, and every file whose pin it must match (see the
           # comment at the top of docker/Dockerfile.agents).
           inputs='docker/Dockerfile.agents .gitlab-ci.yml bin/lib/moli.sh bin/check-mermaid'

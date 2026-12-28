@@ -250,7 +250,7 @@ else:
 PY
 }
 
-@test "agents-image job: runs on a default-branch push only, never on a release tag or a fork event" {
+@test "agents-image job: a default-branch push or the manual role, never a release tag" {
   need_yaml
   run python3 - <<'PY'
 import sys, yaml
@@ -258,6 +258,13 @@ job = yaml.safe_load(open(".github/workflows/boucle.yml"))["jobs"]["agents-image
 cond = " ".join(str(job["if"]).split())
 for fragment in (
     "github.event_name == 'push'",
+    # The manual trigger: the human's "publish now" (BOUCLE_ROLE, the
+    # workflow's one convention for a manually-triggered job — never a
+    # bespoke boolean input).
+    "github.event_name == 'workflow_dispatch'",
+    "github.event.inputs.BOUCLE_ROLE == 'agents-image'",
+    # Both paths are gated on the default branch: a manual run from a
+    # feature branch must not publish :latest from unmerged work.
     "github.event.repository.default_branch",
     "vars.BOUCLE_ENABLED != 'false'",
     # The repo-wide invariant every job but ops-apply carries
@@ -270,6 +277,39 @@ for fragment in (
 print(cond)
 PY
   assert_success
+}
+
+@test "agents-image job: the manual role is declared on the workflow's BOUCLE_ROLE input" {
+  need_yaml
+  run python3 - <<'PY'
+import sys, yaml
+doc = yaml.safe_load(open(".github/workflows/boucle.yml"))
+on = doc.get("on", doc.get(True))
+inputs = on["workflow_dispatch"]["inputs"]
+# No bespoke input for this job: the role is the only manual-trigger seam.
+bespoke = sorted(k for k in inputs if "AGENTS_IMAGE" in k)
+assert not bespoke, f"bespoke workflow_dispatch input(s) instead of BOUCLE_ROLE: {bespoke}"
+# A role a human cannot discover is a role a human will not use.
+desc = str(inputs["BOUCLE_ROLE"].get("description", ""))
+assert "agents-image" in desc, f"BOUCLE_ROLE description does not list agents-image: {desc!r}"
+print("ok")
+PY
+  assert_success
+}
+
+@test "agents-image job: a manual run rebuilds unconditionally and says so" {
+  run job_step_run "Decide whether an input of the image changed"
+  assert_success
+  # A manual run carries no pushed range: it must not fall through to the
+  # force-push branch, which would blame a force-push for a deliberate trigger.
+  assert_output --partial 'workflow_dispatch'
+  assert_output --partial "manual trigger"
+  local manual_line before_line
+  manual_line="$(printf '%s\n' "$output" | grep -n 'workflow_dispatch' | head -1 | cut -d: -f1)"
+  before_line="$(printf '%s\n' "$output" | grep -n '0000000000000000000000000000000000000000' | head -1 | cut -d: -f1)"
+  [ -n "$manual_line" ] && [ -n "$before_line" ] || fail "both branches must exist in the step"
+  [ "$manual_line" -lt "$before_line" ] \
+    || fail "the manual branch ($manual_line) must be decided before the before-commit branch ($before_line)"
 }
 
 @test "agents-image job: its own concurrency group, never cancelled — two pushes must not race :latest" {
