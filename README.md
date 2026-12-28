@@ -507,7 +507,16 @@ BOUCLE_RUNS_ON = ["self-hosted", "linux", "x64"]
 **GitLab.** Agent jobs run on the pre-baked
 `docker.io/ankabootops/boucle-agents` image (node 22, glab, jcode, moli,
 mermaid/jsdom, python3, make/g++, codebase-memory-mcp), so
-docker executors skip the toolchain download. Every job pins `tags: []` to
+docker executors skip the toolchain download. The image is rebuilt by the
+`agents-image` job of `.github/workflows/boucle.yml` whenever one of its
+inputs changes on the default branch — the Dockerfile, or a file whose pin
+it must match — and published as `:<commit>` and `:latest`. A human may also
+publish on demand by running the workflow with `BOUCLE_ROLE=agents-image`,
+which rebuilds unconditionally. Pushing needs the
+two repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`; without
+them the job builds and verifies the image, then fails naming the missing
+secret, so a stale image is never a quiet state (`bin/check-agents-image`
+compares a published image with the Dockerfile). Every job pins `tags: []` to
 stay on a docker runner: a shell executor ignores `image:` entirely, and the
 `before_script` reinstalls glab/jcode/node but *not* the browser and diagram
 toolchain, which exists only in the image.

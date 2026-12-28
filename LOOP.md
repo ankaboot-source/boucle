@@ -830,6 +830,38 @@ alerts). When you add stages before `verify`, the doctor still runs; if you
 need a consumer job to *block* an engine job, express it with an explicit
 `needs:` edge, never with stage ordering.
 
+#### Agents image (`agents-image`)
+
+`docker.io/ankabootops/boucle-agents:latest` is a cache: each tool it bakes
+in is a download a job no longer makes. The `agents-image` job of
+`.github/workflows/boucle.yml` keeps it equal to `docker/Dockerfile.agents`. On
+a push to the default branch it rebuilds and pushes the image when an input of
+the image changed — the Dockerfile, or a file whose pin it must match
+(`.gitlab-ci.yml`, `bin/lib/moli.sh`, `bin/check-mermaid`) — and otherwise
+stops before building. It publishes `:<commit>` (immutable) and `:latest`.
+
+It rebuilds on change, never only on release: a release-only rebuild leaves the
+image on the previous tool between a pin bump and the release, which is the
+failure this job removes.
+
+A human may publish on demand: run the workflow with `BOUCLE_ROLE=agents-image`
+(Actions → boucle → Run workflow). A manual run rebuilds unconditionally — it
+carries no pushed range to diff — and the step summary says the trigger was
+manual, never a force-push. It is gated on the default branch like the push
+path: a manual run from a feature branch must NOT publish `:latest` from
+unmerged work.
+
+| Secret | Required to | Missing means |
+|---|---|---|
+| `DOCKERHUB_USERNAME` | push the image | the job builds and verifies the image, then fails naming the missing secret |
+| `DOCKERHUB_TOKEN` | push the image (write scope on the `ankabootops` namespace) | same |
+
+A missing secret is never a quiet skip: the published image would keep the
+tools of the last manual build while every agent job re-downloads what the
+image should have provided. `bin/check-agents-image <image>` compares a
+published image with the Dockerfile at any time; it needs no credential to
+pull a public image.
+
 ## Ops consumer (fleet over SSH)
 
 An ops consumer runs the loop against a real fleet of Linux hosts (an Ansible
