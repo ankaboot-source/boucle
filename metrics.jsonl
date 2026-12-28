@@ -1078,3 +1078,4 @@ x
 {"schema":1,"timestamp":"2026-12-28T10:05:11Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"catchup"}
 {"schema":1,"timestamp":"2026-12-28T10:05:13Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"doctor-opportunistic"}
 {"schema":1,"timestamp":"2026-12-28T10:05:14Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"doctor-opportunistic"}
+{"schema":1,"timestamp":"2026-12-28T10:05:16Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"doctor-opportunistic"}
