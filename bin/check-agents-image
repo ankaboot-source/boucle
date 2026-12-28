@@ -31,9 +31,6 @@
 #       Dockerfile pins its tools in a form this script no longer recognises
 #       (never silence that: correct the rule so the check keeps covering them)
 #   2 — usage, or Docker is not usable on this host
-#
-# A public image needs no credential to pull, so the scheduled drift check
-# runs before any push credential exists — that is the point.
 
 set -eu
 
