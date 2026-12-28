@@ -1775,9 +1775,9 @@ if [ "$FORGE" = "gitlab" ]; then
 
   # Fallback models — operator-provided (class 2) or the installer's default
   # (class 3). A re-run keeps the models the consumer configured (#418).
-  setup_var_env_or_default BOUCLE_FALLBACK_MODEL_TRIAGE "${BOUCLE_FALLBACK_MODEL_TRIAGE:-}" glm-5.3-flash
+  setup_var_env_or_default BOUCLE_FALLBACK_MODEL_TRIAGE "${BOUCLE_FALLBACK_MODEL_TRIAGE:-}" glm-5.4
   setup_var_env_or_default BOUCLE_FALLBACK_MODEL_WORKER "${BOUCLE_FALLBACK_MODEL_WORKER:-}" deepseek-v4.1-flash
-  setup_var_env_or_default BOUCLE_FALLBACK_MODEL_REVIEWER "${BOUCLE_FALLBACK_MODEL_REVIEWER:-}" glm-5.3-flash
+  setup_var_env_or_default BOUCLE_FALLBACK_MODEL_REVIEWER "${BOUCLE_FALLBACK_MODEL_REVIEWER:-}" glm-5.4
   setup_var_env_or_default BOUCLE_FALLBACK_MODEL_E2E "${BOUCLE_FALLBACK_MODEL_E2E:-}" deepseek-v4.1-flash
 
   # BOUCLE_FALLBACK_BASE_URL (masked — only when env var is set)
@@ -2000,9 +2000,9 @@ else
 
   # Fallback models — operator-provided (class 2) or the installer's default
   # (class 3). A re-run keeps the models the consumer configured (#418).
-  setup_var_env_or_default BOUCLE_FALLBACK_MODEL_TRIAGE "${BOUCLE_FALLBACK_MODEL_TRIAGE:-}" glm-5.3-flash
+  setup_var_env_or_default BOUCLE_FALLBACK_MODEL_TRIAGE "${BOUCLE_FALLBACK_MODEL_TRIAGE:-}" glm-5.4
   setup_var_env_or_default BOUCLE_FALLBACK_MODEL_WORKER "${BOUCLE_FALLBACK_MODEL_WORKER:-}" deepseek-v4.1-flash
-  setup_var_env_or_default BOUCLE_FALLBACK_MODEL_REVIEWER "${BOUCLE_FALLBACK_MODEL_REVIEWER:-}" glm-5.3-flash
+  setup_var_env_or_default BOUCLE_FALLBACK_MODEL_REVIEWER "${BOUCLE_FALLBACK_MODEL_REVIEWER:-}" glm-5.4
   setup_var_env_or_default BOUCLE_FALLBACK_MODEL_E2E "${BOUCLE_FALLBACK_MODEL_E2E:-}" deepseek-v4.1-flash
 
   # BOUCLE_ALLOWED_USERS (issue allow-list — safety net). Operator-provided

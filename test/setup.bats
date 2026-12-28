@@ -369,7 +369,7 @@ gh() {
   if [ \"\$1\" = variable ] && [ \"\$2\" = list ]; then printf 'BOUCLE_FALLBACK_MODEL_TRIAGE\n'; return 0; fi
   printf 'CALL %s\n' \"\$*\"
 }
-setup_var_env_or_default BOUCLE_FALLBACK_MODEL_TRIAGE \"\${BOUCLE_FALLBACK_MODEL_TRIAGE:-}\" glm-5.3-flash"
+setup_var_env_or_default BOUCLE_FALLBACK_MODEL_TRIAGE \"\${BOUCLE_FALLBACK_MODEL_TRIAGE:-}\" glm-5.4"
   assert_success
   assert_output --partial "CALL variable set BOUCLE_FALLBACK_MODEL_TRIAGE --repo owner/repo --body glm-5.2"
   refute_output --partial "kept (existing value)"

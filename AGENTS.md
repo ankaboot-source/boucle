@@ -26,11 +26,11 @@ When they disagree, the frontmatter wins and this table is the bug.
 
 | Agent      | Model                            | Steps | Temp | Effort | Role                                                                                                                |
 | ---------- | -------------------------------- | ----- | ---- | ------ | ------------------------------------------------------------------------------------------------------------------- |
-| triage     | ollama-cloud/glm-5.3-flash       | 300   | 0.5  | high   | Analyzes issue, posts structured comment (TL;DR + Diagram + Questions and optional Creative proposals and Consequences unfolded on top; Analysis and one `## Criteria` section — acceptance, must-haves, non-goals — folded in a collapsed "Detailed spec" block; then one collapsed `## Metadata` section: impacts, impacted files, size S/M/L, validation, disposition) |
+| triage     | ollama-cloud/glm-5.4             | 300   | 0.5  | high   | Analyzes issue, posts structured comment (TL;DR + Diagram + Questions and optional Creative proposals and Consequences unfolded on top; Analysis and one `## Criteria` section — acceptance, must-haves, non-goals — folded in a collapsed "Detailed spec" block; then one collapsed `## Metadata` section: impacts, impacted files, size S/M/L, validation, disposition) |
 | worker     | ollama-cloud/deepseek-v4.1-flash | 100   | —    | max    | Implements on branch `boucle/<iid>-<slug>`, reads `state.md`, uses codebase-memory-mcp, conventional commit          |
 | reviewer   | ollama-cloud/deepseek-v4.1-flash | 35    | 0.2  | max    | Adversarial review against preview URL, SHA-anchored verdict; the deterministic gate (`BOUCLE_GATE_COMMAND`) runs before it and its exit code is final; behind a passed gate the reviewer grades only what the gate cannot check |
-| e2e        | ollama-cloud/glm-5.3-flash       | 30    | —    | off    | Verifies on production URL, SHA-anchored verdict                                                                    |
-| retro      | ollama-cloud/glm-5.3-flash       | 30    | 0.3  | high   | Retrospective analyst: window analysis, anonymized upstream proposals                                               |
+| e2e        | ollama-cloud/glm-5.4             | 30    | —    | off    | Verifies on production URL, SHA-anchored verdict                                                                    |
+| retro      | ollama-cloud/glm-5.4             | 30    | 0.3  | high   | Retrospective analyst: window analysis, anonymized upstream proposals                                               |
 | retro-impl | ollama-cloud/deepseek-v4.1-flash | 60    | —    | max    | Bounded upstream contributor: implements S/M proposals as human-reviewed PRs                                        |
 
 The reviewer stage runs the deterministic gate BEFORE any paid work. When the
