@@ -282,3 +282,126 @@ protect_stage_source="source <(awk 'BEGIN{p=0} /^(setup_protect_default_branch|r
   refute_line --regexp '^  log_pass '
   assert_line --regexp '^    log_fail "\$DEFAULT_BRANCH protection not applied'
 }
+
+# ── #418: repository variables — presets, operator values, defaults ─────────
+# Every repository-variable write belongs to one of three classes: a profile
+# preset (class 1) and an operator-provided value (class 2) are always written;
+# a derived default (class 3, the installer's own value or a value detected on
+# the machine) is written ONLY when the variable does not exist, so a re-run
+# keeps what the consumer configured and prints one line saying so.
+
+setup_vars_source="source <(awk 'BEGIN{p=0} /^(redact_secrets|run|log_pass|log_fail|log_skip|setup_var_names_load|setup_var_names_fail|setup_var_exists|setup_var_report|setup_var_set|setup_var_derived|setup_var_env_or_default|ops_ci_var_set|ops_ci_public_var_set)\(\) \{/{p=1; print; next} p==1 && /^\}/{print; p=0; next} p==1{print}' bin/setup)"
+
+@test "#418: a derived default is written when the variable is absent" {
+  run env FORGE=github PROJECT_ID=owner/repo BOT_TOKEN=x DRY_RUN=false PASS=0 FAIL=0 SKIP=0 \
+    SETUP_VAR_NAMES= SETUP_VAR_NAMES_READY=false \
+    bash -c "$setup_vars_source
+gh() {
+  if [ \"\$1\" = variable ] && [ \"\$2\" = list ]; then return 0; fi
+  printf 'CALL %s\n' \"\$*\"
+}
+setup_var_derived BOUCLE_DND_TZ Europe/Madrid"
+  assert_success
+  assert_output --partial "CALL variable set BOUCLE_DND_TZ --repo owner/repo --body Europe/Madrid"
+  assert_output --partial "BOUCLE_DND_TZ set to Europe/Madrid (vars)"
+  refute_output --partial "kept (existing value)"
+}
+
+@test "#418: a derived default is kept when the consumer already configured it (BOUCLE_DND_TZ)" {
+  # The consumer installed for months with Europe/Paris; a re-run happens on a
+  # Europe/Madrid machine. The detected timezone MUST NOT replace Europe/Paris.
+  run env FORGE=github PROJECT_ID=owner/repo BOT_TOKEN=x DRY_RUN=false PASS=0 FAIL=0 SKIP=0 \
+    SETUP_VAR_NAMES= SETUP_VAR_NAMES_READY=false \
+    bash -c "$setup_vars_source
+gh() {
+  if [ \"\$1\" = variable ] && [ \"\$2\" = list ]; then printf 'BOUCLE_DND_TZ\n'; return 0; fi
+  printf 'CALL %s\n' \"\$*\"
+}
+setup_var_derived BOUCLE_DND_TZ Europe/Madrid"
+  assert_success
+  assert_line "  = BOUCLE_DND_TZ kept (existing value)"
+  refute_output --partial "CALL"
+}
+
+@test "#418: a GitLab derived default is kept and the variable list is fetched once" {
+  local calls="$BATS_TEST_TMPDIR/glab.calls"
+  run env FORGE=gitlab HOST=gitlab.example.com PROJECT_ID=42 DRY_RUN=false PASS=0 FAIL=0 SKIP=0 \
+    SETUP_VAR_NAMES= SETUP_VAR_NAMES_READY=false GLAB_CALLS="$calls" \
+    bash -c "$setup_vars_source
+glab() {
+  printf '%s\n' \"\$*\" >> \"\$GLAB_CALLS\"
+  case \"\$*\" in *--paginate*) printf '[{\"key\":\"BOUCLE_DND_TZ\"},{\"key\":\"BOUCLE_ENABLED\"}]' ;; esac
+}
+setup_var_derived BOUCLE_DND_TZ Europe/Madrid
+setup_var_derived BOUCLE_ENABLED true"
+  assert_success
+  assert_line "  = BOUCLE_DND_TZ kept (existing value)"
+  assert_line "  = BOUCLE_ENABLED kept (existing value)"
+  run grep -c -- '--paginate' "$calls"
+  assert_output "1"
+  run grep -c -- '-X PUT' "$calls"
+  assert_output "0"
+}
+
+@test "#418: a profile preset replaces an existing value (class 1, ops_ci_var_set)" {
+  local calls="$BATS_TEST_TMPDIR/glab.calls"
+  run env FORGE=gitlab HOST=gitlab.example.com PROJECT_ID=42 DRY_RUN=false PASS=0 FAIL=0 SKIP=0 \
+    GLAB_CALLS="$calls" \
+    bash -c "$setup_vars_source
+glab() {
+  printf '%s\n' \"\$*\" >> \"\$GLAB_CALLS\"
+  case \"\$*\" in
+    */variables/BOUCLE_PROFILE) printf '{\"key\":\"BOUCLE_PROFILE\",\"value\":\"site\"}' ;;
+  esac
+}
+ops_ci_var_set BOUCLE_PROFILE ops"
+  assert_success
+  run grep -- '-X PUT /projects/42/variables/BOUCLE_PROFILE -f value=ops' "$calls"
+  assert_success
+  assert_output --partial "-X PUT /projects/42/variables/BOUCLE_PROFILE -f value=ops"
+}
+
+@test "#418: an operator-provided value replaces an existing one (class 2)" {
+  run env FORGE=github PROJECT_ID=owner/repo BOT_TOKEN=x DRY_RUN=false PASS=0 FAIL=0 SKIP=0 \
+    SETUP_VAR_NAMES= SETUP_VAR_NAMES_READY=false BOUCLE_FALLBACK_MODEL_TRIAGE=glm-5.2 \
+    bash -c "$setup_vars_source
+gh() {
+  if [ \"\$1\" = variable ] && [ \"\$2\" = list ]; then printf 'BOUCLE_FALLBACK_MODEL_TRIAGE\n'; return 0; fi
+  printf 'CALL %s\n' \"\$*\"
+}
+setup_var_env_or_default BOUCLE_FALLBACK_MODEL_TRIAGE \"\${BOUCLE_FALLBACK_MODEL_TRIAGE:-}\" glm-5.3-flash"
+  assert_success
+  assert_output --partial "CALL variable set BOUCLE_FALLBACK_MODEL_TRIAGE --repo owner/repo --body glm-5.2"
+  refute_output --partial "kept (existing value)"
+}
+
+@test "#418: a failed variable listing stops the run before any variable is written" {
+  run env FORGE=github PROJECT_ID=owner/repo BOT_TOKEN=x DRY_RUN=false PASS=0 FAIL=0 SKIP=0 \
+    SETUP_VAR_NAMES= SETUP_VAR_NAMES_READY=false \
+    bash -c "$setup_vars_source
+gh() { return 1; }
+setup_var_derived BOUCLE_ENABLED true
+echo 'AFTER-WRITE'"
+  assert_failure
+  assert_output --partial "could not list the repository's CI variables"
+  refute_output --partial "AFTER-WRITE"
+  refute_output --partial "kept (existing value)"
+}
+
+@test "#418: the ops public-key variables are refreshed on every run (class 2)" {
+  local calls="$BATS_TEST_TMPDIR/glab.calls"
+  run env FORGE=gitlab HOST=gitlab.example.com PROJECT_ID=42 DRY_RUN=false PASS=0 FAIL=0 SKIP=0 \
+    GLAB_CALLS="$calls" \
+    bash -c "$setup_vars_source
+glab() {
+  printf '%s\n' \"\$*\" >> \"\$GLAB_CALLS\"
+  case \"\$*\" in
+    */variables/BOUCLE_OPS_OBSERVE_PUBKEY) printf '{\"key\":\"BOUCLE_OPS_OBSERVE_PUBKEY\"}' ;;
+  esac
+}
+ops_ci_public_var_set BOUCLE_OPS_OBSERVE_PUBKEY 'ssh-ed25519 AAAA test'"
+  assert_success
+  run grep -- '-X PUT /projects/42/variables/BOUCLE_OPS_OBSERVE_PUBKEY' "$calls"
+  assert_success
+  assert_output --partial "--field value=ssh-ed25519 AAAA test"
+}

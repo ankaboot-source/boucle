@@ -911,6 +911,18 @@ the forge before the first issue runs. It MUST be idempotent: every step is
 create-or-verify, and a re-run refreshes values in place instead of creating a
 second environment, tag rule, key or variable.
 
+A re-run MUST NOT replace a repository variable the consumer configured. A
+derived default — the installer's own default, or a value detected on the
+machine running it (timezone, fallback models, default runner) — is written
+only when the variable does not exist yet, and the run prints one
+`  = <NAME> kept (existing value)` line per kept variable. A profile preset and
+every value passed in the run (`--flag` or `BOUCLE_*` environment variable) ARE
+written: the operator just chose them, so `BOUCLE_OPS_*` and the ops public-key
+variables are refreshed on every run. `bin/setup` fetches the repository's
+variable names once per run and stops before writing anything when that listing
+fails — it MUST NEVER guess between replacing a configured value and skipping a
+first-install default. See [README.md](README.md) §Install.
+
 Run it non-interactively with the two values setup cannot discover:
 
 ```bash
