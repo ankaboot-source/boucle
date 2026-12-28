@@ -168,6 +168,9 @@ env:
   BOUCLE_AUTOMERGE_BOTS: ${{ vars.BOUCLE_AUTOMERGE_BOTS || 'dependabot[bot],renovate[bot],github-actions[bot]' }}
   BOUCLE_SPEC_PROFILE: ${{ vars.BOUCLE_SPEC_PROFILE || 'strict' }}
   BOUCLE_UPDATE_MODE: ${{ vars.BOUCLE_UPDATE_MODE || 'release' }}
+  # Read by the self-update guard of every job below: without this mapping the
+  # guard sees an unset variable and self-update runs on a pinned install.
+  BOUCLE_UPDATE_DISABLE: ${{ vars.BOUCLE_UPDATE_DISABLE || 'false' }}
   BOUCLE_MAX_PARALLEL_ISSUES: ${{ vars.BOUCLE_MAX_PARALLEL_ISSUES || '5' }}
   BOUCLE_MAX_ITERATIONS: ${{ vars.BOUCLE_MAX_ITERATIONS || '5' }}
   # Mechanical diff-size limit (#345): 0 = disabled. Empty exclude = default
