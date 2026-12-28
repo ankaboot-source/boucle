@@ -42,6 +42,7 @@ DOCTOR_CRON="${BOUCLE_DOCTOR_CRON:-*/10 * * * *}"
 LLM_MODE="${BOUCLE_LLM_MODE:-}"
 PROFILE="${BOUCLE_PROFILE:-}"
 OPS_RUNS_ON="${BOUCLE_OPS_RUNS_ON:-}"
+OPS_RELEASE_ACTOR="${BOUCLE_OPS_RELEASE_ACTOR:-}"
 OPS_RUNNER_IP="${BOUCLE_OPS_RUNNER_IP:-}"
 OPS_INVENTORY="${BOUCLE_OPS_INVENTORY:-ops/inventory.yml}"
 OPS_HOSTS="${BOUCLE_OPS_HOSTS:-}"
@@ -160,6 +161,10 @@ while [[ $# -gt 0 ]]; do
       OPS_RUNS_ON="$2"
       shift 2
       ;;
+    --ops-release-actor)
+      OPS_RELEASE_ACTOR="$2"
+      shift 2
+      ;;
     --ops-runner-ip)
       OPS_RUNNER_IP="$2"
       shift 2
@@ -265,6 +270,9 @@ while [[ $# -gt 0 ]]; do
       echo "                           Env fallback: BOUCLE_PROFILE."
       echo "  --ops-runner-tag <tag>   Dedicated runner label for the credential-holding"
       echo "                           ops jobs (BOUCLE_OPS_RUNS_ON). Required by --profile ops."
+      echo "  --ops-release-actor <login>  GitHub login of the only account allowed to create"
+      echo "                           release tags (BOUCLE_OPS_RELEASE_ACTOR). Required by"
+      echo "                           --profile ops on GitHub; ignored on GitLab."
       echo "  --ops-runner-ip <ip>     Stable egress IP of that runner (BOUCLE_OPS_RUNNER_IP);"
       echo "                           written into the authorized_keys from= restriction."
       echo "  --ops-inventory <path>   Plain Ansible inventory (default: ops/inventory.yml)."
@@ -287,8 +295,8 @@ while [[ $# -gt 0 ]]; do
       echo "               BOUCLE_BOT_TOKEN BOUCLE_CF_TOKEN BOUCLE_RUNNER_TAG BOUCLE_ALLOWED_USERS"
       echo "               BOUCLE_LLM_MODE BOUCLE_LLM_API_KEY BOUCLE_LLM_BASE_URL BOUCLE_E2E_COMMAND"
       echo "               BOUCLE_PROFILE BOUCLE_UPDATE_DISABLE BOUCLE_DOCTOR_CRON"
-      echo "               BOUCLE_OPS_RUNS_ON BOUCLE_OPS_RUNNER_IP BOUCLE_OPS_INVENTORY"
-      echo "               BOUCLE_OPS_HOSTS BOUCLE_OPS_ACCEPT_FINGERPRINTS"
+      echo "               BOUCLE_OPS_RUNS_ON BOUCLE_OPS_RELEASE_ACTOR BOUCLE_OPS_RUNNER_IP"
+      echo "               BOUCLE_OPS_INVENTORY BOUCLE_OPS_HOSTS BOUCLE_OPS_ACCEPT_FINGERPRINTS"
       echo "               BOUCLE_OPS_OBSERVE_KEY_PATH BOUCLE_OPS_APPLY_KEY_PATH"
       echo "               BOUCLE_RELEASE_TAG_PATTERN BOUCLE_OPS_EGRESS_URL"
       exit 0
@@ -636,8 +644,29 @@ ops_verify_invariants() {
 # push a throwaway tag matching the pattern. A rejection by the forge is the
 # pass; any other failure is a FAIL. If the tag slips through, delete it at
 # once and fail: a pass-through forge has no protection.
+#
+# On GitHub the probe MUST NOT push when the bot token belongs to the
+# configured release actor: the ruleset is designed to let that identity
+# through, so a push would prove nothing and would start ops-apply. The
+# identity is asked of the forge (GET /user), never inferred from a string.
 ops_verify_tag_protection() {
-  local pattern tag tmpdir askpass out rc url
+  local pattern tag tmpdir askpass out rc url actor auth_login
+  if [ "$FORGE" = "github" ]; then
+    actor="${BOUCLE_OPS_RELEASE_ACTOR:-}"
+    if [ -z "$actor" ]; then
+      echo "Error: --verify on GitHub needs the release actor: pass --ops-release-actor <GitHub login> (BOUCLE_OPS_RELEASE_ACTOR), the account allowed to create release tags." >&2
+      return 1
+    fi
+    auth_login="$(GH_TOKEN="${BOT_TOKEN:-}" gh api user --jq .login 2> /dev/null || true)"
+    if [ -z "$auth_login" ]; then
+      echo "Error: --verify could not resolve the bot token's GitHub identity (GET /user); refusing to push a tag it cannot attribute." >&2
+      return 1
+    fi
+    if [ "$(printf '%s' "$auth_login" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$actor" | tr '[:upper:]' '[:lower:]')" ]; then
+      echo "  · release tags may be created by $actor, which is also the loop's own account here: the refusal probe cannot prove anything and pushed nothing."
+      return 0
+    fi
+  fi
   pattern="$(ops_release_tag_pattern)"
   tag="$(printf '%s' "$pattern" | sed "s/\*/verify-$$/")"
   [ "$tag" != "$pattern" ] || tag="${pattern}-verify-$$"
@@ -1076,6 +1105,7 @@ if [ "$PROFILE_ACTIVE" = "ops" ]; then
   export BOUCLE_PROFILE=ops
   export BOUCLE_UPDATE_DISABLE="$UPDATE_DISABLE"
   export BOUCLE_OPS_RUNS_ON="$OPS_RUNS_ON"
+  export BOUCLE_OPS_RELEASE_ACTOR="$OPS_RELEASE_ACTOR"
   export BOUCLE_OPS_RUNNER_IP="$OPS_RUNNER_IP"
   export BOUCLE_OPS_INVENTORY="$OPS_INVENTORY"
   export BOUCLE_OPS_OBSERVE_USER="${BOUCLE_OPS_OBSERVE_USER:-boucle-observe}"
@@ -2324,35 +2354,52 @@ ops_ensure_gitlab_tag() {
 }
 
 # ops_ensure_github_tag <pattern>
+# The creation rule refuses every identity that is not a bypass actor, so the
+# ruleset bypasses the `creation` rule for exactly ONE actor: the configured
+# release actor (a User, mode always). Anything else — no bypass actor, or a
+# different actor — is rewritten to that exact shape.
 ops_ensure_github_tag() {
-  local pattern="$1" rulesets id one body
+  local pattern="$1" rulesets id one body actor actor_id
+  actor="${BOUCLE_OPS_RELEASE_ACTOR:-}"
+  if [ -z "$actor" ] && [ "$DRY_RUN" = "true" ]; then
+    echo "  [dry-run] BOUCLE_OPS_RELEASE_ACTOR unset — a real run refuses: pass --ops-release-actor <GitHub login>, the account allowed to create release tags."
+    return 0
+  fi
+  actor_id="$(_ops_github_user_id "$actor" 2> /dev/null || true)"
+  if [ -z "$actor" ] || [ -z "$actor_id" ]; then
+    log_fail "release actor '${actor:-<unset>}' does not resolve to a GitHub user — pass --ops-release-actor <GitHub login>"
+    return 1
+  fi
   rulesets=$(GH_TOKEN="$BOT_TOKEN" gh api "/repos/$PROJECT_ID/rulesets" 2> /dev/null || true)
   id=$(printf '%s' "$rulesets" | jq -r '.[] | select(.name == "boucle-release-tags" and .target == "tag") | .id' 2> /dev/null | head -1 || true)
-  body="$(printf '{"name":"boucle-release-tags","target":"tag","enforcement":"active","conditions":{"ref_name":{"include":["refs/tags/%s"],"exclude":[]}},"rules":[{"type":"creation"}],"bypass_actors":[]}' "$pattern")"
+  body="$(printf '{"name":"boucle-release-tags","target":"tag","enforcement":"active","conditions":{"ref_name":{"include":["refs/tags/%s"],"exclude":[]}},"rules":[{"type":"creation"}],"bypass_actors":[{"actor_id":%s,"actor_type":"User","bypass_mode":"always"}]}' "$pattern" "$actor_id")"
   if [ -n "$id" ] && [ "$id" != "null" ]; then
     one=$(GH_TOKEN="$BOT_TOKEN" gh api "/repos/$PROJECT_ID/rulesets/$id" 2> /dev/null || true)
-    if printf '%s' "$one" | jq -e --arg ref "refs/tags/$pattern" \
+    if printf '%s' "$one" | jq -e --arg ref "refs/tags/$pattern" --argjson aid "$actor_id" \
       '.enforcement == "active"
        and ((.conditions.ref_name.include // []) | index($ref) != null)
        and ((.rules // []) | map(.type) | index("creation") != null)
-       and ((.bypass_actors // []) | length == 0)' > /dev/null 2>&1; then
-      log_skip "tag ruleset 'boucle-release-tags' already protects refs/tags/$pattern"
+       and ((.bypass_actors // []) | length == 1)
+       and (.bypass_actors[0].actor_id == $aid)
+       and (.bypass_actors[0].actor_type == "User")
+       and (.bypass_actors[0].bypass_mode == "always")' > /dev/null 2>&1; then
+      log_skip "tag ruleset 'boucle-release-tags' already protects refs/tags/$pattern for release actor '$actor'"
       return 0
     fi
     if [ "$DRY_RUN" = "true" ]; then
-      echo "  [dry-run] update tag ruleset $id for refs/tags/$pattern (creation, no bypass actor)"
+      echo "  [dry-run] update tag ruleset $id for refs/tags/$pattern (creation, User bypass actor '$actor')"
       return 0
     fi
     printf '%s' "$body" | GH_TOKEN="$BOT_TOKEN" gh api -X PUT "/repos/$PROJECT_ID/rulesets/$id" --input - > /dev/null
-    log_pass "tag ruleset updated for refs/tags/$pattern (creation, no bypass actor)"
+    log_pass "tag ruleset updated for refs/tags/$pattern (creation, User bypass actor '$actor')"
     return 0
   fi
   if [ "$DRY_RUN" = "true" ]; then
-    echo "  [dry-run] create tag ruleset for refs/tags/$pattern (creation, no bypass actor)"
+    echo "  [dry-run] create tag ruleset for refs/tags/$pattern (creation, User bypass actor '$actor')"
     return 0
   fi
   printf '%s' "$body" | GH_TOKEN="$BOT_TOKEN" gh api -X POST "/repos/$PROJECT_ID/rulesets" --input - > /dev/null
-  log_pass "tag ruleset created for refs/tags/$pattern (creation, no bypass actor)"
+  log_pass "tag ruleset created for refs/tags/$pattern (creation, User bypass actor '$actor')"
 }
 
 # ops_setup_key_cleanup — defined before the trap that calls it.
@@ -2585,6 +2632,9 @@ ops_provision() {
   ops_ci_var_set BOUCLE_OPS_KNOWN_HOSTS "$BOUCLE_OPS_KNOWN_HOSTS"
   ops_ci_var_set BOUCLE_OPS_OBSERVE_USER "$BOUCLE_OPS_OBSERVE_USER"
   ops_ci_var_set BOUCLE_OPS_APPLY_USER "$BOUCLE_OPS_APPLY_USER"
+  if [ "$FORGE" = "github" ] && [ -n "$OPS_RELEASE_ACTOR" ]; then
+    ops_ci_var_set BOUCLE_OPS_RELEASE_ACTOR "$OPS_RELEASE_ACTOR"
+  fi
   ops_ci_var_set BOUCLE_RELEASE_TAG_PATTERN "$pattern"
   ops_ci_var_set BOUCLE_DEPLOY_TRIGGER release
   # BOUCLE_E2E_COMMAND — operator-provided (class 2) or the ops preset default

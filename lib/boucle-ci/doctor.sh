@@ -1639,6 +1639,36 @@ _ops_is_403() {
   [ -n "$err" ] && grep -qE 'HTTP 403|403 Forbidden|Resource not accessible' "$err" 2> /dev/null
 }
 
+# _ops_github_login_is_valid <login> — GitHub login grammar: 1 to 39 letters,
+# digits and single hyphens, never starting or ending with a hyphen.
+_ops_github_login_is_valid() {
+  local login="${1:-}"
+  [ "${#login}" -ge 1 ] && [ "${#login}" -le 39 ] || return 1
+  case "$login" in
+    -* | *- | *--*) return 1 ;;
+  esac
+  printf '%s' "$login" | grep -qE '^[A-Za-z0-9-]+$'
+}
+
+# _ops_github_user_id <login> [stderr-file] — resolve a login to its numeric id
+# with GET /users/<login>; prints nothing when the login does not resolve.
+_ops_github_user_id() {
+  local login="${1:-}" err="${2:-/dev/null}" id
+  [ -n "$login" ] || return 0
+  id="$(GH_TOKEN="${BOUCLE_TOKEN:-}" gh api "/users/$login" 2> "$err" \
+    | jq -r '.id // empty' 2> /dev/null || true)"
+  case "$id" in
+    '' | *[!0-9]*) return 0 ;;
+  esac
+  printf '%s\n' "$id"
+}
+
+# _ops_github_authenticated_login — the identity behind the bot token, asked
+# of the forge; never inferred from a configured string.
+_ops_github_authenticated_login() {
+  GH_TOKEN="${BOUCLE_TOKEN:-}" gh api user --jq .login 2> /dev/null || true
+}
+
 # ops_audit_forge_findings — check protected tag, branch push level and
 # environment-scoped key. Silent when the forge cannot be read.
 ops_audit_forge_findings() {
@@ -1648,7 +1678,8 @@ ops_audit_forge_findings() {
   local pattern
   pattern="$(ops_release_tag_pattern 2> /dev/null || printf 'v*')"
   if [ "${BOUCLE_FORGE:-gitlab}" = "github" ]; then
-    local err tmp rulesets id found=0 levels
+    local err tmp rulesets id found=0 levels no_bypass=0 other_bypass=0
+    local actor="" actor_id="" var_out var_err auth_login
     tmp="$(mktemp)" || return 0
     if ! rulesets="$(_ops_github_api "/rulesets" "$tmp")"; then
       if _ops_is_403 "$tmp"; then
@@ -1661,6 +1692,39 @@ ops_audit_forge_findings() {
       return 0
     fi
     rm -f "$tmp"
+
+    # The release actor is read from the repository variable, never from the
+    # environment of the audit: that variable is the value the workflow sees.
+    # A 404 is evidence that it is unset; any other read failure is a
+    # transport or permission problem, not evidence of a defect.
+    var_err="$(mktemp)" || return 0
+    if var_out="$(GH_TOKEN="${BOUCLE_TOKEN:-}" gh variable get BOUCLE_OPS_RELEASE_ACTOR --repo "$project" 2> "$var_err")"; then
+      actor="$(printf '%s' "$var_out" | tr -d '\r\n')"
+    elif ! grep -qiE 'HTTP 404|Not Found' "$var_err" 2> /dev/null; then
+      rm -f "$var_err"
+      return 0
+    fi
+    rm -f "$var_err"
+    if [ -z "$actor" ]; then
+      printf '%s\t%s\t%s\n' \
+        "BLOCKER" \
+        "BOUCLE_OPS_RELEASE_ACTOR is unset on this GitHub repository" \
+        "Pass --ops-release-actor <GitHub login>, the account allowed to create release tags: without a bypass actor nobody can create a release tag and ops-apply can never start."
+    elif ! _ops_github_login_is_valid "$actor"; then
+      printf '%s\t%s\t%s\n' \
+        "BLOCKER" \
+        "BOUCLE_OPS_RELEASE_ACTOR='$actor' is not a GitHub login" \
+        "Pass --ops-release-actor <login>: letters, digits and single hyphens, 1 to 39 characters, no leading or trailing hyphen."
+    else
+      actor_id="$(_ops_github_user_id "$actor" 2> /dev/null || true)"
+      if [ -z "$actor_id" ]; then
+        printf '%s\t%s\t%s\n' \
+          "BLOCKER" \
+          "BOUCLE_OPS_RELEASE_ACTOR='$actor' does not resolve to a GitHub user" \
+          "Pass --ops-release-actor <login> with the account allowed to create release tags; check the spelling with GET /users/$actor."
+      fi
+    fi
+
     for id in $(printf '%s' "$rulesets" | jq -r '.[] | select(.target == "tag") | .id' 2> /dev/null); do
       local one
       one="$(_ops_github_api "/rulesets/$id" 2> /dev/null || true)"
@@ -1669,16 +1733,50 @@ ops_audit_forge_findings() {
         '.enforcement == "active"
          and ((.conditions.ref_name.include // []) | index($ref) != null)
          and ((.rules // []) | map(.type) | index("creation") != null)' > /dev/null 2>&1; then
-        levels=$(printf '%s' "$one" | jq -r '.bypass_actors | length' 2> /dev/null || echo 1)
+        levels=$(printf '%s' "$one" | jq -r '(.bypass_actors // []) | length' 2> /dev/null || echo 1)
         if [ "${levels:-1}" = "0" ]; then
+          no_bypass=1
+        elif [ -z "$actor_id" ]; then
+          : # the unset/invalid actor above is the actionable blocker
+        elif printf '%s' "$one" | jq -e --argjson aid "$actor_id" \
+          '((.bypass_actors // []) | length == 1)
+           and (.bypass_actors[0].actor_id == $aid)
+           and (.bypass_actors[0].actor_type == "User")
+           and (.bypass_actors[0].bypass_mode == "always")' > /dev/null 2>&1; then
           found=1
+        else
+          other_bypass=1
         fi
       fi
     done
-    [ "$found" -eq 1 ] || printf '%s\t%s\t%s\n' \
-      "BLOCKER" \
-      "release tags matching '$pattern' are not protected against the bot" \
-      "Create an active tag ruleset for refs/tags/$pattern with the creation rule and no bypass actor."
+    if [ "$no_bypass" -eq 1 ]; then
+      printf '%s\t%s\t%s\n' \
+        "BLOCKER" \
+        "release tags matching '$pattern' have a tag ruleset with no bypass actor: nobody can create a release tag" \
+        "Re-run bin/setup --profile ops --ops-release-actor '$actor' so the creation rule bypasses exactly that account."
+    fi
+    if [ "$other_bypass" -eq 1 ]; then
+      printf '%s\t%s\t%s\n' \
+        "BLOCKER" \
+        "release tags matching '$pattern' bypass to an identity other than the configured release actor '$actor'" \
+        "Re-run bin/setup --profile ops --ops-release-actor '$actor' to make exactly that account the only bypass actor."
+    fi
+    if [ -n "$actor_id" ] && [ "$found" -ne 1 ] && [ "$no_bypass" -eq 0 ] && [ "$other_bypass" -eq 0 ]; then
+      printf '%s\t%s\t%s\n' \
+        "BLOCKER" \
+        "release tags matching '$pattern' are not protected for release actor '$actor'" \
+        "Re-run bin/setup --profile ops --ops-release-actor '$actor' to create the tag ruleset with the creation rule and that User bypass actor."
+    fi
+
+    if [ -n "$actor_id" ]; then
+      auth_login="$(_ops_github_authenticated_login)"
+      if [ -n "$auth_login" ] && [ "$(printf '%s' "$auth_login" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$actor" | tr '[:upper:]' '[:lower:]')" ]; then
+        printf '%s\t%s\t%s\n' \
+          "ADVISORY" \
+          "BOUCLE_OPS_RELEASE_ACTOR '$actor' is also the loop's own account on this installation" \
+          "The tag rule does not hold the loop back: the loop can create release tags. On a single-account installation this is the design; otherwise name a dedicated releaser with --ops-release-actor."
+      fi
+    fi
 
     local branch="${BOUCLE_DEFAULT_BRANCH:-}"
     if [ -z "$branch" ]; then
@@ -1768,8 +1866,9 @@ ops_audit_forge_findings() {
 
 # ops_preflight_reasons — the fail-closed gates of bin/setup --profile ops.
 # Prints one human-readable reason per line. Nothing is provisioned when the
-# list is non-empty. The four gates are intentionally independent: two
-# violations MUST both be named.
+# list is non-empty. The gates are intentionally independent: two violations
+# MUST both be named. The release-actor gate is GitHub-only and skipped by a
+# dry run, which plans the run instead and lets the audit report the gap.
 ops_preflight_reasons() {
   ops_audit_is_ops || return 0
   local pattern
@@ -1786,6 +1885,24 @@ ops_preflight_reasons() {
     printf '%s\n' "BOUCLE_RELEASE_TAG_PATTERN='$pattern' would also match boucle/*/discarded-* — choose a pattern disjoint from the worker's force-pushed tags."
   fi
   if [ "${BOUCLE_FORGE:-gitlab}" = "github" ]; then
+    if [ "${DRY_RUN:-false}" != "true" ]; then
+      local actor="${BOUCLE_OPS_RELEASE_ACTOR:-}"
+      if [ -z "$actor" ]; then
+        printf '%s\n' "BOUCLE_OPS_RELEASE_ACTOR is unset — pass --ops-release-actor <GitHub login>, the only account allowed to create release tags. Without that User bypass actor nobody can create a release tag and ops-apply can never start. On a single-account installation name your own account; where the loop has its own account, name the person who releases, never the loop's account."
+      elif ! _ops_github_login_is_valid "$actor"; then
+        printf '%s\n' "BOUCLE_OPS_RELEASE_ACTOR='$actor' is not a GitHub login — pass --ops-release-actor <login>: letters, digits and single hyphens, 1 to 39 characters, no leading or trailing hyphen."
+      else
+        local actor_err actor_id
+        actor_err="$(mktemp 2> /dev/null || true)"
+        actor_id="$(_ops_github_user_id "$actor" "${actor_err:-/dev/null}")"
+        if [ -z "$actor_id" ]; then
+          printf '%s\n' "BOUCLE_OPS_RELEASE_ACTOR='$actor' does not resolve to a GitHub user — pass --ops-release-actor <login>, the only account allowed to create release tags (GET /users/$actor failed)."
+        fi
+        if [ -n "$actor_err" ]; then
+          rm -f "$actor_err"
+        fi
+      fi
+    fi
     local err
     err="$(mktemp)" || return 0
     if ! _ops_github_api "/environments" "$err" > /dev/null; then

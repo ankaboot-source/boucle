@@ -12,6 +12,8 @@
 #                               (default: ops/inventory.yml)
 #   BOUCLE_OPS_KNOWN_HOSTS      pinned host keys (default: ops/known_hosts)
 #   BOUCLE_OPS_RUNS_ON          runner label of the credential-holding jobs
+#   BOUCLE_OPS_RELEASE_ACTOR    GitHub login of the only account allowed to
+#                               create release tags (GitHub only)
 #   BOUCLE_OPS_RUNNER_IP        stable egress IP of that runner (authorized_keys from=)
 #   BOUCLE_OPS_OBSERVE_USER      login of the observe identity (default: boucle-observe)
 #   BOUCLE_OPS_APPLY_USER        login of the apply identity (default: boucle-ops)
