@@ -133,6 +133,26 @@ PY
   done
 }
 
+@test "image: moli's shared libraries are installed, not just the fonts it renders with" {
+  # The first CI build of this Dockerfile died at `moli --version` with
+  #   moli: error while loading shared libraries: libfontconfig.so.1
+  #   exit code: 127
+  # The fonts-* packages are font FILES — something to render WITH. They do
+  # not let moli START. `ldd $(which moli)` lists libfontconfig.so.1, and
+  # node:22-slim ships no fontconfig at all, so without the library the image
+  # cannot be BUILT, let alone used. The pair must never drift apart again:
+  # whenever the Dockerfile installs moli, it installs the library too.
+  local installed
+  installed="$(sed -n '/apt-get install/,/rm -rf \/var\/lib\/apt/p' "$DOCKERFILE" \
+    | sed -n 's/^ \{4,\}\([a-z0-9+.-]*\) \\$/\1/p')"
+
+  run grep -q 'moli --version' "$DOCKERFILE"
+  assert_success "$DOCKERFILE no longer installs moli — drop this test with the step"
+
+  printf '%s\n' "$installed" | grep -qxF libfontconfig1 \
+    || fail "$DOCKERFILE installs moli but not libfontconfig1 — moli is dynamically linked against libfontconfig.so.1 and exits 127 without it (installs: $(printf '%s ' $installed))"
+}
+
 @test "image: the build asserts its own toolchain instead of deferring to a job" {
   run grep -q 'MISSING: ' "$DOCKERFILE"
   assert_success "$DOCKERFILE has no build-time toolchain assertion"
