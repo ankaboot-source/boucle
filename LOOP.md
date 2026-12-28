@@ -844,6 +844,13 @@ It rebuilds on change, never only on release: a release-only rebuild leaves the
 image on the previous tool between a pin bump and the release, which is the
 failure this job removes.
 
+A human may publish on demand: run the workflow with `BOUCLE_ROLE=agents-image`
+(Actions → boucle → Run workflow). A manual run rebuilds unconditionally — it
+carries no pushed range to diff — and the step summary says the trigger was
+manual, never a force-push. It is gated on the default branch like the push
+path: a manual run from a feature branch must NOT publish `:latest` from
+unmerged work.
+
 | Secret | Required to | Missing means |
 |---|---|---|
 | `DOCKERHUB_USERNAME` | push the image | the job builds and verifies the image, then fails naming the missing secret |
