@@ -758,13 +758,17 @@ pattern = r"BOUCLE_(?:OPS_[A-Z0-9_]+|RELEASE_TAG_PATTERN)"
 read = set(re.findall(pattern, scripts + runs))
 # what the collector hands to the next steps is not a setting the job receives
 handed = {"BOUCLE_OPS_E2E_EXIT", "BOUCLE_OPS_E2E_EVIDENCE_FILE"}
+# ops-common.sh's header documents the release actor for operators; the
+# collector never reads it (the setup writes it, the audit reads it through
+# the forge API), so no job needs it in its environment.
+not_read = {"BOUCLE_OPS_RELEASE_ACTOR"}
 for name in handed:
     assert "export " + name + "=" in scripts, name
 produced = set(handed)
 for line in runs.splitlines():
     if "GITHUB_ENV" in line or "GITHUB_OUTPUT" in line:
         produced |= set(re.findall(r"(" + pattern + r")=", line))
-missing = read - given - produced
+missing = read - given - produced - not_read
 assert not missing, "read by the collector, not given to ops-observe: " + ", ".join(sorted(missing))
 for name in sorted(read & set(apply_job.get("env", {}))):
     if name == "BOUCLE_OPS_TARGET":

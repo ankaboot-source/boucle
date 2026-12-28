@@ -579,21 +579,29 @@ determination (#186).
 ### Advanced — ops installs
 
 An ops consumer runs boucle against a real fleet over SSH. The `ops` profile
-is the `infra` preset plus forge hardening: protected release tags, a
+is the `infra` preset plus forge hardening: release tags that only the
+configured release actor can create on GitHub (Maintainers only on GitLab), a
 Maintainer-only default branch, three environment-scoped SSH identities and
 pinned host keys.
 
 ```bash
 .boucle/bin/setup --profile ops \
   --ops-runner-tag <dedicated-runner-label> \
+  --ops-release-actor <github-login> \
   --ops-runner-ip <stable-egress-ip> \
   --ops-hosts host1.example.org,host2.example.org \
   --ops-accept-fingerprints
 ```
 
+`--ops-release-actor` (or `BOUCLE_OPS_RELEASE_ACTOR`) names the only GitHub
+account allowed to create release tags. On a single-account installation
+name your own account; where the loop has its own account, name the person
+who releases, never the loop's account.
+
 The install refuses before provisioning when `BOUCLE_OPS_RUNS_ON` is unset,
 when `BOUCLE_AUTOMERGE_ENABLED=true`, when the release-tag pattern would also
-match the worker's `boucle/*/discarded-*` tags, or when the GitHub plan
+match the worker's `boucle/*/discarded-*` tags, when GitHub has no resolvable
+`BOUCLE_OPS_RELEASE_ACTOR`, or when the GitHub plan
 cannot scope a secret to an environment. It names every violated gate and
 changes nothing.
 
