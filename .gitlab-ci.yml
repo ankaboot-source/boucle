@@ -425,7 +425,7 @@ default:
       # Only install if something actually needs node.
       _NEED_NODE=0
       echo "$BOUCLE_DEPLOY_CMD" | grep -q wrangler && _NEED_NODE=1
-      echo "$BOUCLE_BUILD_CMD"  | grep -q npm      && _NEED_NODE=1
+      echo "$BOUCLE_BUILD_CMD"  | grep -qE 'npm|boucle-build' && _NEED_NODE=1
       [ "${BOUCLE_PREVIEW_DISABLE:-false}" != "true" ] && _NEED_NODE=1
       if [ "$_NEED_NODE" = "1" ] && { ! command -v node &>/dev/null || ! command -v npm &>/dev/null; }; then
         echo "Installing Node.js (shell executor has no image support)..."
