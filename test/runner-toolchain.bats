@@ -256,3 +256,35 @@ PY
   assert_success
   assert_output "NEED_NODE=0"
 }
+
+# ── deploy: npx installs the target's tool on demand ────────────────────
+
+@test "deploy: the before_script does not pre-install wrangler" {
+  # wrangler is the tool of the DEFAULT deploy target (Cloudflare Pages),
+  # not a boucle dependency: `npx --yes` fetches it on demand and the .npm
+  # cache keeps the resolved version. The old global install ran on every
+  # job and, muted with `|| true`, failed silently wherever npm could not
+  # reach the registry.
+  run grep -c 'npm install -g wrangler' .gitlab-ci.yml
+  assert_output "0"
+  run grep -c 'Installing wrangler' .gitlab-ci.yml
+  assert_output "0"
+}
+
+@test "deploy: the default command lets npx install wrangler" {
+  need_yaml
+  run python3 - <<'PY'
+import re, sys, yaml
+cmd = str(yaml.safe_load(open(".gitlab-ci.yml"))["variables"]["BOUCLE_DEPLOY_CMD"])
+expr = yaml.safe_load(open(".github/workflows/boucle.yml"))["env"]["BOUCLE_DEPLOY_CMD"]
+m = re.search(r"vars\.BOUCLE_DEPLOY_CMD \|\| '([^']*)'", expr)
+if not m:
+    print("GitHub default is not a vars fallback: %r" % expr)
+    sys.exit(1)
+for name, value in (("GitLab", cmd), ("GitHub", m.group(1))):
+    if not value.startswith("npx --yes wrangler pages deploy"):
+        print("%s default is %r, not an npx --yes wrangler deploy" % (name, value))
+        sys.exit(1)
+PY
+  assert_success
+}

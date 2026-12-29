@@ -340,7 +340,7 @@ vals = {
     "BOUCLE_ENABLED": "true",
     "BOUCLE_DEPLOY_MODE": "self",
     "BOUCLE_DEPLOY_INLINE": "true",
-    "BOUCLE_DEPLOY_CMD": "npx wrangler pages deploy public",
+    "BOUCLE_DEPLOY_CMD": "npx --yes wrangler pages deploy public",
     "BOUCLE_DEPLOY_PROVIDER": "",
     "CI_COMMIT_BRANCH": "main",
     "CI_DEFAULT_BRANCH": "main",
