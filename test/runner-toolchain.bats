@@ -121,7 +121,8 @@ PY
 # ── 3. the image carries what the scripts actually invoke ─────────────
 
 @test "image: apt installs every non-slim binary the scripts call" {
-  # debian:bookworm-slim carries 88 packages. None of these is among them,
+  # The Debian slim base carries under a hundred packages. None of these is
+  # among them,
   # and every one has a call site:
   #   make, g++  — npm ci (node-gyp), bin/check-bootstrap.sh
   #   procps     — pgrep, bin/jc RSS sampler
@@ -147,7 +148,7 @@ PY
   #   exit code: 127
   # The fonts-* packages are font FILES — something to render WITH. They do
   # not let moli START. `ldd $(which moli)` lists libfontconfig.so.1, and
-  # node:22-slim ships no fontconfig at all, so without the library the image
+  # the node slim base ships no fontconfig at all, so without the library the image
   # cannot be BUILT, let alone used. The pair must never drift apart again:
   # whenever the Dockerfile installs moli, it installs the library too.
   local installed

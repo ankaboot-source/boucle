@@ -78,7 +78,7 @@ dockerfile() {
 
 @test "agents-image: an image carrying every pinned tool matches the Dockerfile" {
   dockerfile \
-    "FROM node:22-slim" \
+    "FROM node:22-trixie-slim" \
     "ARG GLAB_VERSION=1.141.0" \
     "RUN curl -o glab && glab --version" \
     "ARG GH_VERSION=2.108.0" \
@@ -94,7 +94,7 @@ dockerfile() {
 }
 
 @test "agents-image: a tool whose version differs from the pin is drift, named with both values" {
-  dockerfile "FROM node:22-slim" "ARG GLAB_VERSION=1.141.0"
+  dockerfile "FROM node:22-trixie-slim" "ARG GLAB_VERSION=1.141.0"
   version glab "glab 1.139.0 ()"
 
   run bash bin/check-agents-image --no-pull --dockerfile "$TEST_DIR/Dockerfile" fake:local
@@ -106,7 +106,7 @@ dockerfile() {
 }
 
 @test "agents-image: a pinned tool absent from the image is drift, not a pass" {
-  dockerfile "FROM node:22-slim" "ARG MOLI_VERSION=1.1.36"
+  dockerfile "FROM node:22-trixie-slim" "ARG MOLI_VERSION=1.1.36"
   # No `version moli` line: the stub exits non-zero, as `command -v` does.
 
   run bash bin/check-agents-image --no-pull --dockerfile "$TEST_DIR/Dockerfile" fake:local
@@ -116,7 +116,7 @@ dockerfile() {
 }
 
 @test "agents-image: the tool of a pin is its ARG name minus _VERSION, lower-cased" {
-  dockerfile "FROM node:22-slim" "ARG JCODE_VERSION=v1.12.0"
+  dockerfile "FROM node:22-trixie-slim" "ARG JCODE_VERSION=v1.12.0"
   version jcode "jcode v1.12.0"
 
   run bash bin/check-agents-image --no-pull --dockerfile "$TEST_DIR/Dockerfile" fake:local
@@ -128,7 +128,7 @@ dockerfile() {
 
 @test "agents-image: an ARG consumed by npm install -g pins a package, and is never run as a command" {
   dockerfile \
-    "FROM node:22-slim" \
+    "FROM node:22-trixie-slim" \
     "ARG MERMAID_VERSION=12.0.0" \
     "ARG JSDOM_VERSION=30.0.1" \
     'RUN npm install -g "mermaid@${MERMAID_VERSION}" "jsdom@${JSDOM_VERSION}"' \
@@ -145,7 +145,7 @@ dockerfile() {
 # ── 3. an empty pin table is loud ─────────────────────────────────────
 
 @test "agents-image: a Dockerfile that pins nothing the rule recognises fails instead of reporting OK" {
-  dockerfile "FROM node:22-slim" "ARG glab_version=1.141.0" "RUN curl -o glab"
+  dockerfile "FROM node:22-trixie-slim" "ARG glab_version=1.141.0" "RUN curl -o glab"
 
   run bash bin/check-agents-image --no-pull --dockerfile "$TEST_DIR/Dockerfile" fake:local
   assert_failure 1
@@ -157,7 +157,7 @@ dockerfile() {
 
 @test "agents-image: a Dockerfile whose every pin is an npm pin fails instead of reporting OK" {
   dockerfile \
-    "FROM node:22-slim" \
+    "FROM node:22-trixie-slim" \
     "ARG MERMAID_VERSION=12.0.0" \
     'RUN npm install -g "mermaid@${MERMAID_VERSION}"'
 
@@ -169,7 +169,7 @@ dockerfile() {
 # ── 4. pull is about what a runner can download ───────────────────────
 
 @test "agents-image: the default judges the published image — it pulls first" {
-  dockerfile "FROM node:22-slim" "ARG GLAB_VERSION=1.141.0"
+  dockerfile "FROM node:22-trixie-slim" "ARG GLAB_VERSION=1.141.0"
   version glab "glab 1.141.0 ()"
 
   run bash bin/check-agents-image --dockerfile "$TEST_DIR/Dockerfile" fake:published
@@ -179,7 +179,7 @@ dockerfile() {
 }
 
 @test "agents-image: --no-pull judges the local image the same job just built" {
-  dockerfile "FROM node:22-slim" "ARG GLAB_VERSION=1.141.0"
+  dockerfile "FROM node:22-trixie-slim" "ARG GLAB_VERSION=1.141.0"
   version glab "glab 1.141.0 ()"
 
   run bash bin/check-agents-image --no-pull --dockerfile "$TEST_DIR/Dockerfile" fake:local
@@ -192,7 +192,7 @@ dockerfile() {
 # ── 5. "cannot judge" is exit 2, never a verdict ──────────────────────
 
 @test "agents-image: an unreachable Docker daemon is exit 2, not a drift verdict" {
-  dockerfile "FROM node:22-slim" "ARG GLAB_VERSION=1.141.0"
+  dockerfile "FROM node:22-trixie-slim" "ARG GLAB_VERSION=1.141.0"
   export DOCKER_STUB_INFO_FAILS=1
 
   run bash bin/check-agents-image --no-pull --dockerfile "$TEST_DIR/Dockerfile" fake:local
@@ -207,7 +207,7 @@ dockerfile() {
 }
 
 @test "agents-image: two image references are exit 2, never a silent pick" {
-  dockerfile "FROM node:22-slim" "ARG GLAB_VERSION=1.141.0"
+  dockerfile "FROM node:22-trixie-slim" "ARG GLAB_VERSION=1.141.0"
 
   run bash bin/check-agents-image --dockerfile "$TEST_DIR/Dockerfile" one:a two:b
   assert_failure 2
@@ -436,4 +436,18 @@ PY
   run bash bin/check-agents-image --no-pull fake:local
   assert_success
   assert_output --partial "(${#tools[@]} tools)"
+}
+
+# ── the base ───────────────────────────────────────────────────────────
+
+@test "image: the base pins a Debian release by name, never the moving node alias" {
+  # Every baked binary is a prebuilt release asset, built against its build
+  # host's glibc: merman-cli 0.14.0 needs GLIBC_2.38. The `node:22-slim` alias
+  # resolves to bookworm (glibc 2.36) and the build then dies at
+  # `merman-cli --version` — on a push to main only, since the image is built
+  # nowhere else. A codename in the tag makes the glibc the image promises a
+  # value a PR can check before a binary pin is bumped.
+  run grep '^FROM ' docker/Dockerfile.agents
+  assert_success
+  assert_line --regexp '^FROM node:[0-9]+-[a-z]+-slim$'
 }
