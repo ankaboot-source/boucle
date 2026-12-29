@@ -247,3 +247,29 @@ JSONL
   assert_output --partial "2 reviewer FAIL(s)"
   rm -rf "$TMPF" "$T"
 }
+
+@test "health: boucle_health_record carries the gate status the reviewer was given (#346)" {
+  TMPF=$(mktemp)
+  T=$(mktemp -d)
+  mkdir -p "$T/.boucle-state/7"
+  health_funcs "$TMPF"
+  run bash -c "BOUCLE_WORKSPACE='$T'; source '$TMPF'; boucle_health_record 7 reviewer 2 0 1500 400 0.01 m p '' full '' 0 '' '' '' pass"
+  assert_success
+  run jq -r 'select(.role=="reviewer") | .gate' "$T/.boucle-state/7/health.jsonl"
+  assert_output "pass"
+  rm -rf "$TMPF" "$T"
+}
+
+@test "health: a row written without a gate status carries no gate key" {
+  # Sixteen-arg callers (every role but the reviewer) stay valid, and an
+  # absent key never reads as a gate status.
+  TMPF=$(mktemp)
+  T=$(mktemp -d)
+  mkdir -p "$T/.boucle-state/7"
+  health_funcs "$TMPF"
+  run bash -c "BOUCLE_WORKSPACE='$T'; source '$TMPF'; boucle_health_record 7 worker 1 0 1500 400 0.01 m p 'astro' full '' 3"
+  assert_success
+  run jq -r 'select(.role=="worker") | has("gate")' "$T/.boucle-state/7/health.jsonl"
+  assert_output "false"
+  rm -rf "$TMPF" "$T"
+}

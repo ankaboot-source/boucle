@@ -270,9 +270,9 @@ profile_decision() {
 # root shim's `variables:` block still carries the old value. That is what
 # makes the triage-time application work without editing the shim. On
 # GitHub, a repo Variable only reaches a job when the workflow maps it in
-# its `env:` block; the workflow maps the preset vars but NOT BOUCLE_PROFILE
-# itself, so the caller prints the `gh variable set` commands in the
-# determination comment as a fail-open fallback (documented deviation).
+# its `env:` block; the workflow maps every preset variable. The write is
+# best effort (the token may lack the variables scope), so the caller still
+# prints the `gh variable set` commands in the determination comment.
 #
 # The preset does NOT neutralize the engine's inherited `default:` (the
 # `inherit: default: false` contract lives in the root shim and only

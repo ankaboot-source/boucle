@@ -127,9 +127,219 @@ audit() {
   assert_output "0"
 }
 
+# ── Onboarding state that never persists (#410) ────────────────────────
+#
+# A GitLab Developer bot cannot write a project CI variable, so its
+# BOUCLE_ONBOARDED write fails silently. The advisory fires only on evidence
+# (a welcome issue already exists) and stays an advisory, never a blocker.
+
+# fake_glab <json-or-exit> — install a glab stub first in PATH and echo the
+# directory. The onboarding lookup shells out to `glab api`.
+fake_glab() {
+  local dir
+  dir=$(mktemp -d)
+  printf '#!/usr/bin/env bash\n%s\n' "$1" > "$dir/glab"
+  chmod +x "$dir/glab"
+  printf '%s' "$dir"
+}
+
+@test "audit: onboarding enabled without a persisted state is advisory when a welcome issue exists" {
+  local fake
+  fake=$(fake_glab 'printf "%s\n" "[{\"iid\":5,\"description\":\"<!-- boucle:onboard v=1 user=bob -->\",\"state\":\"opened\"}]"')
+  run env -i PATH="$fake:$PATH" HOME="$HOME" BOUCLE_LLM_API_KEY=k \
+    BOUCLE_PROJECT_ID=123 BOUCLE_FORGE_HOST=gitlab.example.com \
+    BOUCLE_ONBOARD_ENABLED=true bash bin/doctor --audit
+  rm -rf "$fake"
+  assert_success
+  assert_output --partial "ADVISORY onboarding is enabled but BOUCLE_ONBOARDED is absent while welcome issues already exist"
+  assert_output --partial "Maintainer"
+  refute_output --partial "BLOCKER"
+}
+
+@test "audit: a persisted onboarding state raises no advisory" {
+  local fake
+  fake=$(fake_glab 'printf "%s\n" "[{\"iid\":5,\"description\":\"<!-- boucle:onboard v=1 user=bob -->\"}]"')
+  run env -i PATH="$fake:$PATH" HOME="$HOME" BOUCLE_LLM_API_KEY=k \
+    BOUCLE_PROJECT_ID=123 BOUCLE_FORGE_HOST=gitlab.example.com \
+    BOUCLE_ONBOARD_ENABLED=true BOUCLE_ONBOARDED=v1:bob bash bin/doctor --audit
+  rm -rf "$fake"
+  assert_success
+  refute_output --partial "BOUCLE_ONBOARDED is absent"
+  assert_output --partial "onboarding state persists"
+}
+
+@test "audit: onboarding that never ran raises no advisory" {
+  local fake
+  fake=$(fake_glab 'printf "%s\n" "[]"')
+  run env -i PATH="$fake:$PATH" HOME="$HOME" BOUCLE_LLM_API_KEY=k \
+    BOUCLE_PROJECT_ID=123 BOUCLE_FORGE_HOST=gitlab.example.com \
+    BOUCLE_ONBOARD_ENABLED=true bash bin/doctor --audit
+  rm -rf "$fake"
+  assert_success
+  refute_output --partial "BOUCLE_ONBOARDED is absent"
+}
+
 @test "audit: bin/setup prints it without failing the install" {
   run grep -q 'doctor" --audit || true' bin/setup
   assert_success
+}
+
+@test "audit: ops profile reports a missing runner and runner IP as blockers (#203)" {
+  run env -i PATH="$PATH" HOME="$HOME" BOUCLE_LLM_API_KEY=k \
+    BOUCLE_PROFILE=ops BOUCLE_UPDATE_DISABLE=true BOUCLE_AUTOMERGE_ENABLED=false \
+    bash bin/doctor --audit
+  assert_failure
+  assert_output --partial "BOUCLE_OPS_RUNS_ON is unset"
+  assert_output --partial "BOUCLE_OPS_RUNNER_IP is unset"
+}
+
+@test "audit: ops profile blocks automerge and a live self-update (#203)" {
+  run env -i PATH="$PATH" HOME="$HOME" BOUCLE_LLM_API_KEY=k \
+    BOUCLE_PROFILE=ops BOUCLE_OPS_RUNS_ON=ops BOUCLE_OPS_RUNNER_IP=203.0.113.10 \
+    BOUCLE_AUTOMERGE_ENABLED=true BOUCLE_UPDATE_DISABLE=false \
+    bash bin/doctor --audit
+  assert_failure
+  assert_output --partial "BLOCKER  BOUCLE_AUTOMERGE_ENABLED=true"
+  assert_output --partial "BOUCLE_UPDATE_DISABLE is not 'true'"
+}
+
+@test "audit: a complete ops environment has no ops blocker (#203)" {
+  run env -i PATH="$PATH" HOME="$HOME" BOUCLE_LLM_API_KEY=k \
+    BOUCLE_PROFILE=ops BOUCLE_OPS_RUNS_ON=ops BOUCLE_OPS_RUNNER_IP=203.0.113.10 \
+    BOUCLE_UPDATE_DISABLE=true BOUCLE_AUTOMERGE_ENABLED=false \
+    BOUCLE_RELEASE_TAG_PATTERN='v*' \
+    bash bin/doctor --audit
+  assert_success
+  refute_output --partial "BLOCKER"
+}
+
+@test "audit: ops profile blocks a release pattern that also matches worker tags (#203)" {
+  run env -i PATH="$PATH" HOME="$HOME" BOUCLE_LLM_API_KEY=k \
+    BOUCLE_PROFILE=ops BOUCLE_OPS_RUNS_ON=ops BOUCLE_OPS_RUNNER_IP=203.0.113.10 \
+    BOUCLE_UPDATE_DISABLE=true BOUCLE_AUTOMERGE_ENABLED=false \
+    BOUCLE_RELEASE_TAG_PATTERN='boucle/*' \
+    bash bin/doctor --audit
+  assert_failure
+  assert_output --partial "would also match boucle/*/discarded-*"
+}
+
+@test "audit: non-ops automerge stays an advisory, never an ops blocker (#203)" {
+  run env -i PATH="$PATH" HOME="$HOME" BOUCLE_LLM_API_KEY=k \
+    BOUCLE_AUTOMERGE_ENABLED=true BOUCLE_DND_TZ=Europe/Paris \
+    bash bin/doctor --audit
+  assert_success
+  assert_output --partial "ADVISORY BOUCLE_AUTOMERGE_ENABLED=true"
+  refute_output --partial "BLOCKER"
+}
+
+# ops_github_audit — run bin/doctor --audit against a stubbed GitHub repo.
+# The caller sets GH_VAR_UNSET=1 (the variable read answers the 404 that means
+# "unset"), GH_VAR_VALUE, GH_AUTH_LOGIN, GH_RULESETS and GH_RULESET_ONE. The
+# stub answers only the endpoints the ops audit uses; anything else fails,
+# like a forge that cannot be read (the audit must then stay silent).
+ops_github_audit() {
+  local tmp
+  tmp="$(mktemp -d)"
+  mkdir -p "$tmp/stubs"
+  cat > "$tmp/stubs/gh" << 'SH'
+#!/usr/bin/env bash
+case "$*" in
+  "variable get BOUCLE_OPS_RELEASE_ACTOR"*)
+    if [ "${GH_VAR_UNSET:-}" = "1" ]; then
+      printf 'failed to get variable BOUCLE_OPS_RELEASE_ACTOR: HTTP 404: Not Found\n' >&2
+      exit 1
+    fi
+    printf '%s\n' "$GH_VAR_VALUE"
+    ;;
+  "api user --jq .login")
+    printf '%s\n' "$GH_AUTH_LOGIN"
+    ;;
+  "api /users/"*)
+    printf '{"id":%s}\n' "${GH_USER_ID:-6049027}"
+    ;;
+  "api /repos/owner/repo/rulesets")
+    printf '%s\n' "$GH_RULESETS"
+    ;;
+  "api /repos/owner/repo/rulesets/"*)
+    printf '%s\n' "$GH_RULESET_ONE"
+    ;;
+  "api /repos/owner/repo")
+    printf '{"default_branch":"main"}\n'
+    ;;
+  "api /repos/owner/repo/branches/"*)
+    printf '{"required_pull_request_reviews":{}}\n'
+    ;;
+  "api /repos/owner/repo/environments")
+    printf '{"environments":[{"name":"ops-observe"},{"name":"ops-apply-staging"},{"name":"ops-apply-production"}]}\n'
+    ;;
+  "secret list"*)
+    printf 'BOUCLE_OPS_SSH_KEY\t2026-01-01T00:00:00Z\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+exit 0
+SH
+  chmod +x "$tmp/stubs/gh"
+  run env -i PATH="$tmp/stubs:$PATH" HOME="$HOME" BOUCLE_LLM_API_KEY=k \
+    BOUCLE_PROFILE=ops BOUCLE_FORGE=github BOUCLE_PROJECT_ID=owner/repo \
+    BOUCLE_TOKEN=fake BOUCLE_DEFAULT_BRANCH=main \
+    BOUCLE_OPS_RUNS_ON=ops BOUCLE_OPS_RUNNER_IP=203.0.113.10 \
+    BOUCLE_UPDATE_DISABLE=true BOUCLE_AUTOMERGE_ENABLED=false \
+    BOUCLE_RELEASE_TAG_PATTERN='v*' \
+    GH_VAR_UNSET="${GH_VAR_UNSET:-0}" GH_VAR_VALUE="${GH_VAR_VALUE:-}" \
+    GH_AUTH_LOGIN="${GH_AUTH_LOGIN:-someone-else}" \
+    GH_USER_ID="${GH_USER_ID:-6049027}" \
+    GH_RULESETS="${GH_RULESETS:-[]}" GH_RULESET_ONE="${GH_RULESET_ONE:-}" \
+    bash bin/doctor --audit
+  rm -rf "$tmp"
+}
+
+@test "audit: GitHub ops without BOUCLE_OPS_RELEASE_ACTOR is a blocker (#423)" {
+  GH_VAR_UNSET=1 ops_github_audit
+  assert_failure
+  assert_output --partial "BOUCLE_OPS_RELEASE_ACTOR is unset on this GitHub repository"
+  assert_output --partial "--ops-release-actor"
+}
+
+@test "audit: GitHub tag ruleset with no bypass actor is a blocker (#423)" {
+  GH_VAR_VALUE=releaser \
+    GH_RULESETS='[{"id":7,"name":"boucle-release-tags","target":"tag"}]' \
+    GH_RULESET_ONE='{"id":7,"name":"boucle-release-tags","target":"tag","enforcement":"active","conditions":{"ref_name":{"include":["refs/tags/v*"],"exclude":[]}},"rules":[{"type":"creation"}],"bypass_actors":[]}' \
+    ops_github_audit
+  assert_failure
+  assert_output --partial "no bypass actor: nobody can create a release tag"
+}
+
+@test "audit: GitHub tag ruleset bypassing another identity is a blocker (#423)" {
+  GH_VAR_VALUE=releaser \
+    GH_RULESETS='[{"id":7,"name":"boucle-release-tags","target":"tag"}]' \
+    GH_RULESET_ONE='{"id":7,"name":"boucle-release-tags","target":"tag","enforcement":"active","conditions":{"ref_name":{"include":["refs/tags/v*"],"exclude":[]}},"rules":[{"type":"creation"}],"bypass_actors":[{"actor_id":111,"actor_type":"User","bypass_mode":"always"}]}' \
+    ops_github_audit
+  assert_failure
+  assert_output --partial "other than the configured release actor 'releaser'"
+}
+
+@test "audit: GitHub tag ruleset bypassing exactly the release actor is protected (#423)" {
+  GH_VAR_VALUE=releaser \
+    GH_RULESETS='[{"id":7,"name":"boucle-release-tags","target":"tag"}]' \
+    GH_RULESET_ONE='{"id":7,"name":"boucle-release-tags","target":"tag","enforcement":"active","conditions":{"ref_name":{"include":["refs/tags/v*"],"exclude":[]}},"rules":[{"type":"creation"}],"bypass_actors":[{"actor_id":6049027,"actor_type":"User","bypass_mode":"always"}]}' \
+    ops_github_audit
+  assert_success
+  refute_output --partial "BLOCKER"
+  refute_output --partial "the loop's own account"
+}
+
+@test "audit: the release actor being the loop's own account is an advisory (#423)" {
+  GH_VAR_VALUE=releaser GH_AUTH_LOGIN=releaser \
+    GH_RULESETS='[{"id":7,"name":"boucle-release-tags","target":"tag"}]' \
+    GH_RULESET_ONE='{"id":7,"name":"boucle-release-tags","target":"tag","enforcement":"active","conditions":{"ref_name":{"include":["refs/tags/v*"],"exclude":[]}},"rules":[{"type":"creation"}],"bypass_actors":[{"actor_id":6049027,"actor_type":"User","bypass_mode":"always"}]}' \
+    ops_github_audit
+  assert_success
+  assert_output --partial "ADVISORY"
+  assert_output --partial "the loop's own account"
+  refute_output --partial "BLOCKER"
 }
 
 @test "audit: a root engine-owned doc with local edits is reported as drift (#283)" {

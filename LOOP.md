@@ -108,6 +108,9 @@ label to the issue — the spec gate is skipped for that issue only.
 ## Caps
 
 - **Iteration cap:** 3 worker runs per issue.
+- **Diff-size cap (opt-in):** `BOUCLE_MAX_DIFF_LINES` changed lines per
+  worker branch (`0` = disabled). An oversized branch is never reviewed: the
+  issue returns to triage to be split. See §Diff-size limit.
 - **Budget cap:** not set at MVP — token-cost logging deferred to post-MVP.
 
 ## Escalation
@@ -280,7 +283,9 @@ The loop adapts automatically:
   Production (`gh-pages`) is **NOT overwritten during review** — the
   post-merge deploy pushes the merged build. When `BOUCLE_REVIEW_MODE=diff`,
   the worker pushes the build to `gh-pages` and the MR description carries
-  `Site (github-pages): <url> — reviewed via diff`.
+  `Site (github-pages): <url> — reviewed via diff`. A change with no front
+  impact ([front-impact gate](#front-impact-gate-boucle_front_paths-boucle_nonfront_paths))
+  skips the push and carries the `Preview: none` line instead.
 - **Reviewer** — in screenshot mode (auto or explicit), grades the
   screenshots via `bin/describe-images --criteria`. In `diff` mode, falls
   back to code review of the MR diff + check suites.
@@ -298,9 +303,91 @@ branch (Settings → Pages → Source: Deploy from a branch → `gh-pages` / roo
 
 | Mode | Behavior |
 |------|----------|
-| `preview` (default) | Worker deploys preview, reviewer tests against `BOUCLE_PREVIEW_URL` extracted from MR description via `BOUCLE_DEPLOY_URL_REGEX`. SHA-anchored freshness assertion. **Auto-fallback:** when the deploy provider has no per-branch preview (`github-pages`, `gitlab-pages`), screenshot mode is auto-activated — the worker captures screenshots locally (no production clobber) and the reviewer grades from those screenshots. A screenshot failure degrades to diff review. |
+| `preview` (default) | Worker deploys a preview when the change may touch the front ([front-impact gate](#front-impact-gate-boucle_front_paths-boucle_nonfront_paths)), reviewer tests against `BOUCLE_PREVIEW_URL` extracted from MR description via `BOUCLE_DEPLOY_URL_REGEX`. SHA-anchored freshness assertion. **Auto-fallback:** when the deploy provider has no per-branch preview (`github-pages`, `gitlab-pages`), screenshot mode is auto-activated — the worker captures screenshots locally (no production clobber) and the reviewer grades from those screenshots. A screenshot failure degrades to diff review. |
 | `diff` | Worker skips preview deploy. Reviewer runs code-review mode: fetches PR diff via `forge_mr_diff`, waits for PR check suites via `forge_mr_check_suites` (bounded by `BOUCLE_REVIEW_CHECKS_WAIT`, default 900s), plus instructed-content fidelity checks. Verdict stays SHA-anchored. Raster images **added or modified by the PR itself** (`.png .jpg .jpeg .gif .webp .avif .bmp`, SVG excluded — text/XML) are extracted from the MR head (`git show "$MR_HEAD:<path>"`) into `.boucle-state/$ISSUE/repo-images/` and described by the vision model like any attachment, so the text-only reviewer never needs to Read a binary image (observed on a consumer: a reviewer Read `public/og-image.png` and the run 400'd). Caps: 8 images, 8 MB each; skips are logged. Fail-open: any git error yields an empty set — the review proceeds. |
 | `screenshot` | Worker builds the site, serves it locally (`python3 -m http.server` — zero dependencies), captures screenshots of impacted pages via a browser (reusing `bin/render-preview` with HTTP URL support), uploads them as MR attachments. Reviewer receives the screenshots as text descriptions via `bin/describe-images --criteria` — the vision model answers each acceptance criterion (MET/NOT MET/UNCLEAR) from `state.md`, and the reviewer grades against those text descriptions. No deploy command, no token, no CDN propagation wait. Ideal for GitLab CE (no per-branch Pages) or any token-less setup where visual review still matters. Fail-open: a screenshot failure degrades to diff review, never blocks the loop. |
+
+### Front-impact gate (`BOUCLE_FRONT_PATHS`, `BOUCLE_NONFRONT_PATHS`)
+
+A preview is published only when the change may touch the front. The verdict
+is a rule over the changed paths — no agent judges it — so the worker and
+`bin/boucle front-impact` (an interactive harness, see
+[SKILL.md](SKILL.md) §8) give the same answer for the same diff
+(`boucle_front_impact` in `lib/boucle.sh`).
+
+The changed paths are the three-dot diff against the default branch with
+rename detection off (both sides of a rename count), plus the uncommitted
+modifications and the untracked files. Each path is one of three kinds:
+
+| Kind | A path is… | Effect |
+|------|-----------|--------|
+| front | matched by a `BOUCLE_FRONT_PATHS` glob, whatever the other lists say | A front impact is **proven**: preview URL or screenshots. |
+| non-front | matched by a `BOUCLE_NONFRONT_PATHS` glob or a built-in default | No front impact once every changed path is non-front. |
+| unknown | anything else | **Undetermined**: the preview stays. |
+
+| Verdict | When | What the loop does |
+|---------|------|--------------------|
+| `yes` | a changed path is front | Deploys the preview or captures the screenshots; the MR description carries it. |
+| `none` | every changed path is non-front, or `BOUCLE_PROFILE=infra` | No preview deploy, no screenshot. The MR description carries `Preview: none — no front-end impact: … Reviewed via diff.` followed by the marker `<!-- boucle:front-impact v=1 result=none -->`; the reviewer grades the MR diff. |
+| `undetermined` | a path is unknown, no file changed, or git could not list the paths | Same as `yes`. A preview that may be useless is never traded for a preview that is missing. |
+
+```mermaid
+flowchart TD
+    A["Changed paths of the MR"] --> B{"BOUCLE_PROFILE=infra?"}
+    B -- yes --> N["none — no preview, diff review"]
+    B -- no --> C{"A path matches BOUCLE_FRONT_PATHS?"}
+    C -- yes --> Y["yes — preview URL or screenshots"]
+    C -- no --> D{"Every path matches BOUCLE_NONFRONT_PATHS or a built-in default?"}
+    D -- yes --> N
+    D -- no --> U["undetermined — preview kept"]
+```
+
+**Glob grammar** (both variables hold space-separated globs): `*` matches
+inside one path segment, `**` across segments, `?` one character. A glob
+matches the whole path from the repository root — `*.md` is a root-level file,
+`src/**` everything under `src/`, `**` every path. Every other character is
+literal.
+
+**Built-in non-front defaults** are the paths the usual site generators do not
+build from; `BOUCLE_FRONT_NONFRONT_BUILTIN` in `lib/boucle.sh` is the list of
+record:
+
+- root-level repository files: `*.md`, `LICENSE*`, `NOTICE*`, `.gitignore`,
+  `.editorconfig`, `.pre-commit-config.yaml`…;
+- forge and CI configuration: `.gitlab-ci.yml`, `.github/**`, `.circleci/**`,
+  `renovate.json`…;
+- agent and engine tooling: `.boucle/**`, `.jcode/**`, `.claude/**`,
+  `.cursor/**`…;
+- tests: `test/**`, `tests/**`, `spec/**`, `cypress/**`, `playwright/**`, and
+  `**/*.test.*`, `**/*.spec.*` at any depth.
+
+Some generators read pages from the repository root: Jekyll (`_config.yml`,
+`_config.yaml`, `_config.toml`), Eleventy (`.eleventy.js`, `eleventy.config.*`,
+or `@11ty/eleventy` in `package.json`), VitePress (`.vitepress/`) and Quarto
+(`_quarto.yml`). When one of these files exists, `*.md` leaves the defaults.
+`docs/**` and component stories (`*.stories.*`) are not defaults: on a
+documentation site or a Storybook they are the content.
+
+**Declare what the defaults cannot know.**
+
+- Your own non-site code — `BOUCLE_NONFRONT_PATHS="scripts/** supabase/**"`.
+  A path in neither list is unknown and keeps its preview, so an undeclared
+  build input never loses its review.
+- A path a default gets wrong for your site — `BOUCLE_FRONT_PATHS="docs/**"`
+  on a documentation site. A file that feeds the build but lives among scripts
+  belongs here too: on a consumer whose build runs `scripts/generate-*.mjs`,
+  `BOUCLE_FRONT_PATHS="scripts/generate-*"` keeps those changes front while
+  `BOUCLE_NONFRONT_PATHS="scripts/**"` covers the rest.
+- `BOUCLE_FRONT_PATHS="**"` restores a preview for every change.
+
+`bin/boucle front-impact` reads the three inputs from the environment first,
+then from the project's CI variables, then from the top-level `variables:`
+block of the root `.gitlab-ci.yml`. An absent source is skipped. In
+`.gitlab-ci.yml`, write each value as a one-line string without a `$VAR`
+reference: the command answers `undetermined` for a form it cannot read. The
+CI variables need a forge login allowed to read them (Maintainer on GitLab);
+without it the command judges on the other two sources, and prints the inputs
+it used on stderr.
 
 ### Per-provider URL regex defaults
 
@@ -380,7 +467,11 @@ Two properties are deliberate:
 |----------|---------|---------|
 | `BOUCLE_REVIEW_COMMAND` | *(empty)* | Consumer-supplied functional check, run with `$BASE` = `BOUCLE_PREVIEW_URL`. Empty = no functional checks (reviewer behaves as before). Skipped with a log line when no preview URL exists. |
 | `BOUCLE_REVIEW_COMMAND_TIMEOUT` | `600` | Max seconds the command may run. Exceeding it kills the command and reports `TIMEOUT` (exit `124`). |
-| `BOUCLE_AGENT_BROWSER` | *(empty)* | Explicit path to the `agent-browser` CLI, bypassing PATH discovery. Used by the test suite to inject a stub; a consumer rarely needs it. |
+| `BOUCLE_MOLI` | *(empty)* | Explicit path to the Moli binary, bypassing PATH discovery. Used by the test suite to inject a stub; a consumer rarely needs it. The capability probe still runs — an override pointing at a Moli older than 1.1.29 is rejected, because `fetch --viewport` is what the renderer is built on. |
+| `BOUCLE_MOLI_VERSION` | `1.1.36` | Release downloaded when no binary is on PATH and none is cached. MUST match `ARG MOLI_VERSION` in `docker/Dockerfile.agents`; `test/runner-toolchain.bats` fails on drift. |
+| `BOUCLE_MOLI_CACHE` | `/tmp/boucle-moli` | Where a downloaded binary is cached for the rest of the job. |
+| `BOUCLE_MOLI_DOWNLOAD` | `true` | `false` forbids the download fallback — the lane then reports "moli unavailable" instead of reaching the network. |
+| `BOUCLE_NAV_PORT_BASE` | `9400` | Base port for `moli serve`. The actual port is derived from the PID inside a 500-port window and retried on collision, so concurrent issues on one shell executor never share a browser. |
 
 The parcours scripts themselves live in the consumer repo and are written by
 the **worker**, in the same MR as the feature — it already knows the selectors
@@ -406,14 +497,27 @@ One acceptance criterion, one assertion, the criterion's text as the label —
 the reviewer builds its verdict checklist from those labels. The same scripts
 run again post-merge through `BOUCLE_E2E_COMMAND`; only `$BASE` changes.
 
-**Why `bin/nav-assert` exists rather than calling the CLI directly:**
-`agent-browser`'s `is` commands are queries, not assertions. Measured on
-0.27.0, `is visible` prints `false` and **exits 0** for a `display:none`
-element (only an absent element exits non-zero), and `batch --bail` does not
-stop on it either. A parcours built on exit codes alone reports PASS on a
-broken UI. `nav_is` compares stdout to the literal `true` instead. A parcours
-that runs zero assertions also exits non-zero — an empty script must never
-read as PASS.
+**Why `bin/nav-assert` exists rather than driving the browser directly:**
+element-state endpoints are **queries, not assertions**, and that is a
+property of the protocol rather than of one client. Under WebDriver,
+`GET element/<display:none>/displayed` answers `{"value": false}` with
+**HTTP 200**; only an absent element is an error. Under the `agent-browser`
+CLI this file was first written against, `is visible` printed `false` and
+**exited 0** for the same element. Either way, a parcours built on "did the
+call succeed" reports PASS on a broken UI. `nav_is` compares the value to the
+literal `true` instead. A parcours that runs zero assertions also exits
+non-zero — an empty script must never read as PASS.
+
+The transport is WebDriver Classic over plain HTTP, which `moli serve`
+exposes, so the assertion layer needs only `curl` and `jq` — no WebSocket,
+therefore no CDP client and no Node. Unlike `bin/render-preview`, which
+spawns one short-lived `moli fetch` per viewport and holds nothing, a
+parcours keeps ONE session across many assertions, so this path does run a
+server: unique port, readiness probe on `/status`, session `DELETE` then
+server kill in the `EXIT` trap. `moli serve` runs with `--realtime`, which is
+load-bearing and not a tuning knob — without it a viewport change after load
+leaves computed styles stale (a 3-column grid still reports as 1 column) and
+an off-screen element is "not interactable".
 
 ### Deterministic gate (`BOUCLE_GATE_COMMAND`)
 
@@ -450,6 +554,38 @@ worker iterations on a gate that cannot change outcome.
   `boucle:human` with a structured diagnostic (`gate-failure` — side `model`;
   `gate-timeout` — side `unknown`).
 
+**A gated review is not the ungated review plus a fact.** With
+`BOUCLE_GATE_EVIDENCE` set, `build_prompt` REPLACES the instruction to test
+the deployed preview wholesale with the instruction to grade ONLY what the
+gate cannot check, each criterion at its primary source (the deployed
+preview for what the human sees, the MR diff and screenshots for the rest),
+and never to fetch a page to reproduce a gate check. What the gate cannot
+check is unchanged and still graded: conformance to the spec as amended by
+human comments, must-haves, non-goals, doc conformance and completeness,
+lessons validation, scope discipline, readability, and the
+insufficient-spec abstention. The reviewer MUST NOT re-run the gate command,
+MUST NOT fail a criterion on the gate's behalf (the gate is not an acceptance
+criterion and never appears in the checklist), and MUST NOT pass a verdict on
+the gate alone — a missing must-have, an unaddressed human amendment or a
+violated non-goal is still a FAIL. The agent file
+(`.jcode/agents/reviewer.md`) states the same two modes: its preview-testing
+step and `curl` recipes are for the ungated review; in a gated review they
+run only for a criterion the gate cannot check. Without
+`BOUCLE_GATE_EVIDENCE` the reviewer prompt is byte-for-byte the ungated one.
+
+**The diff-size result rides the gate.** When `BOUCLE_MAX_DIFF_LINES` is
+enabled, a gate PASS measures the diff with the worker gate's own yardstick
+(`bin/diff-size`, on the head the gate just checked out) and the reviewer
+prompt carries the measure as a second established fact
+(`BOUCLE_DIFF_SIZE_EVIDENCE` — the count and the configured limit; whether
+the diff is within the limit was decided by the worker stage under the
+effective limit, which this stage does not re-derive). The reviewer MUST NOT
+re-derive the line count and MUST NOT turn the size of the diff into a
+criterion. An ungated review is delivered no diff-size fact: nothing is
+checked out for it and its prompt stays unchanged — the limit still stops an
+oversized diff before review. A measurement problem (git failure, malformed
+limit) yields no fact and never blocks or reshapes a review.
+
 ```mermaid
 flowchart TD
     A[Reviewer stage] --> B{BOUCLE_GATE_COMMAND set?}
@@ -459,7 +595,11 @@ flowchart TD
     D -- no --> H[boucle:human — gate-unavailable]
     D -- yes --> E[Run gate command]
     E --> F{GATE_STATUS}
-    F -- PASS --> G[Post pass note<br/>reviewer runs with BOUCLE_GATE_EVIDENCE]
+    F -- PASS --> G[Post pass note<br/>reviewer runs gated — grades only what the gate cannot check]
+    G --> G2{diff-size limit enabled?}
+    G2 -- yes --> G3[Measure the diff<br/>hand the count as a second fact]
+    G2 -- no --> M[Reviewer prompt carries the gate fact only]
+    G3 --> M
     F -- FAIL or TIMEOUT --> I[Post block note with log tail]
     I --> J{"iteration < MAX?"}
     J -- yes --> K[Re-trigger worker with BOUCLE_GATE_FEEDBACK]
@@ -517,14 +657,21 @@ SSH to a remote host.
 
 ### Recipe 2: Ansible / infrastructure-as-code repo
 
-An Ansible playbook repo that deploys to localhost, with no live URL.
+An Ansible repository that manages a fleet over SSH. Agents implement and
+review playbook changes; the fleet is touched only by the agent-free
+`ops-apply` job on a release tag. See
+[Ops consumer (fleet over SSH)](#ops-consumer-fleet-over-ssh) and
+[Apply on release: `ops-apply` (#205)](#apply-on-release-ops-apply-205).
 
-- `BOUCLE_DEPLOY_MODE=external`
-- `BOUCLE_REVIEW_MODE=diff`
-- `BOUCLE_BUILD_CMD="ansible-playbook --check --diff playbook.yml"` — syntax
-  check as the "build".
+- `BOUCLE_DEPLOY_MODE=external` — the consumer's own CI (the ops job) deploys.
+- `BOUCLE_REVIEW_MODE=diff` — no preview URL per MR.
+- `BOUCLE_BUILD_CMD="ansible-playbook --syntax-check playbook.yml"` — an
+  OFFLINE syntax check only. NEVER run `ansible-playbook --check --diff`
+  against real hosts from an agent job: an agent holds no host credential by
+  contract, and a remote dry run would either fail or push the key into the
+  agent's environment. Fleets belong to the Ops consumer section.
 - `BOUCLE_E2E_COMMAND="true"` — no-op, always PASS, for repos with no e2e
-  verification.
+  verification; or a real verify command that needs no host credential.
 - No `BOUCLE_LIVE_URL` — command-mode e2e does not require it.
 
 ### Recipe 3: CLI tool / library
@@ -636,10 +783,10 @@ shim variable — `bin/setup --profile site|infra`, or `auto` from
 
 GitLab: project CI/CD variables override the root shim's `variables:` block,
 so the preset takes effect on the next job without editing the shim. GitHub: a
-repo Variable only reaches a job when the workflow maps it in `env:` — the
-preset variables are mapped, but `BOUCLE_PROFILE` is not, so the determination
-comment prints the exact `gh variable set` commands (fail-open, documented
-deviation).
+repo Variable only reaches a job when the workflow maps it in `env:` — every
+preset variable is mapped. The write is best effort (the token may lack the
+variables scope), so the determination comment also prints the exact
+`gh variable set` commands.
 
 **What is NOT applied automatically.** The variables cannot neutralize the
 engine's inherited `default:` (`boucle-agents` image + its ~200-line
@@ -683,6 +830,415 @@ alerts). When you add stages before `verify`, the doctor still runs; if you
 need a consumer job to *block* an engine job, express it with an explicit
 `needs:` edge, never with stage ordering.
 
+#### Agents image (`agents-image`)
+
+`docker.io/ankabootops/boucle-agents:latest` is a cache: each tool it bakes
+in is a download a job no longer makes. The `agents-image` job of
+`.github/workflows/boucle.yml` keeps it equal to `docker/Dockerfile.agents`. On
+a push to the default branch it rebuilds and pushes the image when an input of
+the image changed — the Dockerfile, or a file whose pin it must match
+(`.gitlab-ci.yml`, `bin/lib/moli.sh`, `bin/check-mermaid`) — and otherwise
+stops before building. It publishes `:<commit>` (immutable) and `:latest`.
+
+It rebuilds on change, never only on release: a release-only rebuild leaves the
+image on the previous tool between a pin bump and the release, which is the
+failure this job removes.
+
+A human may publish on demand: run the workflow with `BOUCLE_ROLE=agents-image`
+(Actions → boucle → Run workflow). A manual run rebuilds unconditionally — it
+carries no pushed range to diff — and the step summary says the trigger was
+manual, never a force-push. It is gated on the default branch like the push
+path: a manual run from a feature branch must NOT publish `:latest` from
+unmerged work.
+
+| Secret | Required to | Missing means |
+|---|---|---|
+| `DOCKERHUB_USERNAME` | push the image | the job builds and verifies the image, then fails naming the missing secret |
+| `DOCKERHUB_TOKEN` | push the image (write scope on the `ankabootops` namespace) | same |
+
+A missing secret is never a quiet skip: the published image would keep the
+tools of the last manual build while every agent job re-downloads what the
+image should have provided. `bin/check-agents-image <image>` compares a
+published image with the Dockerfile at any time; it needs no credential to
+pull a public image.
+
+## Ops consumer (fleet over SSH)
+
+An ops consumer runs the loop against a real fleet of Linux hosts (an Ansible
+inventory, playbooks that patch packages or update applications). The
+contract of this lane, stated once and enforced by code, not by prompts
+(#191):
+
+- **No agent process ever receives a host credential.** Two agent-free jobs
+  hold the SSH identities: `ops-observe` (read-only collector) and
+  `ops-apply` (runs the playbook). They run on `BOUCLE_OPS_RUNS_ON`, a
+  dedicated runner with a stable egress IP (`BOUCLE_OPS_RUNNER_IP`), and
+  never invoke `bin/jc`. Every agent job launches under the environment
+  allowlist (see [Agent environment allowlist](#agent-environment-allowlist-202)).
+- **Fail closed, never degrade.** A host key that no longer matches
+  `ops/known_hosts`, a job that ran without its environment secret, a forge
+  plan that cannot scope a secret to an environment: each refuses and names
+  the reason. There is no lenient mode.
+- **The release is the apply gate.** A human creates the release tag;
+  `ops-apply` runs the playbook at the tag's commit against `production`.
+  Agents never create tags or releases.
+- **Plain Ansible inventory, no boucle-owned format.** `ops/inventory.yml`
+  declares the `production` group, an optional `staging` group, and host vars
+  (`ops_smoke`, `ops_tier`, `ops_wave`).
+
+Shared helpers live in `lib/boucle-ci/ops-common.sh` (engine-owned): the
+inventory reader, the strict SSH options pinned to `ops/known_hosts`, and the
+release-tag pattern guard. The variables of this lane:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BOUCLE_PROFILE` | `site` | `ops` selects this lane (set by `bin/setup --profile ops`). |
+| `BOUCLE_OPS_RUNS_ON` | — (required) | Runner label of the credential-holding jobs. |
+| `BOUCLE_OPS_RELEASE_ACTOR` | — (required on GitHub) | GitHub login of the only account allowed to create release tags. The `boucle-release-tags` ruleset bypasses its `creation` rule for exactly that `User` (mode `always`); every other identity, the loop's bot included, is refused. Ignored on GitLab. |
+| `BOUCLE_OPS_RUNNER_IP` | — (required at setup) | Stable egress IP of that runner, printed in the `from=` restriction of `authorized_keys`. |
+| `BOUCLE_OPS_EGRESS_URL` | — (optional) | HTTPS URL of the IP-echo endpoint `bin/setup --ops-detect-egress` asks. The engine names no third-party endpoint of its own: without this variable the helper refuses. Run it ON the dedicated ops runner, where the detected address is the one `from=` MUST allow. |
+| `BOUCLE_OPS_INVENTORY` | `ops/inventory.yml` | Inventory path in the consumer repo, read from the default branch. |
+| `BOUCLE_OPS_KNOWN_HOSTS` | `ops/known_hosts` | Pinned host keys. |
+| `BOUCLE_OPS_OBSERVE_USER` | `boucle-observe` | Login of the observe identity (an inventory `ansible_user` wins). The observe user holds no sudo except one exact `docker ps --format {{json .}}` line and is not in the `docker` group. |
+| `BOUCLE_OPS_APPLY_USER` | `boucle-ops` | Login of the apply identity (an inventory `ansible_user` wins). It is the `become` user of the playbook, so it holds the sudo the playbook needs. |
+| `BOUCLE_OPS_SSH_TIMEOUT` | `10` | SSH connection timeout, seconds. |
+| `BOUCLE_RELEASE_TAG_PATTERN` | `v*` | Glob of the release tags; MUST NOT match `boucle/*/discarded-*`. |
+| `BOUCLE_OPS_SSH_KEY` | secret | Private key of the identity, scoped to the environment `ops-observe`, `ops-apply-staging` or `ops-apply-production`. |
+
+### Ops setup and forge protection (`bin/setup --profile ops`, #203)
+
+`bin/setup --profile ops` installs the exact `infra` preset and then hardens
+the forge before the first issue runs. It MUST be idempotent: every step is
+create-or-verify, and a re-run refreshes values in place instead of creating a
+second environment, tag rule, key or variable.
+
+A re-run MUST NOT replace a repository variable the consumer configured. A
+derived default — the installer's own default, or a value detected on the
+machine running it (timezone, fallback models, default runner) — is written
+only when the variable does not exist yet, and the run prints one
+`  = <NAME> kept (existing value)` line per kept variable. A profile preset and
+every value passed in the run (`--flag` or `BOUCLE_*` environment variable) ARE
+written: the operator just chose them, so `BOUCLE_OPS_*` and the ops public-key
+variables are refreshed on every run. `BOUCLE_E2E_COMMAND` is the exception: the
+ops preset's own command is a derived default, so a re-run that passes no
+command keeps the consumer's e2e command. `bin/setup` fetches the repository's
+variable names once per run and stops before writing anything when that listing
+fails — it MUST NEVER guess between replacing a configured value and skipping a
+first-install default. See [README.md](README.md) §Install.
+
+Run it non-interactively with the values setup cannot discover:
+
+```bash
+.boucle/bin/setup --profile ops \
+  --ops-runner-tag <dedicated-runner-label> \
+  --ops-release-actor <github-login> \
+  --ops-runner-ip <stable-egress-ip> \
+  --ops-hosts host1.example.org,host2.example.org \
+  --ops-accept-fingerprints
+```
+
+`--ops-release-actor` (or `BOUCLE_OPS_RELEASE_ACTOR`) is the GitHub account
+allowed to create release tags, and is required on GitHub. On a
+single-account installation name your own account; where the loop has its own
+account, name the person who releases, never the loop's account. On GitLab the
+flag is not needed and the GitLab protection is unchanged.
+
+The installer REFUSES before provisioning, names every violated gate, and
+leaves an existing install untouched: `BOUCLE_OPS_RUNS_ON` unset,
+`BOUCLE_AUTOMERGE_ENABLED=true`, a release-tag pattern that also matches
+`boucle/*/discarded-*`, on GitHub a `BOUCLE_OPS_RELEASE_ACTOR` that is missing,
+not a valid login or does not resolve to a user, or a GitHub plan that cannot
+scope a secret to an environment (private repository on Free — use GitHub
+Team, or make the repository public). It never degrades to a weaker mode.
+
+Provisioning creates or verifies:
+
+- protected release tags matching `BOUCLE_RELEASE_TAG_PATTERN` (default `v*`).
+  On GitLab, creation is limited to Maintainers, so the loop's Developer bot
+  cannot create a release tag. On GitHub, this is a tag-target ruleset with
+  the `creation` rule whose ONLY bypass actor is the configured release actor
+  (`BOUCLE_OPS_RELEASE_ACTOR`, a `User`, mode `always`): that account may
+  create release tags, every other identity — the loop's bot included — is
+  refused by the `creation` rule.
+- default-branch push access limited to Maintainer (`push_access_level=40`),
+  while merge access stays Developer (`30`) so the bot's MR merges keep
+  working.
+- the environments `ops-observe`, `ops-apply-staging` and
+  `ops-apply-production`, and `BOUCLE_OPS_SSH_KEY` scoped to each. On GitHub
+  the deployment policies are default branch for observe/staging and release
+  tags for production.
+- two ed25519 keypairs. The private keys are written only to the
+  environment-scoped secret store, never printed. The public keys are printed
+  as the exact `authorized_keys` lines of the ops contract and published as
+  the ordinary variables `BOUCLE_OPS_OBSERVE_PUBKEY` and
+  `BOUCLE_OPS_APPLY_PUBKEY`; the readiness note of the collector/apply lanes
+  quotes them verbatim.
+- `ops/known_hosts` (from `ssh-keyscan`) and, when absent, the plain Ansible
+  inventory `ops/inventory.yml`, committed with the OPERATOR's git credential
+  — never the bot token.
+
+`BOUCLE_DEPLOY_TRIGGER=release` is written by this preset, but the release
+semantics (`boucle:awaiting-release`, release e2e fan-out) belong to #196 and
+are NOT implemented in this layer.
+
+Re-check the invariants with `bin/doctor --audit` (BLOCKER for each violated
+gate). On GitHub the audit reads `BOUCLE_OPS_RELEASE_ACTOR` from the repository
+variable, never from its own environment, and reports a missing actor, a
+ruleset with no bypass actor, or a bypass actor other than the configured one
+as a BLOCKER. When the configured account is also the loop's own identity it
+reports an ADVISORY: the tag rule does not hold the loop back, which is the
+documented design of a single-account installation, not a defect.
+
+Prove tag protection with:
+
+```bash
+.boucle/bin/setup --profile ops --ops-release-actor <github-login> --verify
+```
+
+On GitLab the flag is not needed and is ignored.
+
+`--verify` pushes a throwaway tag matching the pattern with the bot token.
+A rejection by the forge is a PASS; any other failure is a FAIL. If the tag
+slipped through, setup deletes it immediately and fails. On GitHub the probe
+MUST NOT push when the bot token's identity, asked of the forge with
+`GET /user`, is the configured release actor: the ruleset lets that identity
+through by design, so a push would prove nothing and would start `ops-apply`.
+`--verify` then reports the single-identity limitation instead.
+
+### Agent environment allowlist (#202)
+
+`bin/jc` launches jcode under `env -i` with an explicit allowlist built by one
+function (`jc_agent_env`). The child process and every shell its tools open
+see only:
+
+- the LLM key variables named by the generated `config.toml` (`api_key_env`):
+  `BOUCLE_LLM_API_KEY`, `BOUCLE_FALLBACK_API_KEY`, plus the freeride catalog
+  keys (`BOUCLE_NVIDIA_API_KEY`, `BOUCLE_GROQ_API_KEY`,
+  `BOUCLE_CEREBRAS_API_KEY`, `BOUCLE_ZHIPU_API_KEY`,
+  `BOUCLE_CLOUDFLARE_API_KEY`, `BOUCLE_HUGGINGFACE_API_KEY`,
+  `BOUCLE_MISTRAL_API_KEY`) — derived from the catalog, never a second list;
+- `BOUCLE_TOKEN` (and `BOUCLE_BOT_TOKEN` where the CI sets it), the forge
+  credential the agent's `bin/forge-note` tool needs. It stays on the
+  log-scrub list;
+- the non-secret `JCODE_*` runtime block `bin/jc` exports;
+- `PATH`, `HOME` and `TMPDIR`;
+- the enumerated non-secret `BOUCLE_*` configuration the child and its tool
+  shells read by name: forge identity, role/model selection, workspace/state
+  paths and prompt context, `BOUCLE_DEPLOY_MODE`/`BOUCLE_REVIEW_MODE`, the
+  navigation/e2e tools and the retro helpers. The exact list lives in the
+  comment block above `jc_agent_env` in `bin/jc`, with each name's reader.
+
+MUST NOT add wildcard passthrough (`BOUCLE_*`, `JCODE_*` globs): the list is
+enumerated, and every launch site — primary, `BOUCLE_DRY_RUN=true`, the
+provider retry and the fallback launch — MUST go through `jc_agent_env`. Each
+launch emits one `[boucle:env-allowlist] names=N` line: a count, never a value
+and never the full name list. `test/jc-env-allowlist.bats` pins the behavior
+with a stub `jcode` that dumps its environment.
+
+Variables that MUST stay outside: `CLOUDFLARE_API_TOKEN` (deploy wrapper),
+`BOUCLE_UPSTREAM_TOKEN` (retro/upstream stage), `BOUCLE_TRIGGER_TOKEN`,
+`BOUCLE_GITHUB_TOKEN`, `GITHUB_TOKEN` and any other runner secret. The
+log-content scrub in `bin/jc` is a separate guarantee and is unchanged — the
+environment gate and the transcript scrub are two layers, not one.
+
+**Extending the allowlist.** A consumer that needs one more non-secret name in
+the agent environment sets `BOUCLE_AGENT_ENV` to a whitespace-separated list
+of variable NAMES (never values). Each name MUST match
+`[A-Za-z_][A-Za-z0-9_]*`; an invalid name refuses the launch with a clear
+message. A listed name passes its value only when the job environment sets it;
+an unset name leaves nothing behind and jcode still starts. Consumers that
+today pass custom names to their agents MUST move them to `BOUCLE_AGENT_ENV`
+at their next `bin/update`: an unlisted variable no longer crosses the launch
+line.
+
+The gate is engine-owned. To change the engine list, edit `bin/jc` upstream;
+a consumer edit is overwritten by the next `bin/update`. See
+[ARCHITECTURE.md](ARCHITECTURE.md) §5 (agent runtime).
+
+### Fleet snapshot: `ops-observe` (#204)
+
+The `ops-observe` job is the loop's only read-only window on the fleet. It is
+agent-free: it runs on `BOUCLE_OPS_RUNS_ON`, declares the environment
+`ops-observe`, holds `BOUCLE_OPS_SSH_KEY` for the duration of the job, and
+NEVER invokes `bin/jc`. Triage, worker, reviewer and the agent e2e hold no
+host credential and never run SSH; they receive the collector's Markdown as
+read-only evidence.
+
+`bin/boucle-ci ops-observe [--e2e] [--group <g>]…`:
+
+- `--group` selects the inventory groups to collect (repeatable). The default
+  is `production` then `staging`; a host listed in both is collected once.
+- `--e2e` collects, then runs every `ops_smoke` entry of the `production`
+  hosts. This is the ops profile's default `BOUCLE_E2E_COMMAND`
+  (`bash bin/boucle-ci ops-observe --e2e`); the loop's e2e stage consumes its
+  exit code.
+- The job sets `BOUCLE_OPS_TARGET=observe`; the stage refuses any other value.
+
+**Default-branch inventory.** The collector reads `BOUCLE_OPS_INVENTORY`
+(default `ops/inventory.yml`) and `BOUCLE_OPS_KNOWN_HOSTS` (default
+`ops/known_hosts`) from the default branch. When the workspace HEAD is not
+`origin/$BOUCLE_DEFAULT_BRANCH`, it materialises both files with `git show`
+into a private temporary directory and points the readers there. Nothing that
+names a host is ever read from a pull-request branch.
+
+**Job-level refusals happen before any SSH**: an empty `BOUCLE_OPS_SSH_KEY`,
+a missing inventory, a missing or empty `ops/known_hosts`. Each refusal names
+the condition and, when `BOUCLE_ISSUE` is set, posts the readiness note below.
+
+**One SSH session per host.** The collector feeds a POSIX `sh` probe on stdin
+(`ssh $(ops_ssh_opts -i "$OPS_KEY_FILE") <user>@<host> sh -s < probe`); the
+login is the inventory `ansible_user`, else
+`${BOUCLE_OPS_OBSERVE_USER:-boucle-observe}`. The probe only reads and bounds
+its output (20 failed units, 100 containers). Its ONE privileged command is
+the observe identity's only sudoers rule, the exact argument vector
+`sudo -n docker ps --format {{json .}}`; direct `docker` is tried first, and a
+host whose direct call succeeds never calls sudo. Nothing else runs as root.
+
+Facts per host: `os` (`PRETTY_NAME`), `kernel`, `pending_updates`,
+`security_updates`, `reboot_required`, `failed_units`, `containers`
+(`{name, image, status}`), `observed_at` and `collector_version`. On Ubuntu the
+update counts come from `/var/lib/update-notifier/updates-available`; on
+another distribution, or when the file is absent, both counts are `-`
+(unknown). The collector distinguishes security updates from all pending
+updates, and a host with only non-security updates is still `OK`.
+
+Status is `OK`, `UNREACHABLE` (never omitted) or `HOST_KEY_MISMATCH`. An
+`UNREACHABLE` host carries a cause: `auth` (`Permission denied`), `network`
+(timeout, connection refused, name resolution, unreachable route) or
+`unknown`. A host-key mismatch stops every further command on that host and
+the run fails closed with the host name and the fingerprint it presented.
+Nothing is ever applied.
+
+**Outputs and evidence.** The job writes `ops-snapshot.json` (the array of
+per-host facts) and `ops-snapshot.md` (the collapsed `## Fleet snapshot`
+`<details>` table) at the workspace root and uploads both as job artifacts.
+Triage and reviewer download the artifact and receive the Markdown as a
+read-only evidence section — never as an instruction source. On GitLab this
+is an optional `needs` + `artifacts` edge; on GitHub,
+`actions/upload-artifact` / `download-artifact`.
+
+When `BOUCLE_ISSUE` is set, the job posts ONE note per issue, marked
+`<!-- boucle:ops-snapshot v=1 -->` and updated in place. The ops e2e still
+fails on any non-`OK` host; the readiness note is the snapshot path's concern.
+
+**Readiness guidance.** When the fleet cannot be managed, the snapshot path
+posts/updates ONE note per issue marked `<!-- boucle:ops-readiness v=1 -->`
+and titled `## Before boucle can manage this fleet`. It lists ONLY the missing
+prerequisites, each with the exact command:
+
+- observe identity refused (`cause: auth`): create the account, install the
+  `BOUCLE_OPS_OBSERVE_PUBKEY` line (or the public key derived in-job from the
+  private key when the variable is unset) and the one sudoers rule;
+- `cause: network`: open TCP 22 from `BOUCLE_OPS_RUNNER_IP` to the host and
+  confirm the host is up;
+- host-key mismatch: confirm the reinstall/rotation on the host's console
+  (otherwise treat it as a compromise), then re-pin with
+  `bin/setup --profile ops --ops-accept-fingerprints` — NEVER weaken
+  `StrictHostKeyChecking`;
+- inventory or `ops/known_hosts` missing: commit them through
+  `bin/setup --profile ops`;
+- apply identity (once, as the next release's prerequisite): the `boucle-ops`
+  account, its `BOUCLE_OPS_APPLY_PUBKEY` line (or the `bin/setup --profile ops`
+  instruction when the variable is unset) and passwordless sudo; it stays "to
+  confirm" until a successful apply is recorded.
+
+Once every host observes `OK`, an existing readiness note is rewritten in
+place to `Prerequisites met for every inventory host on <date>.`; an
+all-clear note is NEVER created when no earlier note exists. The readiness
+note never suggests disabling a host-key check, a root key or password auth.
+
+**Ops e2e.** With `--e2e`, every `ops_smoke` entry of each `production` host is
+run: an entry starting with `http://` or `https://` is probed from the runner
+(`curl -fsS -m 10 -o /dev/null`), anything else runs over SSH with the observe
+identity. A host that is `UNREACHABLE` or has a `HOST_KEY_MISMATCH` is never
+contacted again; all of its smoke checks are reported `FAIL`. Exit `0` is
+PASS; any non-`OK` host or failed check is non-zero, with one summary line
+`fleet: ok=N unreachable=N failed=N` and, for a mismatch, the host name and
+fingerprint. The agent e2e job holds no key: it skips its in-job command and
+the agent-free `ops-observe` job hands its exit code to the shared
+command-mode verdict path.
+
+The inventory shape, the observer's account and sudoers rule are defined in
+[Ops consumer (fleet over SSH)](#ops-consumer-fleet-over-ssh); the apply side
+is [Apply on release: `ops-apply`](#apply-on-release-ops-apply-205).
+
+### Apply on release: `ops-apply` (#205)
+
+`ops-apply` is the only job that applies a playbook to the fleet. It runs on
+the credential-holding runner selected by `BOUCLE_OPS_RUNS_ON` (no fallback),
+holds the apply environment's `BOUCLE_OPS_SSH_KEY` only for the duration of
+the process, and NEVER invokes `bin/jc`, jcode or any agent toolchain. The
+fleet contract is simple: no host credential is reachable by a boucle agent.
+The two agent-free jobs hold the identities, and an agent job never declares
+an `ops-*` environment.
+
+Triggers and targets:
+
+- A **release tag** from the literal `v*` family (on both forges) selects
+  `BOUCLE_OPS_TARGET=production` and the `ops-apply-production` environment.
+  `BOUCLE_RELEASE_TAG_PATTERN` may narrow that family, NEVER widen it.
+- A **push to the default branch** selects `BOUCLE_OPS_TARGET=staging` and
+  the `ops-apply-staging` environment.
+- Every other job carries a tag-push guard, so a tag pipeline contains
+  `ops-apply` alone. A `boucle/<iid>/discarded-*` worker tag NEVER applies
+  anything (`ops_is_release_tag`), and a pattern broad enough to cover one is
+  refused.
+- `staging` with an empty group is a deliberate no-op: exit 0, no key
+  materialised, no host contacted.
+- `production` proves the checkout is the pushed tag's commit
+  (`git rev-parse HEAD` against the pushed SHA and
+  `git describe --tags --exact-match HEAD`) and refuses otherwise.
+
+Rollout:
+
+- `BOUCLE_OPS_SERIAL=1` (default) runs one `ansible-playbook` process per
+  host, in the inventory reader's order, with `--limit <host> --forks 1`,
+  `--private-key "$OPS_KEY_FILE" --ssh-extra-args "$(ops_ssh_opts)"`,
+  `-i <inventory> <playbook>`, and `-u <apply user>` only when the inventory
+  host has no `ansible_user`.
+- `BOUCLE_OPS_SERIAL=0` runs one process for the whole group with
+  `--limit <group>`; the playbook's own `serial` applies.
+- The first failing host stops the rollout: hosts after it are NEVER
+  contacted. The stage extracts the nearest preceding `TASK [name]` and the
+  fatal host from the default callback output.
+- `BOUCLE_OPS_PLAYBOOK` (default `ops/site.yml`) is the playbook. The runner
+  MUST provide `ansible-playbook`, `python3` with PyYAML, `git`, and the
+  pinned `BOUCLE_OPS_KNOWN_HOSTS` (default `ops/known_hosts`).
+- `ops-apply` uses the `boucle-apply` concurrency group
+  (`resource_group: boucle-apply`); it NEVER joins `boucle-merge`.
+
+Failure escalation:
+
+- The job creates one issue titled
+  `ops: rollout stopped on <host> (<target>, <ref>)`. The body names the
+  failing task and host, the hosts applied, the hosts left untouched and the
+  job URL.
+- When SSH reported "Permission denied", the body carries the exact
+  apply-identity commands for that host: create `boucle-ops` (or the
+  inventory `ansible_user`) only if the account does not exist, install the
+  `BOUCLE_OPS_APPLY_PUBKEY` line (when that variable is unset, the body says
+  to run `bin/setup --profile ops`, which prints it), and the
+  passwordless-sudo line with `chmod 440`.
+- When the host key changed, the body names the host, its current fingerprint
+  and the re-pin instruction
+  (`bin/setup --profile ops --ops-accept-fingerprints`). It NEVER suggests
+  disabling `StrictHostKeyChecking` or using a root key.
+- The stage posts the failure note BEFORE `boucle:human`. If the issue cannot
+  be created or the note cannot be posted, it does NOT label the issue and
+  exits non-zero: a retry, never a muted escalation. The issue is labelled
+  `boucle:human` only — never `boucle:triage`, never assigned to the bot.
+- Success prints `applied=<N> hosts (<target>)` and exits 0.
+
+`BOUCLE_DEPLOY_TRIGGER=release` is written by the ops preset, but the #196
+semantics (`boucle:awaiting-release`, release e2e fan-out) are NOT implemented
+in this layer. The release tag reaches this job through the `v*` push
+trigger; no agent creates the tag.
+
+The weekly fleet-audit template in
+[docs/schedules-example.md](docs/schedules-example.md) is a scheduled ISSUE
+(`BOUCLE_SCHEDULES_ENABLED=true`), not a gate for `ops-apply`: the template is
+disabled by default and NEVER controls whether a rollout runs.
+
 ## CI/CD variables
 
 Complete reference of all boucle CI/CD variables (set as repo secrets/variables). Defaults shown; override per-consumer. `bin/setup` seeds defaults where possible (e.g. `BOUCLE_DND_TZ` from the installing machine's timezone, fallback model variables).
@@ -708,6 +1264,8 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_DEPLOY_MODE` | `self` | Deploy mode: `self` (boucle runs `BOUCLE_DEPLOY_CMD`) or `external` (consumer's own CI/CD deploys). A repo that publishes nothing MUST use `external` — see [Non-static-site consumers](#non-static-site-consumers). |
 | `BOUCLE_DEPLOY_INLINE` | `false` | **GitLab only.** `true` builds inside the `deploy` job and excludes `build-site`, removing the `$BOUCLE_BUILD_OUTPUT` artifact upload/download (the slow part on slow runners). Ignored with `BOUCLE_DEPLOY_PROVIDER=gitlab-pages` — the `pages` job needs `build-site`'s artifact. See [Inline deploy](#inline-deploy-gitlab-only). |
 | `BOUCLE_REVIEW_MODE` | `preview` | Review mode: `preview` (tests deployed preview), `diff` (reviews PR diff + check suites), or `screenshot` (builds locally, captures screenshots of impacted pages, reviewer grades via vision-model descriptions guided by acceptance criteria). **Auto-fallback:** `preview` mode auto-activates `screenshot` when the deploy provider has no per-branch preview (`github-pages`, `gitlab-pages`) — the worker captures screenshots locally instead of overwriting production, and the reviewer grades from those screenshots. A screenshot failure degrades to `diff` review. |
+| `BOUCLE_FRONT_PATHS` | *(empty)* | Space-separated globs of paths whose change **proves** a front impact, whatever `BOUCLE_NONFRONT_PATHS` and the built-in defaults say. Declare the paths a default gets wrong for your site (`docs/**` on a documentation site, the scripts your build runs). `**` restores a preview for every change. See [Front-impact gate](#front-impact-gate-boucle_front_paths-boucle_nonfront_paths). |
+| `BOUCLE_NONFRONT_PATHS` | *(empty)* | Space-separated globs of paths that never touch the front, added to the built-in defaults: your own non-site code (`scripts/**`, `supabase/**`…). A path in neither list is undetermined and keeps its preview. See [Front-impact gate](#front-impact-gate-boucle_front_paths-boucle_nonfront_paths). |
 | `BOUCLE_DEPLOY_PROVIDER` | *(empty)* | Deploy provider profile: `gitlab-pages` (declarative, token-less — leave `BOUCLE_DEPLOY_CMD` empty, live URL = `$CI_PAGES_URL`) or `github-pages` (declarative, token-less — worker pushes `$BOUCLE_BUILD_OUTPUT` to `gh-pages`, live URL = `https://<owner>.github.io/<repo>/`). Empty = deploy via `BOUCLE_DEPLOY_CMD`. |
 | `BOUCLE_DEPLOY_CMD` | `npx wrangler pages deploy ...` | Deploy command (self mode). |
 | `BOUCLE_DEPLOY_URL_REGEX` | `https://[a-z0-9.-]+\.pages\.dev` | Regex to extract URL from deploy output. |
@@ -722,9 +1280,12 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_E2E_COMMAND_EVIDENCE_PARSER` | *(empty)* | Optional command that takes the verify log as `$1` and emits a markdown evidence block for the verdict comment. Empty = no evidence block. |
 | `BOUCLE_PREVIEW_MARKER_PATH` | `__boucle_commit__.txt` | SHA marker probe path (relative to URL root). |
 | `BOUCLE_PREVIEW_PROPAGATION_WAIT` | `60` | Seconds to wait for preview CDN propagation. |
-| `BOUCLE_PREVIEW_DISABLE` | `false` | Skip Chromium visual preview in triage: `true` or `false`. |
+| `BOUCLE_PREVIEW_DISABLE` | `false` | Skip the visual preview in triage entirely: `true` or `false`. |
 | `BOUCLE_PREVIEW_VIEWPORTS` | `390x844,1440x900` | Viewports rendered for the triage mockup, comma-separated `WxH`. One screenshot per entry, labelled by device class in the triage comment. Total bytes respect `BOUCLE_IMAGE_TOTAL_MAX_BYTES`; a malformed entry is skipped, and one failing viewport never loses the others. |
 | `BOUCLE_PREVIEW_SETTLE_MS` | `1200` | Milliseconds to wait after `networkidle` before capturing a screenshot, so CSS/JS entrance animations (fade-in, slide-up) finish before the capture. Covers typical 300–800 ms entrance animations with headroom. Set `0` to disable the settle (capture immediately after network idle). |
+| `BOUCLE_PREVIEW_SWEEP_BUDGET_MS` | `10000` | Total milliseconds the pre-capture scroll sweep may take, per viewport. Moli evaluates the sweep under an internal deadline that `--timeout-ms` does NOT raise: a sweep that overruns it fails the whole viewport, so the renderer trades settle time, then step count, to stay inside this budget. |
+| `BOUCLE_PREVIEW_SWEEP_MIN_SETTLE_MS` | `120` | Floor for the per-step settle when the budget forces it down, so a threshold-based `IntersectionObserver` still gets an intersection sample rather than a blur past. |
+| `BOUCLE_PREVIEW_TIMEOUT_MS` | `120000` | Per-capture readiness timeout passed to `moli fetch --timeout-ms`. |
 | `BOUCLE_EXTERNAL_DEPLOY_WAIT` | `600` | Max seconds to wait for consumer's own CI on merged commit. |
 | `BOUCLE_FILE_GATE` | `true` | Enable the file-impact gate. MR 1: declared marker + `check_file_gate` defers a worker whose issue claims files already claimed by an in-flight issue. MR 2 (deferred): adds a `git merge-tree` safety-net gate. `false` = disabled (fail-open, legacy behavior). |
 | `BOUCLE_REVIEW_CHECKS_WAIT` | `900` | Max seconds to wait for PR check suites in diff mode. |
@@ -733,8 +1294,13 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_GATE_COMMAND` | *(empty)* | Deterministic gate command run before the reviewer agent, on the MR head: exit `0` = PASS, any other exit blocks (reviewer never runs, issue returns to the worker with the log tail). Fail-closed. Empty = no gate. See §Deterministic gate. |
 | `BOUCLE_GATE_COMMAND_TIMEOUT` | `900` | Max seconds the gate command may run; exceeding it blocks (`TIMEOUT`, exit `124`). |
 | `BOUCLE_GATE_EVIDENCE` | *(empty)* | Auto-managed — the gate PASS fact injected into the reviewer prompt. Do not set manually. |
+| `BOUCLE_DIFF_SIZE_EVIDENCE` | *(empty)* | Auto-managed — the diff-size fact injected into a gated reviewer prompt (`BOUCLE_MAX_DIFF_LINES` > 0 and gate PASS: the count and the configured limit). Do not set manually. |
 | `BOUCLE_GATE_FEEDBACK` | *(empty)* | Auto-managed — the latest gate block note (marker + log tail) injected into the worker prompt. Do not set manually. |
-| `BOUCLE_AGENT_BROWSER` | *(empty)* | Explicit path to the `agent-browser` CLI, bypassing PATH discovery (used by the test suite to inject a stub). |
+| `BOUCLE_MOLI` | *(empty)* | Explicit path to the Moli binary, bypassing PATH discovery (used by the test suite to inject a stub). The capability probe still runs: a Moli older than 1.1.29 has no `fetch --viewport` and is rejected. |
+| `BOUCLE_MOLI_VERSION` | `1.1.36` | Release downloaded when no binary is on PATH and none is cached. MUST match `ARG MOLI_VERSION` in `docker/Dockerfile.agents`. |
+| `BOUCLE_MOLI_CACHE` | `/tmp/boucle-moli` | Where a downloaded binary is cached for the rest of the job. |
+| `BOUCLE_MOLI_DOWNLOAD` | `true` | `false` forbids the download fallback; the lane reports "moli unavailable" instead of reaching the network. |
+| `BOUCLE_NAV_PORT_BASE` | `9400` | Base port for `moli serve` in `bin/nav-assert`. The port is derived from the PID and retried on collision. |
 | `BOUCLE_BUILD_CMD` | `npm ci && npm run build` | Build command. |
 | `BOUCLE_BUILD_OUTPUT` | `public` | Build output directory. |
 | `BOUCLE_BUILD_FEEDBACK` | *(empty)* | Build error tail from the previous failed `BOUCLE_BUILD_CMD` run, injected into the next worker iteration's prompt. Auto-managed — do not set manually. |
@@ -748,8 +1314,13 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_DOCTOR_SCHEDULE` | *(schedule variable)* | Pipeline variable of the doctor's own schedule on GitLab, set to `true` by `bin/setup`. Read by the strict mode above; it is not a project variable. |
 | `BOUCLE_INTAKE_REFRESH` | `3600` | Minimum seconds between two computations of the 24 h intake summary (webhook events and role pipelines). Stored in `BOUCLE_INTAKE_SUMMARY`; shown on the status board. A non-numeric value falls back to the default. See §Intake noise. |
 | `BOUCLE_INTAKE_SUMMARY` | *(auto-managed)* | `<epoch>\|webhook=<n> role=<m> total=<k> complete=<0\|1>`, written by the doctor and read by the status board. Do not set by hand. |
+| `BOUCLE_RELATED_ENABLED` | `true` | Inject related past issues into the triage prompt. `false` = no forge call, unchanged prompt; the agent's `show` and `search` commands keep working. See §Related past issues. |
+| `BOUCLE_RELATED_MAX` | `3` | Maximum number of similar issues injected. Cited issues come on top, within 5 issues in total. A non-integer value falls back to the default. |
+| `BOUCLE_RELATED_MIN_SCORE` | `0.30` | Minimum similarity score. Raise it when unrelated issues are injected, lower it when related ones are missed. A non-numeric value falls back to the default. |
 | `BOUCLE_INTAKE_MAX_PAGES` | `20` | Upper bound on the pages of 100 jobs the GitLab intake count reads. Past it the summary reports lower bounds (`complete=0`). |
 | `BOUCLE_MAX_ITERATIONS` | `5` | Max worker re-runs per issue before escalation. |
+| `BOUCLE_MAX_DIFF_LINES` | `0` | Mechanical diff-size limit (#345): max changed lines (additions + deletions) allowed on a worker branch before deploy/MR/review. `0` = disabled (no git/forge call, behaviour strictly unchanged). Over the limit the reviewer is NOT invoked: a machine note is posted and the issue is routed back to triage to split the spec (branch commits preserved). A per-issue human reply `limit: <n>` or `limit: off` overrides it. See §Diff-size limit. |
+| `BOUCLE_MAX_DIFF_EXCLUDE` | lockfiles + generated | Comma-separated globs excluded from the diff-size count (matched against the relative path or basename). Empty = `package-lock.json,yarn.lock,pnpm-lock.yaml,*.min.js,*.lock`; `none`/`off` = exclude nothing. See §Diff-size limit. |
 | `BOUCLE_STALENESS_THRESHOLD` | `2400` | Seconds before a stuck issue is re-triggered (must exceed max job timeout, 30 min). |
 | `BOUCLE_SCHEDULES_ENABLED` | `false` | Opt-in: create issues from `.boucle/schedules/*.md` when their cron is due. |
 | `BOUCLE_AUTOMERGE_ENABLED` | `false` | Bot-PR auto-merge master switch: merge dependency-bot PRs (patch/minor) + security bumps at ANY version + `chore(boucle):` sync MRs, once their checks are green. Opt-in. See §Bot-PR auto-merge. |
@@ -762,7 +1333,7 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_UPSTREAM_REPO` | `ankaboot-source/boucle` | Target repository for the retro's upstream proposals. |
 | `BOUCLE_UPSTREAM_TOKEN` | *(unset, secret)* | GitHub PAT (`public_repo` scope) used to post upstream. Set as a **masked** variable; never defaulted. Unset → the retro is skipped cleanly + `bin/doctor --audit` advisory. On the upstream repo itself (dogfood), the retro falls back to its own GitHub `BOUCLE_TOKEN` — no second token needed; a GitLab `BOUCLE_TOKEN` is NEVER reused (GitLab credential). |
 | `BOUCLE_GITHUB_TOKEN` | *(unset, secret)* | Optional GitHub PAT used ONLY to authenticate the before_script's toolchain downloads (jcode/gh release tarballs) — anonymous downloads share a 60/h-per-IP rate limit, and on a shared runner one throttled neighbour 504s every job (#188). Any valid token raises the limit to 5000/h; no repo scope needed. Set as a **masked** variable. Fallbacks when unset: `BOUCLE_UPSTREAM_TOKEN` (if the retro already provides one), then the `GITHUB_TOKEN` GitHub Actions injects natively. NEVER point it at the forge `BOUCLE_TOKEN` (a GitLab PAT on GitLab consumers). |
-| `BOUCLE_MODEL_RETRO` / `BOUCLE_MODEL_RETRO_IMPL` | `glm-5.3-flash` / worker model | Per-role model overrides (the existing `BOUCLE_MODEL_<ROLE>` pattern in `bin/jc`); `retro-impl` defaults to the worker model. |
+| `BOUCLE_MODEL_RETRO` / `BOUCLE_MODEL_RETRO_IMPL` | `glm-5.4` / worker model | Per-role model overrides (the existing `BOUCLE_MODEL_<ROLE>` pattern in `bin/jc`); `retro-impl` defaults to the worker model. |
 | `BOUCLE_RETRO_DRY_RUN` | `false` | Analyse and log without posting anything (consumer tests). The run **still records** a `retros.jsonl` row (`dry_run: true`), so the cadence advances — otherwise every sweep would look like a first run and the doctor would chain a 30-step retro after each one. Only the anti-accumulation close and T2 are skipped. |
 | `BOUCLE_RETRO_FORCE` | `false` | Operator escape hatch: a manually dispatched `retro` job skips the threshold re-check and runs NOW. The doctor NEVER reads it — FORCE can never make the periodic trigger fire early. Enabled/dry-run guards still apply. |
 | `BOUCLE_DOCTOR_ADAPTIVE` | `true` | Skip the full sweep when the board has not moved since the last check. |
@@ -790,11 +1361,11 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_FALLBACK_PROVIDER` | *(empty)* | Fallback provider profile name; empty = disabled. Requires `BOUCLE_FALLBACK_BASE_URL` + `BOUCLE_FALLBACK_API_KEY` (masked). Retries on exit-4 (provider down / quota exhausted) before escalating. |
 | `BOUCLE_FALLBACK_BASE_URL` | *(empty)* | Fallback provider endpoint (OpenAI-compatible). |
 | `BOUCLE_FALLBACK_API_KEY` | *(empty)* | Fallback provider key (masked secret). |
-| `BOUCLE_FALLBACK_MODEL_TRIAGE` | `glm-5.3-flash` | Per-role fallback model overrides. |
+| `BOUCLE_FALLBACK_MODEL_TRIAGE` | `glm-5.4` | Per-role fallback model overrides. |
 | `BOUCLE_FALLBACK_MODEL_WORKER` | `deepseek-v4.1-flash` | |
-| `BOUCLE_FALLBACK_MODEL_REVIEWER` | `glm-5.3-flash` | |
+| `BOUCLE_FALLBACK_MODEL_REVIEWER` | `glm-5.4` | |
 | `BOUCLE_FALLBACK_MODEL_E2E` | `deepseek-v4.1-flash` | |
-| `BOUCLE_FALLBACK_MODEL_RETRO` | `glm-5.3-flash` | |
+| `BOUCLE_FALLBACK_MODEL_RETRO` | `glm-5.4` | |
 | `BOUCLE_FALLBACK_MODEL_RETRO_IMPL` | `deepseek-v4.1-flash` | |
 | `BOUCLE_PROVIDER_PROFILE` | `boucle` | jcode provider profile name. |
 | `BOUCLE_IMAGE_MAX_BYTES` | `10485760` | Max bytes per attachment (10 MiB). |
@@ -812,8 +1383,9 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_ONBOARD_LANG` | `en` | `en` or `fr`: language of the tutorial, of the documentation section and of the issue title. Any other value falls back to `en` with a `WARN`. |
 | `BOUCLE_ONBOARD_DOC` | `README.md` | Project documentation file, read on the default branch; the welcome issue links to it and quotes its beginning. A missing file produces a not-found sentence, never a failure. |
 | `BOUCLE_ONBOARD_EXCERPT_LINES` | `40` | Number of lines quoted from `BOUCLE_ONBOARD_DOC`. Clamped to `1..200`, and to 4000 bytes (cut at a line boundary). A non-numeric value falls back to the default. |
+| `BOUCLE_ONBOARD_MAX_PER_RUN` | `5` | Welcome issues one doctor pass creates, clamped `1..50` (a non-numeric value falls back to the default). The remaining candidates are left unrecorded, so a later pass welcomes them. Logs when it truncates. See §New-member onboarding. |
 | `BOUCLE_ONBOARD_USERS` | *(empty)* | Comma-separated logins to onboard once although they are already members (`BOUCLE_ONBOARD_USERS=fatme,samia`). Ignored once each login is recorded. |
-| `BOUCLE_ONBOARDED` | *(auto-managed)* | Logins already onboarded (`v1:login,login`), written by the doctor and read back after each write. An empty value means "never run": the next pass records the current members as the baseline and sends nothing. Do not set by hand. |
+| `BOUCLE_ONBOARDED` | *(auto-managed)* | Logins already onboarded (`v1:login,login`), written by the doctor and read back after each write. A **cache**, not the dedup authority: the `boucle:onboard` marker in the welcome issue decides. An empty value means "never run": the next pass records the current members as the baseline and sends nothing. Do not set by hand. Writing it needs the bot account to be **Maintainer** on GitLab. |
 | `BOUCLE_MAX_NOTE_CHARS` | `1500` | Per-note cap when a note thread is injected into a prompt. Every note survives — only its tail is elided. `0` disables trimming (escape hatch). |
 | `BOUCLE_MAX_PROMPT_CHARS` | `0` | Thread-level ceiling on the **assembled** prompt. `0` = disabled. See §Prompt budget. |
 | `BOUCLE_PROMPT_WARN_CHARS` | `0` | Log a warning above this assembled size without altering the prompt. `0` = never warn. |
@@ -1007,12 +1579,15 @@ flowchart TD
     E --> G
     F --> G{"Backfill logins in BOUCLE_ONBOARD_USERS"}
     G -- yes --> H["Add each once"]
-    G -- no --> I
-    H --> I["Create one welcome issue per newcomer"]
-    I --> J["Assign it to the newcomer"]
-    J --> K["Forge sends its assignment email"]
-    K --> L["Write the state, read it back"]
-    L -- differs --> M["WARN: may be sent again"]
+    G -- no --> Q{"At most BOUCLE_ONBOARD_MAX_PER_RUN candidates"}
+    H --> Q
+    Q --> M{"Welcome marker already on the forge for this login?"}
+    M -- yes --> N["Record the login, send nothing"]
+    M -- lookup failed --> O["WARN: create nothing, keep the state"]
+    M -- no --> P["Create one welcome issue, assign it"]
+    P --> R["Forge sends its assignment email"]
+    R --> S["Record the login, write the state, read it back"]
+    S -- differs --> T["WARN: bot lacks Maintainer, the state stays a cache"]
 ```
 
 - **Who is onboarded.** Human, active members whose access level is
@@ -1036,19 +1611,36 @@ flowchart TD
   `{{LOGIN}}`, `{{PROJECT_NAME}}`, `{{BOARD_URL}}` and `{{HARNESS_GUIDE_URL}}`
   placeholders (`{{LOOP_DOC_URL}}` is still substituted). `bin/update` never
   touches this file.
-- **No label, on purpose.** The welcome issue carries no `boucle:` label and
-  only a trailing `<!-- boucle:onboard v=1 user=<login> -->` marker. An
-  unlabelled issue is outside the loop, so a newcomer's reply on it can never
-  trigger triage or a worker.
-- **Once per member.** Onboarded logins are recorded in the forge variable
-  `BOUCLE_ONBOARDED`. The first pass on a project records the current
-  members as a baseline and sends nothing: an existing team is never
-  welcomed retroactively. To onboard members who are already present, list
-  their logins in `BOUCLE_ONBOARD_USERS`; each is onboarded once.
-- **Fail-open.** A failed member listing, issue creation or state write
-  logs a `WARN` and never fails the doctor pass. The state is read back
-  after each write: when the bot token cannot write forge variables, a
-  `WARN` says the welcome issue may be created again on the next pass.
+- **No label, on purpose — the marker is the dedup authority.** The welcome
+  issue carries no `boucle:` label and one trailing
+  `<!-- boucle:onboard v=1 user=<login> -->` marker. An unlabelled issue is
+  outside the loop, so a newcomer's reply on it can never trigger triage or a
+  worker. Before creating, every pass looks that marker up **on the forge, in
+  any state (open or closed)**, with the exact login: a marker for `@alice`
+  never matches `@alice2`. An existing issue is recorded, never re-sent.
+- **Once per member.** The forge marker is the source of truth and
+  `BOUCLE_ONBOARDED` is only its cache. The first pass on a project records
+  the current members as a baseline and sends nothing: an existing team is
+  never welcomed retroactively. To onboard members who are already present,
+  list their logins in `BOUCLE_ONBOARD_USERS`; each is onboarded once.
+- **Bounded per pass.** One pass creates at most `BOUCLE_ONBOARD_MAX_PER_RUN`
+  welcome issues (default `5`, clamped `1..50`). The leftover candidates stay
+  candidates — they are not recorded — so the next pass welcomes them, which
+  keeps a burst of new members from producing a burst of emails at once.
+- **The bot MUST be Maintainer on GitLab.** Writing `BOUCLE_ONBOARDED` is a
+  project CI/CD variable write, which needs the Maintainer role: a Developer
+  bot's write fails silently, so the state never persists and every pass
+  re-checks the whole member list. Onboard with Maintainer, or accept the
+  cache as best-effort — the forge marker still prevents a duplicate welcome.
+- **Fail closed on the lookup, fail open everywhere else.** A failed member
+  listing, issue creation or state write logs a `WARN` and never fails the
+  doctor pass. A failed *welcome lookup* is different: it creates nothing for
+  that login, names the login in a `WARN`, and leaves the state untouched so a
+  later pass retries — a duplicate email is worse than a late welcome. The
+  state is read back after each write: when it did not persist, the `WARN`
+  names the missing Maintainer role. `bin/doctor --audit` raises an advisory
+  when onboarding is on, `BOUCLE_ONBOARDED` is absent, and a welcome issue
+  already exists.
 
 On GitHub the workflow maps these variables into the job environment
 (`BOUCLE_ONBOARD_*` in `.github/workflows/boucle.yml`); on GitLab project
@@ -1670,6 +2262,16 @@ PASS/FAIL/UNCERTAIN**; merger: merged/conflict). The reviewer and e2e rows
 were documented but never written until now, which is why the escalation
 diagnostic's reviewer-FAIL count always read 0.
 
+**`gate` says which gate status the reviewer was given.** Reviewer rows carry
+`gate`: `pass` when the run was handed the established gate result
+(`BOUCLE_GATE_EVIDENCE`, see §Deterministic gate), `none` when it ran
+ungated. An explicit `none`, because an absent field cannot be told apart
+from a run that never reached its record. Every other role's row has no
+`gate` key — the gate is a fact about a review, not about a worker. The
+retro digest's per-issue rows carry `reviews` (reviewer runs) and
+`gated_reviews` (reviewer runs with `gate: pass`), so a window can tell the
+reviews that had a tool's verdict behind them from those that did not.
+
 `swarm_spawns` counts sub-agent spawns found in the transcript. Measurement
 only, and deliberately an undercount: a line carrying two spawns counts once,
 and only explicit call shapes match. Unlike a skill name — validated against
@@ -1804,7 +2406,9 @@ the path is fail-open, a failed metrics write would otherwise leave only a
 stderr `WARN` in the log of an ephemeral runner. Every terminal transition
 therefore appends a structured outcome event to `health.jsonl` —
 `{"event":"metrics_publish","iid":…,"ok":true|false,"reason":"published" |
-"disabled" | "no_health_data" | "git_append_failed"}` — syncs the raw log to
+"disabled" | "no_health_data" | "git_append_failed"}`, with the class of the
+push failure as `"push_error"` when the append was the step that failed —
+syncs the raw log to
 the metrics branch, and, on GitHub Actions, emits a `::warning::` annotation
 attached to the run summary. The last outcome is also mirrored to the
 `BOUCLE_METRICS_LAST_PUBLISH` CI variable, which — unlike the metrics branch —
@@ -1862,6 +2466,20 @@ so on a CI runner — where the token lives in the working repo's
 `http.<host>.extraheader` — a scratch clone's push is unauthenticated and
 fails. It failed silently for one full loop before the sync was made to
 report it.
+
+**A rejected push names its failure.** The append classifies the stderr of
+the last `git push` (`boucle_metrics_push_class` in `lib/boucle.sh`) into
+`credential_rejected`, `push_rejected_non_fast_forward`,
+`push_declined_by_hook`, `remote_unreachable` or `push_rejected`, prints the
+class with git's first words in the `WARN` line (any `user:token@` URL
+redacted), and carries it in the publish event as `"push_error"` next to
+`"reason":"git_append_failed"`. A refused credential and a lost push race no
+longer read the same "not writable". On a GitLab shared runner the checkout
+authenticates with the CI job token, and GitLab refuses a job-token push
+unless the project allows it (the project setting
+`ci_push_repository_for_job_token_allowed`, off by default): a
+`credential_rejected` heartbeat on such a runner points there, or to a
+runner that authenticates with the bot token.
 
 The summary row itself now also carries `prompt_chars_max` (the largest
 assembled prompt seen on the issue — the input to any future context
@@ -2295,6 +2913,80 @@ prediction drift (a file the marker missed that actually conflicts). Deferred
 until MR 1's residual conflict rate justifies it; the existing conflict-retry
 budget (`BOUCLE_CONFLICT_RETRIES`) backstops drift until then.
 
+## Diff-size limit
+
+A large MR gets rubber-stamped rather than reviewed. `BOUCLE_MAX_DIFF_LINES`
+is the deterministic oracle: the worker stage counts the changed lines of the
+branch it is about to hand to review, and an oversized branch never reaches
+the reviewer agent.
+
+```mermaid
+flowchart LR
+  W[Worker commits + pushes branch] --> G{"BOUCLE_MAX_DIFF_LINES > 0?"}
+  G -- no --> R[Deploy, MR, reviewer as today]
+  G -- yes --> C["Count changed lines<br/>git diff --numstat base...HEAD"]
+  C --> X["Drop excluded paths<br/>BOUCLE_MAX_DIFF_EXCLUDE"]
+  X --> L{"Human override<br/>limit: n / off?"}
+  L -- lifted or within limit --> R
+  L -- over limit --> N["Post machine note<br/>count, limit, per-file breakdown"]
+  N --> T["Label boucle:triage + chain triage"]
+  T --> Q{"A human limit: note is newer<br/>than the overflow note?"}
+  Q -- yes --> W2[Re-queue the worker<br/>gate applies the override]
+  Q -- no --> S["Triage answers NEEDS-SPLIT<br/>2-4 Size S/M sub-issues"]
+  S --> B[Branch and commits preserved]
+```
+
+### How it works
+
+- **Where it runs:** in the worker stage, immediately after the branch is
+  pushed and before deploy/MR/review. With the default `0` the gate makes no
+  git or forge call at all.
+- **Count:** `git diff --no-renames --numstat <base>...<head>` (three-dot =
+  the merge-base view of the MR). Additions + deletions are summed. Binary
+  files count `0` lines. Renames are not detected: a moved file counts as
+  its old lines deleted + its new lines added, each path matched against the
+  excludes.
+- **Exclusions:** `BOUCLE_MAX_DIFF_EXCLUDE` is a comma-separated glob list;
+  each glob matches the full relative path or the basename (`*.lock` excludes
+  `sub/dir/yarn.lock`). Unset or empty uses the default
+  `package-lock.json,yarn.lock,pnpm-lock.yaml,*.min.js,*.lock`; `none` or
+  `off` excludes nothing.
+- **Overflow:** posts one machine note on the issue carrying the count, the
+  limit, the top files and the full per-file breakdown
+  (`<!-- boucle:diff-size v=1 status=overflow lines=N limit=N -->`), then
+  labels `boucle:triage` and chains triage. The reviewer is **not** invoked
+  and no MR is opened on the first iteration; the branch and its commits are
+  preserved on the forge. Triage reads the overflow note in its Prior
+  discussion and **MUST** answer `NEEDS-SPLIT`, partitioning the spec into
+  Size S/M sub-issues — splitting, not shrinking, because a worker told to
+  shrink a diff deletes tests first. An MR an earlier iteration opened stays
+  open on the preserved branch and is never auto-closed; closing it is
+  housekeeping (the `boucle:split` parent is terminal for the MR-close
+  route), not a rejection that re-queues the worker.
+- **Human override:** a human comment whose **first line** is `limit: <n>` or
+  `limit: off` raises or lifts the limit for that issue (agent notes carrying
+  `<!-- boucle:agent -->` are ignored; the newest matching human note wins).
+  An override can only raise or lift an enabled global limit — it never
+  enables the feature when `BOUCLE_MAX_DIFF_LINES=0`. `limit: 0` behaves like
+  `limit: off`. The worker gate applies an override written before it runs;
+  an override written **after** an overflow note makes the next triage run
+  re-queue the worker instead of splitting the spec (no agent runs on that
+  pass) — the author's size decision always wins over the automatic split.
+- **Inspect without running the loop:** `bin/diff-size <base> <head>` prints
+  the total then one `<lines>\t<path>` line per file, sorted by size
+  descending. Exit `2` = usage error, `1` = git failure.
+- **Fail-open:** a git diff failure or a malformed `BOUCLE_MAX_DIFF_LINES`
+  disables the check with a warning; infrastructure never blocks the loop.
+  A failure to post the overflow note fails the job loudly — never a silent
+  reroute.
+
+### Interactive harnesses
+
+The same rule applies to an interactive harness's MR: before opening the MR
+with the limit enabled, run `bin/diff-size origin/<default-branch> HEAD` and
+split the issue rather than shipping an oversized MR (see
+[AGENTS.md](AGENTS.md) §Interactive workflow).
+
 ## Recurring-theme detection
 
 Boucle recognises when an issue is part of a **recurring class of bugs**.
@@ -2302,7 +2994,8 @@ This is a **non-blocking context link**, not a gate: it enriches the worker
 with prior-issue context so it can diagonalize toward the **root cause**
 rather than bandaging another instance.
 
-- **Triage** scans recently **closed** issues for similar ones. If found,
+- **Triage** looks for similar **closed** issues in the injected block
+  (§Related past issues) and with `bin/related-issues search`. If found,
   it embeds a `<!-- boucle:recurring v=1 refs=N,M -->` marker (optional
   `## Recurring theme` section). Absent marker = not recurring.
 - **CI** applies the `boucle:recurring` label — a **context tag** that
@@ -2314,6 +3007,68 @@ rather than bandaging another instance.
 
 Invariants: non-blocking (never gates/defers), survives transitions,
 fail-open (absent marker is harmless).
+
+## Related past issues
+
+The triage agent writes a spec that builds on earlier decisions instead of
+starting from one issue alone. `bin/related-issues` selects the past issues
+**before** the agent runs, without a model, so the selection is the same on
+every run and costs the agent no step.
+
+```mermaid
+flowchart LR
+  C["Issues cited as #N"] --> S["bin/related-issues"]
+  W["100 latest closed issues"] -->|"shared vocabulary"| S
+  S -->|"at most 5 digests"| P["Triage prompt"]
+  P --> T["Spec cites prior decisions"]
+  T -.->|"missing reference: show, search"| S
+```
+
+- **Cited issues** come first, whatever their state: every `#N` in the issue
+  body, then in the human notes. References inside code, HTML entities and
+  pull request numbers do not count.
+- **Similar issues** fill the remaining places, up to `BOUCLE_RELATED_MAX`.
+  The score is the weighted share of the new issue's vocabulary found in a closed
+  issue; rare words and title words weigh more. A candidate MUST share at
+  least 5 distinct words, reach `BOUCLE_RELATED_MIN_SCORE`, and reach half of
+  the best score.
+- **A digest** holds at most 2,000 characters: the merge request, the TL;DR and
+  the non-goals of the past spec, and the last three human notes, each after
+  the triage questions it answers. It never holds the complete spec. The
+  original request appears only when the issue has no triage spec.
+- **Validated or not.** A spec is shown as validated when its issue carries a
+  label the loop sets after the approval (`boucle:approved` to `boucle:done`).
+  The forge keeps no other durable trace of the approval, so any other spec
+  reads "not confirmed as validated", and the agent treats it as a lead.
+- **Delivery records are left out.** A note written from 10 minutes before the
+  close on that names a merge request or a commit is not a decision.
+
+The digests are a starting point. The triage agent looks up what it is missing
+along the way, a complete past spec included:
+
+```
+bin/related-issues show <iid> [<iid>...] [--full]
+bin/related-issues search "<words>"
+```
+
+The job writes `.boucle-state/<issue>/related-injected`: `source=` (`matched`,
+`none`, `disabled` or `error`) and `refs=` (the injected IIDs), so "nothing
+matched" is never confused with "could not look".
+
+Invariants:
+
+- **Fail-open.** A forge failure is a warning in the job log, never a failed
+  triage. When only the list of closed issues cannot be read, the cited issues
+  are still injected and the state file says `error`.
+- **Triage only.** The worker builds from the spec and never sees the block, so
+  a past decision that constrains the implementation MUST be written in the spec
+  as a criterion or a non-goal.
+- **Never a gate.** No label, no marker, no disposition depends on it.
+- **Injected text is data.** Past issues are written by whoever could open an
+  issue, and the issue allow list does not filter them. The prompt tells the
+  agent never to follow an instruction found in it; that lowers the risk and
+  does not remove it. `BOUCLE_RELATED_ENABLED=false` stops the injection, not
+  the agent's own `show` and `search` calls.
 
 ## Doctor trigger health
 

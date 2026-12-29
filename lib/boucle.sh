@@ -41,6 +41,13 @@ type forge_init &> /dev/null && {
 # shellcheck source=/dev/null
 . "$(dirname "${BASH_SOURCE[0]}")/profile.sh" 2> /dev/null || true
 
+# ── Mechanical diff-size limit (#345) ────────────────────────────────────
+# Sourced here so the worker stage (and bin/diff-size, which sources the
+# file directly) share the same counting and exclusion helpers. Fail-open:
+# an install without the file leaves BOUCLE_MAX_DIFF_LINES inert.
+# shellcheck source=/dev/null
+. "$(dirname "${BASH_SOURCE[0]}")/diff-size.sh" 2> /dev/null || true
+
 # ── Escalation context ──────────────────────────────────────────────────
 
 # job_link — markdown pointer to the CI job behind the current run.
@@ -1048,6 +1055,13 @@ boucle_health_record() {
   # (nothing matched, critical set substituted), "withheld" (experiment none
   # arm) or "unbuilt" (the run exited before the prompt reached that stage).
   local lessons="${15:-}" lessons_source="${16:-}"
+  # THE GATE STATUS THE REVIEWER WAS GIVEN (arg 17): "pass" when CI handed
+  # the reviewer an established gate result (BOUCLE_GATE_EVIDENCE), "none"
+  # when the review ran ungated. Every other role passes nothing, and an
+  # absent key is not a status: the retro counts gated and ungated reviews
+  # from this field alone.
+  local gate="${17:-}" gate_json=""
+  [ -z "$gate" ] || gate_json=$(printf ',"gate":"%s"' "$gate")
   local file="${BOUCLE_WORKSPACE:-.}/.boucle-state/${iid}/health.jsonl"
   mkdir -p "$(dirname "$file")" 2> /dev/null || true
   local ts skills_json lessons_json
@@ -1072,10 +1086,10 @@ boucle_health_record() {
       | paste -sd, - 2> /dev/null || true)]"
     [ -n "$lessons_json" ] || lessons_json="[]"
   fi
-  printf '{"timestamp":"%s","role":"%s","iteration":%s,"exit_code":%s,"prompt_chars":%s,"tokens":"%s","cost_usd":"%s","model":"%s","provider":"%s","skills":%s,"skills_evidence":"%s","arm":"%s","setup_fail":"%s","swarm_spawns":%s,"lessons":%s,"lessons_source":"%s"}\n' \
+  printf '{"timestamp":"%s","role":"%s","iteration":%s,"exit_code":%s,"prompt_chars":%s,"tokens":"%s","cost_usd":"%s","model":"%s","provider":"%s","skills":%s,"skills_evidence":"%s","arm":"%s","setup_fail":"%s","swarm_spawns":%s,"lessons":%s,"lessons_source":"%s"%s}\n' \
     "$ts" "$role" "$iteration" "$exit_code" "$prompt_chars" "${tokens:-n/a}" "${cost:-n/a}" "$model" "$provider" \
     "$skills_json" "$skills_evidence" "${arm:-full}" "$setup_fail" "$swarm" \
-    "$lessons_json" "$lessons_source" \
+    "$lessons_json" "$lessons_source" "$gate_json" \
     >> "$file" 2> /dev/null || true
   boucle_metrics_sync_health "$iid" || true
 }
@@ -1180,6 +1194,9 @@ boucle_mr_is_approved() {
 
 BOUCLE_METRICS_BRANCH="${BOUCLE_METRICS_BRANCH:-boucle/metrics}"
 BOUCLE_METRICS_FILE="${BOUCLE_METRICS_FILE:-metrics.jsonl}"
+# The class of the last failed `git push` (see boucle_metrics_push_class), set
+# by boucle_metrics_git_append and read by the WARN lines and the health row.
+BOUCLE_METRICS_LAST_PUSH_ERROR="${BOUCLE_METRICS_LAST_PUSH_ERROR:-}"
 # Per-issue RAW health log on the same branch. health.jsonl is written into
 # .boucle-state/ inside whichever job produced it, and every boucle job runs
 # on a fresh ephemeral runner with an empty workspace. The job that applies
@@ -1641,13 +1658,16 @@ boucle_ci_warning() {
 # either. The variable is independent of the git credential, survives the
 # ephemeral runner, and is readable by the retro digest in a later job.
 boucle_metrics_publish_event() {
-  local iid="${1:-}" ok="${2:-false}" reason="${3:-unknown}"
+  # <iid> <ok> <reason> [<push-error-class>] — the optional class of the push
+  # failure (boucle_metrics_push_class) travels in the row as push_error.
+  local iid="${1:-}" ok="${2:-false}" reason="${3:-unknown}" push_error="${4:-}" extra=""
   [ -n "$iid" ] || return 0
   local file="${BOUCLE_WORKSPACE:-.}/.boucle-state/${iid}/health.jsonl" ts line
   mkdir -p "$(dirname "$file")" 2> /dev/null || true
   ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  line=$(printf '{"timestamp":"%s","event":"metrics_publish","iid":"%s","ok":%s,"reason":"%s"}' \
-    "$ts" "$iid" "$ok" "$reason")
+  [ -n "$push_error" ] && extra=",\"push_error\":\"$push_error\""
+  line=$(printf '{"timestamp":"%s","event":"metrics_publish","iid":"%s","ok":%s,"reason":"%s"%s}' \
+    "$ts" "$iid" "$ok" "$reason" "$extra")
   printf '%s\n' "$line" >> "$file" 2> /dev/null || true
   # Guarded so a caller that has not loaded the forge backend (bin/jc, a local
   # run, a unit test) pays nothing.
@@ -1813,8 +1833,8 @@ boucle_metrics_publish() {
   else
     publish_ok=0
     echo "[boucle:metrics] WARN: could not publish metrics for issue #$iid — the row is lost, the loop is not" >&2
-    boucle_metrics_publish_event "$iid" false "git_append_failed"
-    boucle_ci_warning "boucle metrics publish failed for issue #$iid (reason: git_append_failed) — the loop continues, the measurement does not"
+    boucle_metrics_publish_event "$iid" false "git_append_failed" "${BOUCLE_METRICS_LAST_PUSH_ERROR:-}"
+    boucle_ci_warning "boucle metrics publish failed for issue #$iid (reason: git_append_failed, push error: ${BOUCLE_METRICS_LAST_PUSH_ERROR:-unknown}) — the loop continues, the measurement does not"
   fi
   rm -f "$rowfile"
   # The event is now part of the raw health log; push it so the retro digest
@@ -1884,11 +1904,39 @@ boucle_metrics_heartbeat() {
   if boucle_metrics_git_append "$BOUCLE_METRICS_FILE" "$tmp" "metrics: heartbeat ($source)"; then
     echo "[boucle:metrics] heartbeat ($source) → $BOUCLE_METRICS_BRANCH:$BOUCLE_METRICS_FILE" >&2
   else
-    echo "[boucle:metrics] WARN: heartbeat push failed — $BOUCLE_METRICS_BRANCH is not writable from this job (branch, credential or remote missing); the loop continues, the liveness signal does not" >&2
-    boucle_ci_warning "boucle metrics heartbeat failed — the metrics branch is not writable from this job (branch=$BOUCLE_METRICS_BRANCH, source=$source). The loop continues; the measurement does not."
+    echo "[boucle:metrics] WARN: heartbeat push failed — $BOUCLE_METRICS_BRANCH is not writable from this job (last push error: ${BOUCLE_METRICS_LAST_PUSH_ERROR:-unknown}; branch, credential or remote); the loop continues, the liveness signal does not" >&2
+    boucle_ci_warning "boucle metrics heartbeat failed — the metrics branch is not writable from this job (branch=$BOUCLE_METRICS_BRANCH, source=$source, push error=${BOUCLE_METRICS_LAST_PUSH_ERROR:-unknown}). The loop continues; the measurement does not."
   fi
   rm -f "$tmp"
   return 0
+}
+
+# boucle_metrics_push_class <stderr-file>
+#
+# Prints the class of a `git push` failure read from its stderr. The class
+# names what an operator can act on; git's own words stay in the log line.
+#   credential_rejected            the forge refused the identity, or its
+#                                  permission to push
+#   push_rejected_non_fast_forward a lost push race or a stale base
+#   push_declined_by_hook          a server-side rule (pre-receive, protected
+#                                  branch, GitHub GH00x)
+#   remote_unreachable             the remote could not be reached
+#   push_rejected                  anything else
+boucle_metrics_push_class() {
+  local err="${1:-}"
+  if [ -z "$err" ] || [ ! -s "$err" ]; then
+    echo push_rejected
+  elif grep -qiE 'authentication failed|access denied|returned error: 40[13]|403 forbidden|401 unauthorized|not allowed to push|permission denied|invalid credentials|bad credentials|requires authentication' "$err" 2> /dev/null; then
+    echo credential_rejected
+  elif grep -qiE 'non-fast-forward|fetch first|stale info' "$err" 2> /dev/null; then
+    echo push_rejected_non_fast_forward
+  elif grep -qiE 'pre-receive|post-receive|hook declined|remote rejected|GH00[0-9]|refusing to allow|protected branch' "$err" 2> /dev/null; then
+    echo push_declined_by_hook
+  elif grep -qiE 'could not resolve host|failed to connect|connection refused|connection reset|timed out|unable to access|git repository not found|not a git repository|no such host|network is unreachable|server certificate' "$err" 2> /dev/null; then
+    echo remote_unreachable
+  else
+    echo push_rejected
+  fi
 }
 
 # boucle_metrics_git_append <relpath> <src-file> <commit-msg>
@@ -2000,11 +2048,22 @@ boucle_metrics_git_append() {
     fi
     [ -n "$commit" ] || break
 
-    if git push -q origin "$commit:refs/heads/$branch" 2> /dev/null; then
+    local pusherr="$tmp/push.err" pclass pdetail tail=""
+    : > "$pusherr"
+    if git push -q origin "$commit:refs/heads/$branch" 2> "$pusherr"; then
       rc=0
+      BOUCLE_METRICS_LAST_PUSH_ERROR=""
       break
     fi
-    echo "[boucle:metrics] push to $branch rejected (attempt $attempt) — refetching" >&2
+    # Name the failure: without git's own words a refused job token and a lost
+    # race read the same ("not writable"), and the operator has nothing to
+    # act on (#434). The class rides on to the WARN lines and the health row.
+    pclass=$(boucle_metrics_push_class "$pusherr" 2> /dev/null) || pclass="push_rejected"
+    pdetail=$(head -n 2 "$pusherr" 2> /dev/null | tr '\n' '|' \
+      | sed -E 's/\r//g; s#(://)[^/@ ]+@#\1[redacted]@#' | cut -c1-240)
+    BOUCLE_METRICS_LAST_PUSH_ERROR="$pclass"
+    [ "$attempt" -lt 3 ] && tail=" — refetching"
+    echo "[boucle:metrics] push to $branch rejected (attempt $attempt, $pclass) — ${pdetail:-git said nothing on stderr}$tail" >&2
   done
 
   rm -rf "$tmp"
@@ -3285,6 +3344,313 @@ preview_url_for_changed_files() {
   path=$(echo "$path" | sed 's|//\+|/|g; s|/\+$||')
   [ -z "$path" ] && path="/"
   echo "${base_url%/}${path}"
+}
+
+# ── Front-impact gate ─────────────────────────────────────────────────────
+#
+# A preview is published only when the change may touch the front. The
+# verdict is a rule over paths — never an agent's judgment — so the worker
+# (CI) and `bin/boucle front-impact` (an interactive harness) give the same
+# answer for the same diff. See LOOP.md §"Front-impact gate".
+#
+# Glob grammar, shared by BOUCLE_FRONT_PATHS and BOUCLE_NONFRONT_PATHS
+# (space-separated values): `*` matches inside one path segment, `**`
+# across segments, `?` one character; a glob matches the whole path from
+# the repository root. `**` alone matches every path.
+
+# BOUCLE_FRONT_NONFRONT_BUILTIN — built-in non-front globs: repository files,
+# forge and CI configuration, agent and engine tooling, tests. A path outside
+# them is `unknown` until the consumer declares it, so an undeclared build
+# input keeps its preview. boucle_front_impact drops `*.md` from this list
+# when the site generator reads its pages from the repository root
+# (boucle_front_root_md_is_content).
+BOUCLE_FRONT_NONFRONT_BUILTIN='*.md LICENSE* COPYING* NOTICE* AUTHORS* CITATION*
+.gitignore .gitattributes .gitmodules .mailmap .editorconfig .pre-commit-config.yaml
+.yamllint .yamllint.yml .yamllint.yaml .shellcheckrc .markdownlint* .lycheeignore
+.env.example .env.sample .env.template .env.dist
+.gitlab-ci.yml .github/** .gitlab/** .circleci/** .travis.yml .woodpecker.yml
+.woodpecker.yaml .drone.yml .drone.yaml Jenkinsfile .buildkite/**
+azure-pipelines.yml azure-pipelines.yaml appveyor.yml bitbucket-pipelines.yml
+renovate.json renovate.json5 .renovaterc* .renovate/** .dependabot/**
+.boucle/** .boucle-state/** .jcode/** .codebase-memory/** .codegraph/** .claude/**
+.agents/** .cursor/** .cursorrules .codex/** .gemini/** .windsurf/** .roo/**
+.superpowers/** .opencode/** .continue/** .aider* .clinerules .cline/** .kiro/**
+.qoder/** .vscode/** .idea/** .devcontainer/**
+test/** tests/** spec/** e2e/** cypress/** playwright/** __tests__/** coverage/**
+test-results/** playwright-report/** **/*.test.* **/*.spec.*
+**/*.bats **/__snapshots__/** **/__mocks__/**'
+
+# BOUCLE_FRONT_IMPACT_NONE_MARKER — ends the `Preview: none` line the worker
+# and the harness write. The reviewer reads it: in screenshot mode nothing
+# else tells a capture the worker skipped on purpose from a missing one.
+BOUCLE_FRONT_IMPACT_NONE_MARKER='<!-- boucle:front-impact v=1 result=none -->'
+
+# boucle_glob_regex <glob>
+#   Print the bash extended regex a front-path glob stands for. Every
+#   character outside `*`, `**` and `?` is literal. The regex is matched
+#   byte-wise (boucle_front_re_match), so `?` spells out one UTF-8 character:
+#   a lead byte and its continuation bytes.
+boucle_glob_regex() {
+  local g="$1" out="" i=0 n=${#1} c
+  local one_char=$'[^/\x80-\xBF][\x80-\xBF]*'
+  while [ "$i" -lt "$n" ]; do
+    c=${g:$i:1}
+    case "$c" in
+      '*')
+        if [ "${g:$i:2}" = "**" ]; then
+          if [ "${g:$((i + 2)):1}" = "/" ]; then
+            # "**/" — zero or more leading directories
+            out="${out}(.*/)?"
+            i=$((i + 3))
+            continue
+          fi
+          out="${out}.*"
+          i=$((i + 2))
+          continue
+        fi
+        out="${out}[^/]*"
+        ;;
+      '?') out="${out}${one_char}" ;;
+      '.' | '^' | '$' | '+' | '{' | '}' | '(' | ')' | '|' | '[' | ']' | "\\")
+        out="${out}\\${c}"
+        ;;
+      *) out="${out}${c}" ;;
+    esac
+    i=$((i + 1))
+  done
+  printf '%s' "$out"
+}
+
+# boucle_front_re_match <path> <regex>
+#   Return 0 when the whole path matches the extended regex. Always in the C
+#   locale: the verdict must not depend on the machine that computes it.
+boucle_front_re_match() {
+  local LC_ALL=C
+  [[ "$1" =~ $2 ]]
+}
+
+# boucle_glob_match <path> <glob>
+#   Return 0 when the path matches one front-path glob (see the grammar
+#   above).
+boucle_glob_match() {
+  local re
+  re="^$(boucle_glob_regex "$2")$"
+  boucle_front_re_match "$1" "$re"
+}
+
+# boucle_front_split <space-separated globs>
+#   Print one glob per line; empty entries are dropped.
+boucle_front_split() {
+  printf '%s\n' "$1" | tr -s ' \t' '\n'
+}
+
+# boucle_front_changed_paths <repo-root>
+#   Print the changed paths, one per line, in C-collation order: the
+#   three-dot diff against the default branch (rename detection off, so
+#   both sides of a rename are listed), then the uncommitted modifications
+#   of tracked files, then the untracked files that are not ignored.
+#   Returns 1 when git cannot list them.
+boucle_front_changed_paths() {
+  local base tmp rc=0
+  base=$(boucle_default_ref)
+  [ -n "$base" ] || return 1
+  tmp=$(mktemp) || return 1
+  (
+    git -C "$1" -c core.quotePath=false diff --no-renames --name-only "$base...HEAD" \
+      && git -C "$1" -c core.quotePath=false diff --no-renames --name-only HEAD \
+      && git -C "$1" -c core.quotePath=false ls-files --others --exclude-standard
+  ) > "$tmp" || rc=1
+  [ "$rc" -eq 0 ] && LC_ALL=C sort -u "$tmp"
+  rm -f "$tmp"
+  return "$rc"
+}
+
+# boucle_front_compile <newline-separated globs>
+#   Print one anchored regex per glob, one per line.
+boucle_front_compile() {
+  local g
+  while IFS= read -r g; do
+    [ -n "$g" ] || continue
+    printf '^%s$\n' "$(boucle_glob_regex "$g")"
+  done <<< "$1"
+}
+
+# boucle_front_path_class <path>
+#   Print front, non-front or unknown for one changed path. Reads the
+#   compiled lists boucle_front_impact set before it calls this:
+#   FI_FRONT_RE (declared front), FI_NONFRONT_RE (declared non-front),
+#   FI_BUILTIN_RE (built-in defaults). Declared front wins.
+boucle_front_path_class() {
+  local re
+  while IFS= read -r re; do
+    [ -n "$re" ] || continue
+    if boucle_front_re_match "$1" "$re"; then
+      echo front
+      return 0
+    fi
+  done <<< "${FI_FRONT_RE:-}"
+  while IFS= read -r re; do
+    [ -n "$re" ] || continue
+    if boucle_front_re_match "$1" "$re"; then
+      echo non-front
+      return 0
+    fi
+  done <<< "${FI_NONFRONT_RE}${FI_NONFRONT_RE:+$'\n'}${FI_BUILTIN_RE}"
+  echo unknown
+}
+
+# boucle_front_join_bounded <newline-separated paths> [max]
+#   Print the paths ", "-joined; past <max> (default 8) entries the list
+#   ends with "… (+N more)".
+boucle_front_join_bounded() {
+  local list="$1" max="${2:-8}" out="" n=0 p
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    n=$((n + 1))
+    if [ "$n" -le "$max" ]; then
+      out="${out:+$out, }$p"
+    fi
+  done <<< "$list"
+  if [ "$n" -gt "$max" ]; then
+    out="${out} … (+$((n - max)) more)"
+  fi
+  printf '%s' "$out"
+}
+
+# boucle_front_root_md_is_content <repo-root>
+#   Return 0 when the site generator can read its pages from the repository
+#   root, where a root-level Markdown file is a page: Jekyll, Eleventy
+#   (default input directory "."), VitePress, Quarto.
+boucle_front_root_md_is_content() {
+  local f
+  for f in _config.yml _config.yaml _config.toml .eleventy.js .vitepress _quarto.yml _quarto.yaml; do
+    [ -e "$1/$f" ] && return 0
+  done
+  for f in "$1"/eleventy.config.*; do
+    [ -e "$f" ] && return 0
+  done
+  grep -qs '"@11ty/eleventy"' "$1/package.json"
+}
+
+# boucle_front_impact
+#   Decide whether the current change may touch the front, from its paths
+#   alone (see the grammar and the lists above). Every changed path is
+#   front, non-front or unknown; declared front wins over every other list.
+#   Sets, for the caller:
+#     BOUCLE_FRONT_IMPACT        yes — a changed path is declared front;
+#                                none — every changed path is non-front, or
+#                                BOUCLE_PROFILE=infra;
+#                                undetermined — a path is unknown, no file
+#                                changed, or git could not list the paths.
+#     BOUCLE_FRONT_IMPACT_REASON  one sentence naming what decided.
+#     BOUCLE_FRONT_IMPACT_FILES   the paths that decided, ", "-joined and
+#                                bounded (boucle_front_join_bounded).
+#   Returns 0 for yes and undetermined (a preview may be needed) and 1 for
+#   none only: a verdict of none is the one thing that lets a caller skip
+#   a preview, so every failure stays on the side of the preview.
+boucle_front_impact() {
+  BOUCLE_FRONT_IMPACT=undetermined
+  BOUCLE_FRONT_IMPACT_REASON=""
+  BOUCLE_FRONT_IMPACT_FILES=""
+  local root paths p cls nl=$'\n'
+  local front_paths="" unknown_paths="" all_paths=""
+  local front_re="" nonfront_re="" builtin_re="" builtin
+  root=$(git rev-parse --show-toplevel 2> /dev/null)
+  if [ -z "$root" ]; then
+    BOUCLE_FRONT_IMPACT_REASON="git could not locate the repository"
+    return 0
+  fi
+  # An infra repository publishes no site: nothing in it is front.
+  if [ "${BOUCLE_PROFILE:-}" = infra ]; then
+    paths=$(boucle_front_changed_paths "$root" 2> /dev/null || true)
+    BOUCLE_FRONT_IMPACT=none
+    BOUCLE_FRONT_IMPACT_REASON="profile"
+    BOUCLE_FRONT_IMPACT_FILES=$(boucle_front_join_bounded "$paths")
+    return 1
+  fi
+  if ! paths=$(boucle_front_changed_paths "$root"); then
+    BOUCLE_FRONT_IMPACT_REASON="git could not list the changed paths"
+    return 0
+  fi
+  if [ -z "$paths" ]; then
+    BOUCLE_FRONT_IMPACT_REASON="no file changed since the default branch"
+    return 0
+  fi
+  # Compile each list once: one anchored regex per glob.
+  front_re=$(boucle_front_compile "$(boucle_front_split "${BOUCLE_FRONT_PATHS:-}")")
+  nonfront_re=$(boucle_front_compile "$(boucle_front_split "${BOUCLE_NONFRONT_PATHS:-}")")
+  builtin="$BOUCLE_FRONT_NONFRONT_BUILTIN"
+  if boucle_front_root_md_is_content "$root"; then
+    builtin="${builtin#"*.md "}"
+  fi
+  builtin_re=$(boucle_front_compile "$(boucle_front_split "$builtin")")
+  FI_FRONT_RE="$front_re"
+  FI_NONFRONT_RE="$nonfront_re"
+  FI_BUILTIN_RE="$builtin_re"
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    all_paths="${all_paths:+$all_paths$nl}$p"
+    cls=$(boucle_front_path_class "$p")
+    case "$cls" in
+      front)
+        front_paths="${front_paths:+$front_paths$nl}$p"
+        break
+        ;;
+      unknown) unknown_paths="${unknown_paths:+$unknown_paths$nl}$p" ;;
+    esac
+  done <<< "$paths"
+  if [ -n "$front_paths" ]; then
+    BOUCLE_FRONT_IMPACT=yes
+    BOUCLE_FRONT_IMPACT_REASON=$(printf '`%s` is declared front by BOUCLE_FRONT_PATHS' "$front_paths")
+    BOUCLE_FRONT_IMPACT_FILES=$(boucle_front_join_bounded "$front_paths")
+  elif [ -n "$unknown_paths" ]; then
+    BOUCLE_FRONT_IMPACT_REASON=$(printf '`%s` is outside BOUCLE_FRONT_PATHS, BOUCLE_NONFRONT_PATHS and the built-in non-front defaults' "$(boucle_front_join_bounded "$unknown_paths" 3)")
+    BOUCLE_FRONT_IMPACT_FILES=$(boucle_front_join_bounded "$unknown_paths")
+  else
+    BOUCLE_FRONT_IMPACT=none
+    BOUCLE_FRONT_IMPACT_REASON="every changed path is non-front"
+    BOUCLE_FRONT_IMPACT_FILES=$(boucle_front_join_bounded "$all_paths")
+    return 1
+  fi
+  return 0
+}
+
+# boucle_front_impact_preview_line
+#   Print the MR description line of a change with no front impact, or
+#   nothing for any other verdict. Run after boucle_front_impact.
+boucle_front_impact_preview_line() {
+  [ "${BOUCLE_FRONT_IMPACT:-}" = none ] || return 0
+  local cause files
+  if [ "${BOUCLE_FRONT_IMPACT_REASON:-}" = profile ]; then
+    cause="this repository publishes no site (BOUCLE_PROFILE=infra)"
+    files=""
+  else
+    cause="every changed file is outside the front surface"
+    files=" (${BOUCLE_FRONT_IMPACT_FILES:-no file listed})"
+  fi
+  printf 'Preview: none — no front-end impact: %s%s. Reviewed via diff. %s' "$cause" "$files" "$BOUCLE_FRONT_IMPACT_NONE_MARKER"
+}
+
+# boucle_mr_has_no_front_impact <mr_description>
+#   Return 0 when the MR description carries BOUCLE_FRONT_IMPACT_NONE_MARKER:
+#   nothing was published because the change has no front impact.
+boucle_mr_has_no_front_impact() {
+  case "$1" in
+    *"$BOUCLE_FRONT_IMPACT_NONE_MARKER"*) return 0 ;;
+  esac
+  return 1
+}
+
+# boucle_review_is_diff <preview_url> <mr_description>
+#   Return 0 when the reviewer grades the MR diff instead of a deployed
+#   site: the diff review mode is configured, or the MR carries no preview
+#   URL and there are no screenshots to grade — screenshot mode is off, or
+#   the worker skipped it because the change has no front impact.
+boucle_review_is_diff() {
+  boucle_is_diff_review && return 0
+  [ -z "$1" ] || return 1
+  boucle_is_screenshot_review_effective || return 0
+  boucle_mr_has_no_front_impact "$2"
 }
 
 # ── Deploy / review mode helpers ─────────────────────────────────────────

@@ -12,9 +12,15 @@
 # The welcome issue carries NO boucle label on purpose: BOUCLE_ENTRY_MODE=label
 # leaves an unlabelled issue outside the loop, so the newcomer's replies can
 # never trigger triage or the worker. The body's trailing
-# `<!-- boucle:onboard v=1 user=<login> -->` line is the only marker, and the
-# dedup state lives in the BOUCLE_ONBOARDED forge CI variable — neither forge
-# has a member webhook, so the doctor polls the member list.
+# `<!-- boucle:onboard v=1 user=<login> -->` marker is the forge-side dedup
+# SOURCE OF TRUTH: before creating, the sweep asks the forge whether that
+# marker already exists, in ANY state. The BOUCLE_ONBOARDED forge CI variable
+# is only a CACHE — writing a project CI variable needs the Maintainer role on
+# GitLab, so a Developer bot's write fails silently, and a sweep guarded only
+# by that variable would mail the same member on every pass. A lookup that
+# FAILS creates nothing (fail closed: a duplicate email is worse than a late
+# welcome). Neither forge has a member webhook, so the doctor polls the
+# member list.
 #
 # Fail-open throughout: onboarding NEVER fails a doctor pass.
 #
@@ -23,6 +29,8 @@
 #   BOUCLE_ONBOARD_LANG          — en (default) | fr
 #   BOUCLE_ONBOARD_DOC           — README.md (default), path on the default branch
 #   BOUCLE_ONBOARD_EXCERPT_LINES — 40 (default), clamped 1..200
+#   BOUCLE_ONBOARD_MAX_PER_RUN   — 5 (default), clamped 1..50: welcome issues
+#                                  one sweep creates; the rest wait
 #   BOUCLE_ONBOARD_USERS         — comma-separated logins to backfill once
 #   BOUCLE_ONBOARDED             — forge CI variable: v1:login,login,... (empty = never run)
 #   BOUCLE_HOME, BOUCLE_WORKSPACE, BOUCLE_PROJECT_PATH, BOUCLE_FORGE_HOST,
@@ -253,6 +261,8 @@ _onboarding_body() {
 
   body=$(printf '%s\n' "$template" | _onboarding_render "$login" "$project" "$board" "$loopdoc" "$harness")
   doc_section=$(_onboarding_doc_section "$lang" "$doc_path" "$branch")
+  # This literal MUST match forge_onboard_marker (bin/forge/common.sh): the
+  # dedup lookup parses exactly this. test/onboarding.bats pins the two.
   marker="<!-- boucle:onboard v=1 user=$login -->"
   # Exactly one marker in the final body: drop any line the source already
   # carries (the tutorial's trailing marker, or an ONBOARDING.md copy), then
@@ -293,6 +303,20 @@ _onboarding_backfill() {
   done
 }
 
+# onboarding_any_welcome_issue — true when the project already carries at
+# least one welcome issue, in ANY state. bin/doctor --audit uses it to tell
+# "onboarding never ran" from "its state variable does not persist", which is
+# what a silent CI-variable write failure looks like from the config. Answers
+# NO on every uncertainty (no forge context, no lookup helper, a failed
+# search): an advisory is only worth raising on evidence.
+onboarding_any_welcome_issue() {
+  declare -F forge_onboard_issue_lookup > /dev/null 2>&1 || return 1
+  [ -n "${BOUCLE_PROJECT_ID:-}" ] || return 1
+  local iid
+  iid=$(forge_onboard_issue_lookup "" 2> /dev/null) || return 1
+  [ -n "$iid" ]
+}
+
 # boucle_onboarding_run — the doctor-time onboarding sweep. Never exits
 # non-zero: every failure is a WARN and the next sweep retries.
 boucle_onboarding_run() {
@@ -308,6 +332,13 @@ boucle_onboarding_run() {
 
   if ! declare -F forge_member_list > /dev/null 2>&1; then
     echo "onboarding: WARN — forge_member_list is unavailable — skipping this sweep" >&2
+    return 0
+  fi
+  # The forge marker is the dedup authority: without the lookup the sweep
+  # cannot tell "never welcomed" from "already welcomed", and a lost state
+  # write then floods the member. Refuse to act rather than guess.
+  if ! declare -F forge_onboard_issue_lookup > /dev/null 2>&1; then
+    echo "onboarding: WARN — forge_onboard_issue_lookup is unavailable — skipping this sweep (a duplicate welcome email is worse than a late one)" >&2
     return 0
   fi
 
@@ -405,12 +436,47 @@ boucle_onboarding_run() {
 "
   done <<< "$(_onboarding_backfill)"
 
+  # ── Per-run cap ─────────────────────────────────────────────────────────
+  # One sweep never creates more than BOUCLE_ONBOARD_MAX_PER_RUN welcome
+  # issues (default 5, clamped 1..50): a burst of newcomers would otherwise
+  # open a burst of issues and emails at once. The leftover candidates are
+  # NOT recorded, so the next sweep picks them up.
+  local cap candidate_count
+  cap=$(_onboarding_int "${BOUCLE_ONBOARD_MAX_PER_RUN:-5}" 5 1 50)
+  candidate_count=$(printf '%s\n' "$candidates" | grep -c '[^[:space:]]' || true)
+  if [ "$candidate_count" -gt "$cap" ]; then
+    echo "onboarding: capping this sweep at $cap welcome issue(s) — $((candidate_count - cap)) candidate(s) wait for a later sweep"
+    candidates=$(printf '%s\n' "$candidates" | grep '[^[:space:]]' | head -n "$cap")
+  fi
+
   # ── Create, assign, record ───────────────────────────────────────────────
-  local changed=0 project_name="${BOUCLE_PROJECT_PATH:-}" row m_id title body iid assignee
+  local changed=0 lookup_failed=0 existing project_name="${BOUCLE_PROJECT_PATH:-}" row m_id title body iid assignee
   project_name="${project_name##*/}"
   [ -n "$project_name" ] || project_name="the project"
   while IFS= read -r login; do
     [ -n "$login" ] || continue
+    key=$(_onboarding_lc "$login")
+    # ── Forge-side dedup ─────────────────────────────────────────────────
+    # Ask the forge BEFORE creating, in ANY issue state. The marker in the
+    # body outlives a failed state write, so a lost BOUCLE_ONBOARDED costs
+    # one lookup per sweep instead of one more email per member.
+    if ! existing=$(forge_onboard_issue_lookup "$login" 2> /dev/null); then
+      # Fail CLOSED: a failed search is not "no welcome issue exists". Create
+      # nothing for this login and leave it unrecorded so the next sweep
+      # retries it.
+      echo "WARN: onboarding: could not look up an existing welcome issue for @$login — creating nothing this sweep (a duplicate email is worse than a late welcome)" >&2
+      lookup_failed=1
+      continue
+    fi
+    if [ -n "$existing" ]; then
+      existing=$(printf '%s' "$existing" | tr -d '[:space:]')
+      echo "onboarding: @$login already has welcome issue #$existing — recording, not re-sending"
+      if ! _onboarding_contains "$recorded" "$key"; then
+        recorded="${recorded:+$recorded,}$key"
+      fi
+      changed=1
+      continue
+    fi
     row=$(printf '%s\n' "$members" | awk -F'\t' -v login="$login" 'tolower($2) == tolower(login) { print; exit }')
     m_id=$(printf '%s' "$row" | cut -f1)
     # The title follows the tutorial language; the issue list is the first
@@ -445,15 +511,23 @@ boucle_onboarding_run() {
 
   # ── Persist, then read back ──────────────────────────────────────────────
   # forge_ci_var_set is fire-and-forget by contract, so the write is a LEASE:
-  # read it back, and when the bot token cannot write forge variables say so
-  # loudly instead of recreating the welcome issue on every sweep.
+  # read it back, and name the likely cause when the bot token cannot write
+  # forge variables — that silence is what the forge-marker lookup above
+  # stands behind, so it costs lookups, never duplicate emails.
   if [ "$first_run" -eq 1 ] || [ "$changed" -eq 1 ]; then
-    local new_state="v1:$recorded" readback
-    forge_ci_var_set BOUCLE_ONBOARDED "$new_state" false false || true
-    readback=$(forge_ci_var_get BOUCLE_ONBOARDED 2> /dev/null || true)
-    readback=$(printf '%s' "$readback" | tr -d '[:space:]')
-    if [ -z "$readback" ] || [ "$readback" != "$new_state" ]; then
-      echo "WARN: onboarding: BOUCLE_ONBOARDED did not persist — the welcome issue may be created again on the next sweep; let the bot token write forge variables" >&2
+    if [ "$lookup_failed" -eq 1 ]; then
+      # A failed lookup leaves the state UNTOUCHED: writing now would record
+      # members that were never checked, and the next sweep could not retry
+      # them.
+      echo "onboarding: WARN — a welcome-issue lookup failed this sweep — BOUCLE_ONBOARDED left untouched, the next sweep retries" >&2
+    else
+      local new_state="v1:$recorded" readback
+      forge_ci_var_set BOUCLE_ONBOARDED "$new_state" false false || true
+      readback=$(forge_ci_var_get BOUCLE_ONBOARDED 2> /dev/null || true)
+      readback=$(printf '%s' "$readback" | tr -d '[:space:]')
+      if [ -z "$readback" ] || [ "$readback" != "$new_state" ]; then
+        echo "WARN: onboarding: BOUCLE_ONBOARDED did not persist — the bot token cannot write project CI variables, which requires the Maintainer role on GitLab (a Developer bot's write fails silently). The forge marker still prevents a duplicate welcome, but the state stays a cache re-checked on every sweep." >&2
+      fi
     fi
   fi
   return 0

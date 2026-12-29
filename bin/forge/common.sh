@@ -133,6 +133,65 @@ has_agent_marker() {
   esac
 }
 
+# ── Contract: onboarding welcome marker ──────────────────────────────────
+#
+# Every welcome issue body ends with exactly one marker. That marker is the
+# dedup SOURCE OF TRUTH; BOUCLE_ONBOARDED is only a cache. Writing a project
+# CI variable needs the Maintainer role on GitLab, so a Developer bot's state
+# write fails silently — and a sweep that reads "empty state ⇒ send" then
+# mails the same member on every pass (incident: 693 identical issues for one
+# member, one every 15 minutes for a week).
+#
+# The marker format is duplicated verbatim in lib/boucle-ci/onboarding.sh
+# (_onboarding_body), which must render EXACTLY what these helpers parse:
+# test/onboarding.bats pins the two together.
+BOUCLE_ONBOARD_MARKER_PREFIX='<!-- boucle:onboard v=1 user='
+
+# forge_onboard_marker <login>
+#   The exact marker a welcome issue body carries for <login>.
+forge_onboard_marker() {
+  printf '%s%s -->' "$BOUCLE_ONBOARD_MARKER_PREFIX" "${1:-}"
+}
+
+# forge_onboard_search_term <login>
+#   The URL-encoded search term a backend MAY use to prefilter its issue
+#   search: the full marker for <login>, the marker prefix when no login is
+#   given (any welcome issue).
+forge_onboard_search_term() {
+  local term
+  if [ -n "${1:-}" ]; then
+    term=$(forge_onboard_marker "$1")
+  else
+    term="$BOUCLE_ONBOARD_MARKER_PREFIX"
+  fi
+  printf '%s' "$term" | jq -sRr @uri 2> /dev/null || printf '%s' "$term"
+}
+
+# forge_onboard_marker_matches <text> <login>
+#   Return 0 when <text> carries the welcome marker for <login>. Matching is
+#   EXACT on the parsed user= value, never a substring: a marker naming
+#   "alice2" MUST NOT welcome "alice" (recording the wrong member is how a
+#   welcome is silently skipped). The login comparison is case-insensitive,
+#   like every other login comparison.
+#   With an empty <login>, match ANY welcome marker — bin/doctor --audit uses
+#   that to ask whether the project carries a welcome issue at all.
+forge_onboard_marker_matches() {
+  local text="${1:-}" login found
+  login=$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]')
+  while IFS= read -r found; do
+    [ -n "$found" ] || continue
+    if [ -z "$login" ]; then
+      return 0
+    fi
+    if [ "$(printf '%s' "$found" | tr '[:upper:]' '[:lower:]')" = "$login" ]; then
+      return 0
+    fi
+  done < <(printf '%s\n' "$text" \
+    | grep -oE '<!-- boucle:onboard v=1 user=[^ >]+ -->' 2> /dev/null \
+    | sed -E 's/^<!-- boucle:onboard v=1 user=//; s/ -->$//')
+  return 1
+}
+
 # ── Contract: user-facing MR/PR terminology ──────────────────────────────
 #
 # GitHub calls them "Pull Requests" (#<n>); GitLab calls them "Merge Requests"
@@ -488,6 +547,19 @@ forge_reaction_canonical() {
 # forge_issue_list_all [state]
 #   List all issues, no label filter. Same return format.
 #
+# forge_issue_list_closed_recent
+#   List recently closed issues, pull requests excluded, newest-created
+#   first, at most 100. Returns one JSON array on stdout; each entry MUST
+#   contain: .iid, .title, .description, .state, .labels (as the forge
+#   gives them), .closed_at. On failure prints [] AND returns
+#   non-zero, so a caller can tell an outage from a project with no closed
+#   issues (precedent: forge_mr_count_merged_since).
+#   (GitLab: one request to /projects/:id/issues with state=closed,
+#   order_by=created_at, sort=desc, per_page=100; GitHub: up to three pages
+#   of /repos/:owner/:repo/issues, filtering out entries carrying a
+#   pull_request key, .iid from .number and .description from .body. A
+#   failure after page 1 keeps the issues gathered so far and returns 0.)
+#
 # forge_issue_count_by_label <label_csv> <state>
 #   Count issues matching label(s) and state. Returns integer on stdout.
 #   Delegates to forge_issue_list_by_label + jq 'length'.
@@ -627,6 +699,31 @@ forge_reaction_canonical() {
 #   .permissions (admin/maintain 40, push 30, pull 20, otherwise 10).
 #   (GitLab: GET /projects/:id/members/all; GitHub:
 #    GET /repos/:owner/:repo/collaborators.)
+
+# ── Contract: welcome-issue lookup (onboarding dedup, #410) ──────────────
+#
+# forge_onboard_issue_lookup [login]
+#   Print the IID of the welcome issue whose marker names <login>, in ANY
+#   state (open or closed), or nothing when there is none. With no <login>,
+#   print the IID of any welcome issue (bin/doctor --audit asks whether the
+#   project carries one at all).
+#   The marker is the dedup SOURCE OF TRUTH; the BOUCLE_ONBOARDED CI
+#   variable is only a cache. Writing a project CI variable needs Maintainer
+#   on GitLab, so a Developer bot's write fails silently — and a sweep whose
+#   only guard is "empty state ⇒ send" then mails the same member on every
+#   pass. The forge artifact is the guard that survives a lost write.
+#   The EXIT STATUS is the contract: 0 means the search completed (empty
+#   stdout then means "none exists"), non-zero means the search itself
+#   FAILED (transport error, unparseable response). A caller MUST NOT read a
+#   failure as "none found": it creates nothing for that login and retries
+#   on the next sweep, because a duplicate email is worse than a late
+#   welcome. A backend that prints empty on both outcomes is the bug.
+#   Matching is exact on the parsed marker value (case-insensitive on the
+#   login, never a substring): a marker for alice MUST NOT match alice2.
+#   (GitLab: GET /projects/:id/issues?search=<encoded marker>&in=description
+#    &state=all, exactness re-checked on the returned descriptions; GitHub:
+#    GET /repos/:owner/:repo/issues?state=all, newest page, filtered on the
+#    body — the search index lags a fresh issue and would report "none".)
 
 # ── Contract: attachment upload (triage visual preview) ──────────────────
 # ── Contract: trigger token health ───────────────────────────────────────
