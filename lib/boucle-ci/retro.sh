@@ -559,6 +559,12 @@ _retro_build_digest() {
           | ([.[] | select(.model != null and .model != "") | .model] | unique) as $models
           | ([.[] | select(.role == "reviewer" or .role == "e2e")
               | select(.outcome != null) | .outcome] | unique) as $verdicts
+          # The gate status the reviewer was given (health row `gate`): a
+          # review that ran behind a deterministic gate is not the same
+          # evidence as an ungated one, and the counts say which a window had.
+          | ([.[] | select(.role == "reviewer")] | length) as $reviews
+          | ([.[] | select(.role == "reviewer" and .gate == "pass")]
+              | length) as $gated_reviews
           # `tonumber?` takes a number or a numeric string and drops the
           # "n/a" the health writer records for a value nobody reported.
           | ([.[] | select(has("tokens")) | (.tokens | tonumber? // empty)] | add) as $tokens
@@ -590,7 +596,9 @@ _retro_build_digest() {
               cost_usd: $cost,
               gaps: $gaps,
               first_ts: ([.[] | .timestamp // empty] | min),
-              last_ts: ([.[] | .timestamp // empty] | max)
+              last_ts: ([.[] | .timestamp // empty] | max),
+              reviews: $reviews,
+              gated_reviews: $gated_reviews
             }
         )
       | sort_by(.last_ts // "")

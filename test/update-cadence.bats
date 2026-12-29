@@ -171,3 +171,20 @@ PY
   assert_success
   assert_output "dispatch steps calling bin/update: 0"
 }
+
+@test "github workflow: the self-update guard reads the repository variable" {
+  run python3 - <<'PY'
+import re
+import yaml
+
+doc = yaml.safe_load(open(".github/workflows/boucle.yml"))
+env = doc.get("env", {})
+print("mapped:", env.get("BOUCLE_UPDATE_DISABLE"))
+text = open(".github/workflows/boucle.yml").read()
+guards = len(re.findall(r'\$\{BOUCLE_UPDATE_DISABLE:-false\}', text))
+print("guards:", guards > 0)
+PY
+  assert_success
+  assert_output --partial 'mapped: ${{ vars.BOUCLE_UPDATE_DISABLE || '"'"'false'"'"' }}'
+  assert_output --partial "guards: True"
+}

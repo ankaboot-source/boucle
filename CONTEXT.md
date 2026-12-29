@@ -60,8 +60,18 @@ shaped the design.
   is the per-run report issue (label `boucle:retro`). See [LOOP.md](LOOP.md)
   §Auto-improvement (`BOUCLE_RETRO_*` variables).
 - **New-member onboarding** — opt-in (`BOUCLE_ONBOARD_ENABLED=true`; default off): the doctor pass lists the project members, and each human member added at Developer level or above receives one unlabelled welcome issue assigned to them — the forge then sends its own assignment email. The issue carries the engine tutorial (or the consumer's root `ONBOARDING.md`) plus a link to and an excerpt of the project documentation. The tutorial is available in English and French (`BOUCLE_ONBOARD_LANG`). See [LOOP.md](LOOP.md) §"New-member onboarding" (`BOUCLE_ONBOARD_*` variables).
-- **Deterministic gate** — opt-in (`BOUCLE_GATE_COMMAND`): a consumer-supplied command run at the MR head before the reviewer agent, whose exit code is the verdict. A block consumes an iteration and returns the issue to the worker with the output; at `BOUCLE_MAX_ITERATIONS` it escalates with a `gate-failure` / `gate-timeout` diagnostic. Empty = reviewer behaviour unchanged. See [LOOP.md](LOOP.md) §Deterministic gate (`BOUCLE_GATE_COMMAND`).
+- **Deterministic gate** — opt-in (`BOUCLE_GATE_COMMAND`): a consumer-supplied command run at the MR head before the reviewer agent, whose exit code is the verdict. A block consumes an iteration and returns the issue to the worker with the output; at `BOUCLE_MAX_ITERATIONS` it escalates with a `gate-failure` / `gate-timeout` diagnostic. Empty = reviewer behaviour unchanged. Behind a passed gate the reviewer grades only what the gate cannot check (spec conformance as amended by human comments, must-haves, non-goals, doc conformance, readability) and never re-verifies what the gate covered; when a diff-size limit is configured, the measured size rides the same prompt as a second fact. See [LOOP.md](LOOP.md) §Deterministic gate (`BOUCLE_GATE_COMMAND`).
+- **Mechanical diff-size limit** — opt-in (`BOUCLE_MAX_DIFF_LINES`, default
+  `0` = disabled): the worker stage counts changed lines (additions +
+  deletions, merge-base view, lockfiles/generated excluded via
+  `BOUCLE_MAX_DIFF_EXCLUDE`) with `bin/diff-size`. Over the limit the reviewer
+  is not invoked: a machine note is posted on the issue and the issue is
+  routed back to triage, which splits the spec into Size S/M sub-issues; the
+  branch and its commits are preserved. A human reply whose first line is
+  `limit: <n>` or `limit: off` overrides the limit for that issue. See
+  [LOOP.md](LOOP.md) §Diff-size limit.
 - **Bot-PR auto-merge** — opt-in (`BOUCLE_AUTOMERGE_ENABLED=true`; default off): the doctor sweep merges dependency-bot PRs (dependabot, renovate) once their checks are green — patch/minor bumps, github-actions major bumps (encapsulated CLI tooling), security bumps at any version, and `chore(boucle):` engine-sync MRs. Fail-closed policy; code-lib majors and worker MRs stay human-gated (LESSONS #85). See [LOOP.md](LOOP.md) §Bot-PR auto-merge.
+- **Specs that remember** — before triage, `bin/related-issues` selects past issues without a model (the cited ones, then the closest closed ones) and injects a short digest of each: the validated spec's summary and the human exchange. The new spec cites and respects those decisions; the agent can look up another issue on demand. On by default (`BOUCLE_RELATED_ENABLED`), fail-open. See [LOOP.md](LOOP.md) §Related past issues.
 - **Lesson admission path and cap** — a new class of mistake goes to a code fix, then to a deterministic check recorded as an `enforced_by` entry, and only then to a prompt lesson; a file holds at most 120 injectable lessons (`bin/check-lessons`). See [LOOP.md](LOOP.md) § "Lessons — two files, one name".
 
 ## 3. Target audience
@@ -88,8 +98,9 @@ shaped the design.
 | Forge | GitLab, GitHub |
 | CI/CD | GitLab CI (8 stages) / GitHub Actions (8 stages) — shared shell library `lib/boucle-ci/` |
 | AI agents | jcode (6 roles: triage, worker, reviewer, e2e, retro, retro-impl) |
-| Models | glm-5.3-flash (triage, e2e, retro), deepseek-v4.1-flash (worker, reviewer, retro-impl) — open-weight preference |
+| Models | glm-5.4 (triage, e2e, retro), deepseek-v4.1-flash (worker, reviewer, retro-impl) — open-weight preference |
 | Knowledge graph | codebase-memory-mcp |
+| Browser | [Moli](https://github.com/lexmount/moli) — one Apache-2.0 Rust binary (V8 + Servo/Stylo + Taffy + Parley) for both preview rendering (`moli fetch`, one process per viewport) and the functional parcours (`moli serve`, WebDriver Classic over `curl` + `jq`). No Chromium, no Node on the browser path. |
 | Deployment | Pluggable: Cloudflare Pages (default), GitHub Pages, GitLab Pages, external (consumer's own CI) |
 | Tests | bats (shell), `bin/check-shell` (bash -n + shellcheck at info severity + trap-handler ordering + case exhaustiveness), shfmt |
 | Hooks | pre-commit |
@@ -146,6 +157,10 @@ Contributions to boucle must align with this line.
   defect.
 - **Label-driven**: the state machine is driven by forge labels. No
   external database, no separate state API. Labels are the source of truth.
+- **No agent process receives a host credential**: on an ops consumer the
+  two jobs that hold an SSH identity (`ops-observe`, `ops-apply`) are
+  agent-free, run on a dedicated runner, and never invoke `bin/jc`; every
+  agent job launches under the environment allowlist (#191, #202).
 - **Post-early**: agents must post FIRST, refine AFTER. Step waste is bug
   #1. An incomplete draft posted is ALWAYS better than a refinement never
   posted.
@@ -201,6 +216,24 @@ Contributions to boucle must align with this line.
 - **Empty MR**: if the worker produces zero changes, CI detects
   `base_sha == head_sha` and re-triggers or escalates. The worker MUST
   produce at least one commit (even trivial) to pass this guard.
+- **Full-page capture ceiling**: Moli caps decoded images at 128 MiB and
+  the cap is NOT configurable. A full-page capture costs
+  `width x height x 4 x dpr²` bytes, so at full resolution the ceiling is
+  23 301 px of page height at 1440 and 86 037 px at 390. Over it,
+  `bin/render-preview` retries at a reduced device scale factor (0.5 lifts
+  the ceiling to 93 206 px at 1440) and records the factor in a
+  `<png>.dpr` sidecar so the caption says the image is not pixel-exact.
+  Tiling is NOT used: `moli fetch` has no `clip`, so each tile would cost
+  a full page load.
+- **`<video>` is not painted**: Moli does not pursue media playback, so a
+  hero video reads as a flat background in the mockup a human approves.
+  This is an ACCEPTED limit, not a defect: the renderer MUST NOT
+  substitute the `poster` frame. `test/preview-check.bats` pins the
+  accepted OUTCOME — a page covered by a `<video>` still captures — and
+  states the prohibition where whoever next touches the renderer will
+  read it. It deliberately does NOT assert that the video area is blank:
+  that would pin Moli's painting rather than boucle's decision, and it
+  would go red the day Moli legitimately starts painting a poster frame.
 - **Webhook without work**: a webhook that does not produce a
   `.boucle-issue` file must NEVER consume a runner silently. The
   `dispatch` EXIT trap fails the job if no work is produced.

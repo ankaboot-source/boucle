@@ -173,6 +173,38 @@ forge_issue_list_all() {
     "/projects/$BOUCLE_PROJECT_ID/issues?state=$state&per_page=100" 2> /dev/null || echo "[]"
 }
 
+# forge_issue_list_closed_recent: one page of closed issues, newest-created
+# first (contract: bin/forge/common.sh). GitLab's /issues endpoint excludes
+# merge requests by nature. One request; on any failure (non-zero exit,
+# empty output, non-array JSON) print [] and return non-zero so callers can
+# tell an outage from a project without closed issues.
+forge_issue_list_closed_recent() {
+  local raw rc=0 out
+  raw=$(glab api --hostname "${BOUCLE_FORGE_HOST:-}" \
+    "/projects/${BOUCLE_PROJECT_ID:-}/issues?state=closed&per_page=100&order_by=created_at&sort=desc" 2> /dev/null) || rc=$?
+  if [ "$rc" -ne 0 ] || [ -z "$raw" ]; then
+    echo "[]"
+    return 1
+  fi
+  out=$(printf '%s' "$raw" | jq -c '
+    if type == "array" then
+      .[0:100] | map(select(type == "object") | {
+        iid: .iid,
+        title: (.title // ""),
+        description: (.description // ""),
+        state: (.state // ""),
+        labels: (.labels // []),
+        closed_at: (.closed_at // null)
+      })
+    else empty end
+  ' 2> /dev/null) || out=""
+  if [ -z "$out" ]; then
+    echo "[]"
+    return 1
+  fi
+  printf '%s\n' "$out"
+}
+
 forge_issue_count_by_label() {
   local label_csv="$1" state="$2"
   local data
@@ -198,6 +230,37 @@ forge_member_list() {
     | select((.username // "") != "")
     | [(.id // 0), .username, (.name // ""), (.access_level // 0)] | @tsv
   ' 2> /dev/null || true
+}
+
+# ── Welcome-issue lookup (onboarding dedup, #410) ─────────────────────────
+
+# forge_onboard_issue_lookup [login] — the IID of the welcome issue already
+# created for <login> (ANY state), or of any welcome issue when no login is
+# given; prints nothing when there is none. Exits non-zero when the search
+# itself failed, so the sweep can fail CLOSED instead of mailing a duplicate.
+# Contract in bin/forge/common.sh.
+#
+# `search` tokenizes the description, so it only PREFILTERS: the exact
+# marker match is decided here, on the returned bodies.
+forge_onboard_issue_lookup() {
+  local login="${1:-}" resp rc=0 iid b64 desc
+  [ -n "${BOUCLE_PROJECT_ID:-}" ] || return 1
+  resp=$(glab api --hostname "${BOUCLE_FORGE_HOST:-gitlab}" \
+    "/projects/$BOUCLE_PROJECT_ID/issues?search=$(forge_onboard_search_term "$login")&in=description&state=all&per_page=100" 2> /dev/null) || rc=$?
+  if [ "$rc" -ne 0 ] || [ -z "$resp" ]; then
+    return 1
+  fi
+  printf '%s' "$resp" | jq -e 'type == "array"' > /dev/null 2>&1 || return 1
+  while IFS=$'\t' read -r iid b64; do
+    [ -n "$iid" ] || continue
+    desc=$(printf '%s' "$b64" | base64 -d 2> /dev/null || true)
+    if forge_onboard_marker_matches "$desc" "$login"; then
+      printf '%s' "$iid"
+      return 0
+    fi
+  done < <(printf '%s' "$resp" | jq -r \
+    '.[] | [(.iid // "" | tostring), ((.description // "") | @base64)] | @tsv' 2> /dev/null)
+  return 0
 }
 
 # ── Issue update ──────────────────────────────────────────────────────────

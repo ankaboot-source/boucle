@@ -166,15 +166,42 @@ configure_git_push() {
       [ -n "$key" ] || continue
       git config --local --unset-all "$key" 2> /dev/null || true
     done < <(git config --local --get-regexp '^http\..*\.extraheader$' 2> /dev/null | awk '{print $1}')
+    # The checkout action of a GitHub-hosted runner keeps that header OUT of
+    # this clone's config: it writes it to a file reached through include.path
+    # in the global config. Nothing in the local config mentions the key, so
+    # the purge above never sees it, while libcurl still sends it. Every
+    # self-update that touches a workflow file is then pushed under the job's
+    # token and rejected, whatever PAT is configured (#384). --show-origin
+    # names the file each effective entry is defined in: unset the key there.
+    # The value is never read.
+    local origin_file
+    while IFS=$'\t' read -r origin_file key; do
+      [ -n "$origin_file" ] && [ -n "$key" ] || continue
+      git config --file "${origin_file#file:}" --unset-all "$key" 2> /dev/null || true
+    done < <(git_extraheader_origins)
   fi
 }
 
-# git_extraheader_keys: echo the http.*.extraheader keys left in this clone's
-# local config. Empty when none — or when git is unavailable, in which case
-# the caller has nothing to assert against.
+# git_extraheader_keys: echo the http.*.extraheader keys that are EFFECTIVE
+# for this clone — defined in the local config, the global one, or a file
+# either of them includes. What libcurl sends depends on the effective value,
+# not on where it lives (#384). Empty when none, or when git is unavailable, in
+# which case the caller has nothing to assert against.
 git_extraheader_keys() {
-  git config --local --get-regexp '^http\..*\.extraheader$' 2> /dev/null \
+  git config --get-regexp '^http\..*\.extraheader$' 2> /dev/null \
     | awk '/extraheader/ { print $1 }' || true
+}
+
+# git_extraheader_origins: echo "<file>\t<key>" for every effective
+# http.*.extraheader entry that a config file defines. --show-origin prints
+# "<origin>\t<key> <value>"; the key is the first field of the second column
+# and never contains a space. The value is not printed: a header carries a
+# credential. Entries from another origin are skipped here and still
+# reported by git_extraheader_keys.
+git_extraheader_origins() {
+  git config --show-origin --get-regexp '^http\..*\.extraheader$' 2> /dev/null \
+    | awk -F'\t' '$1 ~ /^file:/ && $2 ~ /^http\..*\.extraheader / { split($2, kv, /[ \t]/); print $1 "\t" kv[1] }' \
+    || true
 }
 
 # github_token_scopes: echo the OAuth scopes of BOUCLE_TOKEN, one per line.
@@ -199,12 +226,13 @@ github_token_scopes() {
 # reach the forge is not the configured bot PAT.
 #
 # Two failure modes from the consumer window:
-#   - actions/checkout persists an `http.<url>.extraheader` in the local
-#     config. libcurl sends that header INSTEAD of credentials embedded in
-#     the remote URL, so a workflow-file push goes out under the runner's
-#     token and is rejected for lack of the workflows permission.
-#     configure_git_push removes every such key; this asserts the purge
-#     actually landed.
+#   - actions/checkout persists an `http.<url>.extraheader`: in the local
+#     config on older runners, and in a file the global config includes on
+#     GitHub-hosted ones. libcurl sends that header INSTEAD of credentials
+#     embedded in the remote URL, so a workflow-file push goes out under the
+#     runner's token and is rejected for lack of the workflows permission.
+#     configure_git_push removes every such key wherever it is defined; this
+#     asserts the purge actually landed, on the effective configuration.
 #   - a classic GitHub PAT without the `workflow` scope is rejected on every
 #     self-update because the sync always touches .github/workflows/. When
 #     the API reports scopes, check `workflow` BEFORE the push so the failure
@@ -217,10 +245,26 @@ assert_push_credential() {
   keys=$(git_extraheader_keys)
   if [ -n "${BOUCLE_TOKEN:-}" ] && [ -n "$keys" ]; then
     echo "[boucle] ERROR: an inherited git extraheader survived configure_git_push:" >&2
-    printf '%s\n' "$keys" | sed 's/^/[boucle]   /' >&2
+    # Name each surviving key and, when a config file defines it, that file —
+    # never the value, which carries a credential (#384).
+    local origins origin_file key
+    origins=$(git_extraheader_origins)
+    if [ -n "$origins" ]; then
+      printf '%s\n' "$origins" | while IFS=$'\t' read -r origin_file key; do
+        echo "[boucle]   $key — defined in ${origin_file#file:}" >&2
+      done
+    else
+      printf '%s\n' "$keys" | sed 's/^/[boucle]   /' >&2
+    fi
     echo "[boucle]   libcurl sends that header INSTEAD of BOUCLE_TOKEN, so a" >&2
     echo "[boucle]   workflow-file push would use the runner's token. Remove it:" >&2
-    echo "[boucle]   git config --local --unset-all <key>  (each key listed above)" >&2
+    if [ -n "$origins" ]; then
+      printf '%s\n' "$origins" | while IFS=$'\t' read -r origin_file key; do
+        echo "[boucle]   git config --file ${origin_file#file:} --unset-all $key" >&2
+      done
+    else
+      echo "[boucle]   git config --local --unset-all <key>  (each key listed above)" >&2
+    fi
     return 1
   fi
   if [ "${BOUCLE_FORGE:-}" = "github" ] && [ -n "${BOUCLE_TOKEN:-}" ]; then
