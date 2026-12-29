@@ -89,12 +89,18 @@ variables:
   BOUCLE_BUILD_OUTPUT: "public"
   # Deploy: swap to any deploy command. Use $$BRANCH (escaped so eval expands it at runtime with
   # the job-local BRANCH var: "$CI_DEFAULT_BRANCH" for deploy, "boucle/$BOUCLE_ISSUE-<slug>" for worker preview).
+  # Every default installs its own tool through `npx --yes`: the command is
+  # self-sufficient, so the before_script pre-installs no deploy toolchain and
+  # a job that never deploys pays nothing. wrangler is the tool of the DEFAULT
+  # deploy target (Cloudflare Pages), NOT a boucle dependency — the worker and
+  # deploy jobs restore a .npm cache, which keeps its resolved version between
+  # runs.
   # Examples:
-  #   CF Pages:  "npx wrangler pages deploy $BOUCLE_BUILD_OUTPUT --project-name $BOUCLE_DEPLOY_PROJECT --branch $$BRANCH"
-  #   Netlify:   "npx netlify deploy --dir $BOUCLE_BUILD_OUTPUT --alias $$BRANCH"
-  #   Vercel:    "npx vercel deploy $BOUCLE_BUILD_OUTPUT --prod=false"
+  #   CF Pages:  "npx --yes wrangler pages deploy $BOUCLE_BUILD_OUTPUT --project-name $BOUCLE_DEPLOY_PROJECT --branch $$BRANCH"
+  #   Netlify:   "npx --yes netlify deploy --dir $BOUCLE_BUILD_OUTPUT --alias $$BRANCH"
+  #   Vercel:    "npx --yes vercel deploy $BOUCLE_BUILD_OUTPUT --prod=false"
   #   GitLab Pages: "rsync -a $BOUCLE_BUILD_OUTPUT/ /srv/pages/$$BRANCH/"
-  BOUCLE_DEPLOY_CMD: "npx wrangler pages deploy $BOUCLE_BUILD_OUTPUT --project-name $BOUCLE_DEPLOY_PROJECT --branch $$BRANCH"
+  BOUCLE_DEPLOY_CMD: "npx --yes wrangler pages deploy $BOUCLE_BUILD_OUTPUT --project-name $BOUCLE_DEPLOY_PROJECT --branch $$BRANCH"
   BOUCLE_DEPLOY_PROJECT: ""
   # Regex to extract the deployed URL from the deploy command's stdout
   BOUCLE_DEPLOY_URL_REGEX: "https://[a-z0-9.-]+\\.pages\\.dev"
@@ -412,13 +418,13 @@ default:
         return 1
       }
 
-      # ── node + npm (needed for wrangler/build/preview — and for pi) ──
+      # ── node + npm (needed by npm builds and wrangler deploys — and for pi) ──
       # Persists across runs on shell executor — only downloads once.
-      # Only install if something actually needs node.
+      # Only install if something actually needs node: the preview renders
+      # through Moli (a static binary), so enabling it must not pull node in.
       _NEED_NODE=0
       echo "$BOUCLE_DEPLOY_CMD" | grep -q wrangler && _NEED_NODE=1
       echo "$BOUCLE_BUILD_CMD"  | grep -q npm      && _NEED_NODE=1
-      [ "${BOUCLE_PREVIEW_DISABLE:-false}" != "true" ] && _NEED_NODE=1
       if [ "$_NEED_NODE" = "1" ] && { ! command -v node &>/dev/null || ! command -v npm &>/dev/null; }; then
         echo "Installing Node.js (shell executor has no image support)..."
         NODE_VER="v22.23.2"
@@ -648,41 +654,6 @@ default:
         curl -fsSL "https://raw.githubusercontent.com/DeusData/codebase-memory-mcp/main/install.sh" | bash 2>/dev/null || true
       fi
 
-      # ── wrangler (only for jobs that deploy: worker + deploy) ──────
-      # BOUCLE_DEPLOY_CMD is a global var that always contains wrangler,
-      # so the old grep check installed it on every job. Gate on job name
-      # instead — only worker (preview deploy) and deploy (prod deploy) use it.
-      case "$CI_JOB_NAME" in
-        worker|deploy)
-          if echo "$BOUCLE_DEPLOY_CMD" | grep -q "wrangler" && ! command -v wrangler &>/dev/null; then
-            echo "Installing wrangler (job: $CI_JOB_NAME)..."
-            npm install -g wrangler 2>/dev/null || true
-          fi
-          ;;
-      esac
-      # ── codebase-memory-mcp (codebase knowledge graph) ──
-      # Static binary — no node needed. codebase-memory-mcp: installed for repo indexing only (pi has no MCP support)
-      # Agents query it via CLI (`codebase-memory-mcp cli ...`) for code
-      # discovery (search_graph, trace_path, get_code_snippet, etc.) — pi
-      # does not load it as an MCP server.
-      if ! command -v codebase-memory-mcp &>/dev/null; then
-        echo "Installing codebase-memory-mcp..."
-        curl -fsSL "https://raw.githubusercontent.com/DeusData/codebase-memory-mcp/main/install.sh" | bash 2>/dev/null || true
-      fi
-
-      # ── wrangler (only for jobs that deploy: worker + deploy) ──────
-      # BOUCLE_DEPLOY_CMD is a global var that always contains wrangler,
-      # so the old grep check installed it on every job. Gate on job name
-      # instead — only worker (preview deploy) and deploy (prod deploy) use it.
-      case "$CI_JOB_NAME" in
-        worker|deploy)
-          if echo "$BOUCLE_DEPLOY_CMD" | grep -q "wrangler" && ! command -v wrangler &>/dev/null; then
-            echo "Installing wrangler (job: $CI_JOB_NAME)..."
-            npm install -g wrangler 2>/dev/null || true
-          fi
-          ;;
-      esac
-
       # ── Verify ────────────────────────────────────────────────────
       echo "=== Environment ==="
       node --version 2>/dev/null || echo "node: MISSING"
@@ -693,7 +664,6 @@ default:
       if command -v glab >/dev/null 2>&1; then glab version 2>/dev/null | head -1; else echo "glab: MISSING"; fi
       jcode --version 2>/dev/null || echo "jcode: MISSING"
       echo "BOUCLE_PROVIDER_PROFILE=${BOUCLE_PROVIDER_PROFILE:-ollama-cloud}"
-      case "$CI_JOB_NAME" in worker|deploy) echo "$BOUCLE_DEPLOY_CMD" | grep -q wrangler && { wrangler --version 2>/dev/null || echo "wrangler: MISSING"; } || echo "wrangler: not needed";; *) echo "wrangler: not needed (job: $CI_JOB_NAME)";; esac
       codebase-memory-mcp --version 2>/dev/null || echo "codebase-memory-mcp: MISSING"
       # Tools that ONLY the agents image provides. The before_script installs
       # none of them, so on a shell executor (which ignores `image:`) every

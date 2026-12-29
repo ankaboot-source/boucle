@@ -771,7 +771,7 @@ source_with_mock_forge() {
     forge_issue_labels_set() { :; }
     BOUCLE_DEPLOY_MODE=""
     BOUCLE_REVIEW_MODE=""
-    BOUCLE_DEPLOY_CMD="npx wrangler pages deploy public"
+    BOUCLE_DEPLOY_CMD="npx --yes wrangler pages deploy public"
     source lib/boucle.sh
     boucle_worker_should_deploy && echo "OK" || echo "FAIL"
   '
@@ -969,7 +969,7 @@ source_with_mock_forge() {
     forge_issue_labels_set() { :; }
     BOUCLE_DEPLOY_MODE=self
     BOUCLE_REVIEW_MODE=screenshot
-    BOUCLE_DEPLOY_CMD="npx wrangler pages deploy public"
+    BOUCLE_DEPLOY_CMD="npx --yes wrangler pages deploy public"
     source lib/boucle.sh
     boucle_worker_should_deploy && echo "OK" || echo "FAIL"
   '
