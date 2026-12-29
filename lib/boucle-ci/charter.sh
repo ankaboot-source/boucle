@@ -110,79 +110,22 @@ _charter_state() {
   esac
 }
 
-# _charter_scan_list <json-list> <doc> — print the first IID whose body carries
-# the EXACT marker line for <doc>, or nothing. Both listing shapes are accepted:
-# the normalized one ({iid,description}, forge_issue_list_closed_recent) and the
-# raw forge one ({number,body}, GitHub's forge_issue_list_all). Matching is
-# whole-line and anchored: a marker quoted inside prose is not a marker, and a
-# doc named CONTEXT.md never matches CONTEXT.md.bak.
-_charter_scan_list() {
-  local json="$1" doc="$2" marker rows=""
-  marker=$(_charter_marker "$doc")
-  rows=$(printf '%s' "$json" | jq -r --arg m "$marker" '
-    if type == "array" then
-      .[] | select(type == "object")
-      | select(has("pull_request") | not)
-      | select((.description // .body // "") | tostring
-          | split("\n")
-          | map(sub("[[:space:]]+$"; ""))
-          | any(. == $m))
-      | (.iid // .number // empty) | tostring
-    else empty end' 2> /dev/null) || rows=""
-  [ -n "$rows" ] || return 0
-  printf '%s\n' "$rows" | head -n 1
-}
-
 # _charter_issue_lookup <doc> — IID of the charter-bootstrap issue whose body
-# carries the marker for <doc>, in ANY state, or nothing when there is none.
+# carries the marker for <doc>, in ANY state (open or closed), or nothing when
+# there is none.
 #
-# The EXIT STATUS is the contract, exactly as the welcome-issue lookup documents
-# it (bin/forge/common.sh §Contract: welcome-issue lookup): 0 means the search
-# completed — empty stdout then means "none exists" — and non-zero means the
-# search itself could not answer. A caller MUST NOT read a failure as "none
-# exists".
-#
-# Neither forge exposes a marker search for this contract yet, so the search is
-# assembled from the two generic listings. The closed one is asked FIRST on
-# purpose: it is the only listing whose contract is honest on both backends
-# (non-zero exit on a failed search), so it doubles as the positive control for
-# the open listing, which answers `[]` on failure on GitLab (with a
-# `[boucle] skip:` line on stderr, the documented "array or why" contract of a
-# forge list helper) and silently on GitHub.
+# The lookup itself is forge-side (forge_marker_issue_lookup, contracted in
+# bin/forge/common.sh) because the marker is the dedup SOURCE OF TRUTH and a
+# listing assembled in the caller cannot see past its own page. The EXIT STATUS
+# is the contract: 0 means the search completed — empty stdout then means "none
+# exists" — and non-zero means the search could not answer. A caller MUST NOT
+# read a failure as "none exists": the pass creates nothing and the next sweep
+# retries.
 _charter_issue_lookup() {
-  local doc="$1" errf="" open="" closed="" rc=0 hit=""
-
-  declare -F forge_issue_list_all > /dev/null 2>&1 || return 1
-  declare -F forge_issue_list_closed_recent > /dev/null 2>&1 || return 1
-  errf=$(mktemp 2> /dev/null) || return 1
-
-  closed=$(forge_issue_list_closed_recent 2> "$errf") || rc=1
-  if [ "$rc" -eq 0 ]; then
-    open=$(forge_issue_list_all opened 2> "$errf") || rc=1
-  fi
-  if [ "$rc" -eq 0 ] && grep -q '^\[boucle\] skip:' "$errf" 2> /dev/null; then
-    # A list helper that could not answer says why on stderr and still prints
-    # an array; the skip line is the only way to tell the two apart.
-    rc=1
-  fi
-  rm -f "$errf" 2> /dev/null || true
-  # A listing that is not a JSON array did not answer, whatever its exit
-  # status: a throttle page, an error body or an empty reply MUST NOT be read
-  # as "no marker exists", or the pass would create a duplicate.
-  if [ "$rc" -eq 0 ]; then
-    printf '%s' "$closed" | jq -e 'type == "array"' > /dev/null 2>&1 || rc=1
-  fi
-  if [ "$rc" -eq 0 ]; then
-    printf '%s' "$open" | jq -e 'type == "array"' > /dev/null 2>&1 || rc=1
-  fi
-  [ "$rc" -eq 0 ] || return 1
-
-  hit=$(_charter_scan_list "$open" "$doc")
-  if [ -z "$hit" ]; then
-    hit=$(_charter_scan_list "$closed" "$doc")
-  fi
-  [ -z "$hit" ] || printf '%s\n' "$hit"
-  return 0
+  local doc="$1" marker
+  declare -F forge_marker_issue_lookup > /dev/null 2>&1 || return 1
+  marker=$(_charter_marker "$doc")
+  forge_marker_issue_lookup "$marker"
 }
 
 # _charter_body <doc> — the issue body for one missing doc: what the file must
@@ -387,9 +330,8 @@ boucle_charter_bootstrap_run() {
     echo "charter: WARN — forge_issue_create is unavailable — skipping this pass" >&2
     return 0
   fi
-  if ! declare -F forge_issue_list_all > /dev/null 2>&1 \
-    || ! declare -F forge_issue_list_closed_recent > /dev/null 2>&1; then
-    echo "charter: WARN — the forge issue listings are unavailable, so the dedup marker cannot be looked up — skipping this pass (a duplicate issue is worse than a late one)" >&2
+  if ! declare -F forge_marker_issue_lookup > /dev/null 2>&1; then
+    echo "charter: WARN — forge_marker_issue_lookup is unavailable, so the dedup marker cannot be looked up — skipping this pass (a duplicate issue is worse than a late one)" >&2
     return 0
   fi
   if ! declare -F chain_to_role > /dev/null 2>&1; then
