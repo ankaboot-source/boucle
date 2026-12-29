@@ -609,7 +609,7 @@ clear_llm_env() {
 @test "wiring: both retro roles are registered in jc with fallbacks, timeouts and the post guard" {
   run grep -Fq 'retro-impl) FALLBACK_MODEL="${BOUCLE_FALLBACK_MODEL_RETRO_IMPL:-deepseek-v4.1-flash}"' "$REPO/bin/jc"
   assert_success
-  run grep -Fq 'retro) FALLBACK_MODEL="${BOUCLE_FALLBACK_MODEL_RETRO:-glm-5.3-flash}"' "$REPO/bin/jc"
+  run grep -Fq 'retro) FALLBACK_MODEL="${BOUCLE_FALLBACK_MODEL_RETRO:-glm-5.4}"' "$REPO/bin/jc"
   assert_success
   run grep -Fq 'retro-impl) AGENT_TIMEOUT="12m"' "$REPO/bin/jc"
   assert_success

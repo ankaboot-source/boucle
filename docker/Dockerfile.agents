@@ -13,14 +13,18 @@
 #   - curl, jq, git, ca-certificates
 #   - make + g++                    — node-gyp (npm ci), and `make check`
 #   - procps + time                 — bin/jc peak-RSS accounting
-#   - glab 1.118.0                  — GitLab CLI (API calls)
-#   - gh 2.89.0                     — GitHub CLI (retro upstream posts, B4)
-#   - jcode v0.84.0                 — agent runtime (Rust binary, replaces opencode/pi)
+#   - glab 1.141.0                  — GitLab CLI (API calls)
+#   - gh 2.108.0                    — GitHub CLI (retro upstream posts, B4)
+#   - jcode v1.12.0                 — agent runtime (Rust binary, replaces opencode/pi)
 #   - codebase-memory-mcp           — knowledge-graph MCP server
+#   - moli 1.1.36                   — Rust browser: bin/render-preview (triage
+#                                     preview, worker screenshots) and
+#                                     bin/nav-assert (functional parcours)
 #   - mermaid + jsdom               — bin/check-mermaid (diagram syntax gate)
 #
 # The glab and jcode pins MUST match JCODE_VER / GLAB_VER in .gitlab-ci.yml's
-# before_script, and mermaid/jsdom MUST match bin/check-mermaid's defaults.
+# before_script, mermaid/jsdom MUST match bin/check-mermaid's defaults, and
+# MOLI_VERSION MUST match the BOUCLE_MOLI_VERSION default in bin/lib/moli.sh.
 # Those guards reinstall on a version mismatch, so a stale pin here does not
 # break the job — it silently re-downloads the binary on EVERY run and the
 # image stops paying for itself. test/runner-toolchain.bats fails on drift.
@@ -44,14 +48,16 @@ FROM node:22-slim
 #      unzip — bin/forge/github.sh unpacks artifact archives with it.
 #      xz-utils — the toolchain check requires `xz`; node:22-slim does not
 #      ship it, so the verify step failed with "MISSING: xz" on every build.
-#      chromium — the distribution's own build, used by bin/render-preview for
-#      the triage preview and the worker's screenshots. Baking it in is what
-#      lets those steps download nothing at job time; the previous
-#      @sparticuz/chromium pulled 103 MB from npm and extracted 191 MB into
-#      /tmp on every job, for an AWS-Lambda build of a browser Debian already
-#      packages.
-#      fonts — a Chromium without them renders every glyph as a box, which
-#      would silently ruin the screenshot the human approves the spec on.
+#      fonts — Moli is a browser too: without them it renders every glyph as a
+#      box, which would silently ruin the screenshot the human approves the
+#      spec on.
+#      libfontconfig1 — the LIBRARY moli is dynamically linked against
+#      (`ldd moli` lists libfontconfig.so.1), which node:22-slim does not ship.
+#      The fonts-* packages above are font FILES: they give moli something to
+#      render WITH, never the ability to start. Without this library every
+#      `moli` invocation dies with "error while loading shared libraries:
+#      libfontconfig.so.1" and exit 127, and the image cannot be built at all —
+#      the `moli --version` assertion below is what says so.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
@@ -65,17 +71,17 @@ RUN apt-get update \
         time \
         unzip \
         xz-utils \
-        chromium \
         fonts-dejavu-core \
         fonts-liberation2 \
         fonts-noto-color-emoji \
+        libfontconfig1 \
     && rm -rf /var/lib/apt/lists/*
 
 # glab — GitLab CLI
 # Keep in sync with GLAB_VER in .gitlab-ci.yml's before_script: that guard
 # reinstalls glab whenever the installed version differs, so a stale pin here
 # means every job re-downloads it and the bake buys nothing.
-ARG GLAB_VERSION=1.118.0
+ARG GLAB_VERSION=1.141.0
 RUN mkdir -p /tmp/glab \
     && curl -fsSL "https://gitlab.com/gitlab-org/cli/-/releases/v${GLAB_VERSION}/downloads/glab_${GLAB_VERSION}_linux_amd64.tar.gz" -o /tmp/glab.tar.gz \
     && tar -xzf /tmp/glab.tar.gz -C /tmp/glab \
@@ -89,7 +95,7 @@ RUN mkdir -p /tmp/glab \
 # in .gitlab-ci.yml's before_script (that guard reinstalls on mismatch, and
 # the before_script install is offline-safe: gh is fail-open for every
 # GitLab-native job).
-ARG GH_VERSION=2.89.0
+ARG GH_VERSION=2.108.0
 RUN mkdir -p /tmp/gh \
     && curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz" -o /tmp/gh.tar.gz \
     && tar -xzf /tmp/gh.tar.gz -C /tmp/gh \
@@ -102,10 +108,10 @@ RUN mkdir -p /tmp/gh \
 # .github/workflows/boucle.yml: that guard compares `jcode --version` to the
 # pin and reinstalls on a mismatch, so a stale pin here is a re-download on
 # every single job.
-# The version check runs with the same three env vars bin/jc exports: v0.84.0
+# The version check runs with the same three env vars bin/jc exports: jcode
 # phones home and prints a telemetry banner on first run, and an image build
 # is not the place to do either.
-ARG JCODE_VERSION=v0.84.0
+ARG JCODE_VERSION=v1.12.0
 RUN mkdir -p /tmp/jcode \
     && curl -fsSL "https://github.com/1jehuang/jcode/releases/download/${JCODE_VERSION}/jcode-linux-x86_64.tar.gz" -o /tmp/jcode.tar.gz \
     && tar -xzf /tmp/jcode.tar.gz -C /tmp/jcode \
@@ -123,27 +129,26 @@ RUN curl -fsSL https://raw.githubusercontent.com/DeusData/codebase-memory-mcp/ma
     | bash -s -- --dir=/usr/local/bin \
     || echo "codebase-memory-mcp install failed (non-fatal, before_script retries)"
 
-# Fail the build here, not at job time, if the browser is unusable. Debian
-# bookworm has published chromium ahead of its libc++/libunwind runtime deps
-# before (docker-library/python#991), which apt reports as unmet dependencies;
-# `apt-get install` alone would also succeed for a package that cannot start.
-# If this ever fires, the mitigations are, in order: rebuild once Debian's
-# mirrors catch up, add the missing libc++ packages explicitly, or move the
-# base image to node:22-trixie-slim (note: `node:22-slim` is bookworm-slim —
-# both tags resolve to the same digest).
-RUN chromium --version
-
-# agent-browser — the CLI bin/render-preview drives against the Chromium above.
-# Pinned: an unpinned install already bit us once, when @sparticuz/chromium
-# moved its exports to ESM in a minor bump and `headless` silently became
-# undefined.
-ARG AGENT_BROWSER_VERSION=0.37.1
-RUN npm install -g "agent-browser@${AGENT_BROWSER_VERSION}" \
-    && agent-browser --version
+# moli — single Rust binary behind bin/render-preview (triage preview and the
+# worker's screenshots) and bin/nav-assert (functional parcours). Baking it in
+# is what lets those steps download nothing at job time. Keep in sync with the
+# BOUCLE_MOLI_VERSION default in bin/lib/moli.sh: test/runner-toolchain.bats
+# fails on drift.
+# The archive is untrusted input: extract it into a dedicated empty directory,
+# never over anything else. `moli --version` makes the build fail HERE, not at
+# job time, if the release layout or its runtime dependencies are broken.
+ARG MOLI_VERSION=1.1.36
+RUN mkdir -p /tmp/moli \
+    && curl -fsSL "https://github.com/lexmount/moli/releases/download/v${MOLI_VERSION}/moli-x86_64-unknown-linux-gnu.tar.gz" -o /tmp/moli/moli.tar.gz \
+    && tar -xzf /tmp/moli/moli.tar.gz -C /tmp/moli \
+    && mv "/tmp/moli/moli-v${MOLI_VERSION}-x86_64-unknown-linux-gnu/moli" /usr/local/bin/moli \
+    && chmod +x /usr/local/bin/moli \
+    && rm -rf /tmp/moli \
+    && moli --version
 
 # mermaid + jsdom — the parser bin/check-mermaid runs the spec's `## Diagram`
 # section through (the diagram syntax gate). Baked in for the same reason as
-# chromium above: without it every triage job that carries a diagram would
+# moli above: without it every triage job that carries a diagram would
 # npm-install ~180 MB before it could answer a yes/no question. jsdom is not
 # optional — mermaid.parse() sanitizes labels through DOMPurify, which throws
 # on every flowchart when there is no DOM, and the gate would then report
@@ -160,7 +165,7 @@ RUN npm install -g "mermaid@${MERMAID_VERSION}" "jsdom@${JSDOM_VERSION}"
 # and dies on `make: not found` in a log that never names the image.
 RUN set -eu; \
     for t in node npm git jq curl python3 make g++ tar xz pgrep unzip \
-             chromium agent-browser glab gh jcode; do \
+             moli glab gh jcode; do \
       command -v "$t" > /dev/null 2>&1 || { echo "MISSING: $t" >&2; exit 1; }; \
     done; \
     [ -x /usr/bin/time ] || { echo "MISSING: /usr/bin/time" >&2; exit 1; }; \
@@ -170,9 +175,10 @@ RUN set -eu; \
     echo "toolchain ok"
 
 # default env for all boucle jobs
+# The AGENT_BROWSER_* pair that used to live here is gone with the stack it
+# configured: it pointed at /usr/bin/chromium, which this image no longer
+# installs, and Moli needs no sandbox flags — it is not a Chromium.
 ENV PATH="/usr/local/bin:${PATH}" \
-    GLAB_NO_UPDATE_NOTIFIER="true" \
-    AGENT_BROWSER_EXECUTABLE_PATH="/usr/bin/chromium" \
-    AGENT_BROWSER_ARGS="--no-sandbox,--disable-dev-shm-usage"
+    GLAB_NO_UPDATE_NOTIFIER="true"
 
 WORKDIR /workspace
