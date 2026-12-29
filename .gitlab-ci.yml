@@ -323,7 +323,8 @@ variables:
     - .boucle-state/**/skills-used.json
 
 # ── Default: the pre-baked agents image (docker/Dockerfile.agents) ───────────
-# The shared runner is a docker executor. The image is node:22-slim plus the
+# The shared runner is a docker executor. The image is node:22-trixie-slim
+# (Debian trixie, glibc 2.41 — merman-cli needs 2.38) plus the
 # toolchain every agent job needs (glab, jcode, moli, merman-cli, python3,
 # make/g++, codebase-memory-mcp); the before_script below reinstalls only what
 # a SHELL executor would be missing, since a shell executor ignores `image:`
@@ -1505,8 +1506,8 @@ retro:
 # excluded. gitlab-pages keeps this job: `pages` needs its artifact.
 #
 # No `image:` override, on purpose: this job runs the default BOUCLE_BUILD_CMD
-# (`npm ci && npm run build`). On a bare node:22-slim — which is
-# debian:bookworm-slim, so no make and no compiler — any dependency with a
+# (`npm ci && npm run build`). On a bare node slim image — a Debian
+# slim base, so no make and no compiler — any dependency with a
 # node-gyp step died with `gyp ERR! ... make: not found`. The agents image
 # carries the build toolchain, so inherit it.
 build-site:
