@@ -182,8 +182,10 @@ env:
   # MUST stay in sync with the .gitlab-ci.yml default and LOOP.md: a build
   # without dependency install exits 127 ("astro: not found") on a fresh
   # runner — observed on a consumer, where every iteration burned
-  # on the same missing-node_modules failure.
-  BOUCLE_BUILD_CMD: ${{ vars.BOUCLE_BUILD_CMD || 'npm ci && npm run build' }}
+  # on the same missing-node_modules failure. `boucle-build` installs on
+  # demand and reuses an install only while package-lock.json and the Node
+  # major still match.
+  BOUCLE_BUILD_CMD: ${{ vars.BOUCLE_BUILD_CMD || 'boucle-build' }}
   BOUCLE_BUILD_OUTPUT: ${{ vars.BOUCLE_BUILD_OUTPUT || 'public' }}
   BOUCLE_DEPLOY_CMD: ${{ vars.BOUCLE_DEPLOY_CMD || 'npx wrangler pages deploy public --project-name=$BOUCLE_DEPLOY_PROJECT' }}
   BOUCLE_DEPLOY_PROJECT: ${{ vars.BOUCLE_DEPLOY_PROJECT || '' }}

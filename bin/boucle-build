@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# bin/boucle-build — the default BOUCLE_BUILD_CMD.
+#
+# Every worker iteration used to reinstall the dependency tree (`npm ci &&
+# npm run build`), even when the lockfile had not moved since the previous
+# iteration built the very same tree. This helper keeps the install when the
+# tree still describes the project, and always runs the build:
+#
+#   reusable  → `npm run build`
+#   otherwise → `npm ci`, stamp, `npm run build`
+#
+# The tree is reusable when ALL of these hold:
+#   1. `node_modules` exists and carries `.boucle-build-stamp`, holding
+#      `<sha256 of package-lock.json> <Node major>` for the install that
+#      produced it;
+#   2. that stamp equals what the current lockfile and Node major compute (a
+#      native addon built for another Node major is not a reusable tree);
+#   3. no file under `node_modules` is newer than the stamp.
+#
+# (3) is the honesty guard, not an optimisation: an undeclared `npm install
+# --no-save`, a hand patch, or a file written into the tree after the install
+# leaves something newer behind, so the next gate run reinstalls. The build
+# gate still proves a build from a clean install, never a build on top of
+# whatever an agent left in the tree.
+#
+# The stamp lives INSIDE `node_modules`, so `rm -rf node_modules` takes it
+# with the tree it describes. It is written only after `npm ci` exited 0 —
+# `set -e` aborts before that write — so a failed install never leaves a
+# stamp that would bless a partial tree. A failed **build** keeps the stamp
+# on purpose: the install was fine, and the next iteration must not pay for
+# it twice.
+#
+# Without a package-lock.json the script is `npm ci && npm run build`, the
+# previous default, and writes no stamp (`npm ci` fails there, as it always
+# did).
+#
+# Self-sufficient on purpose: the build gate evals this command verbatim on a
+# possibly fresh runner, so it installs what it needs.
+set -euo pipefail
+
+sha256_of() {
+  # sha256sum on Linux runners, shasum -a 256 on macOS.
+  if command -v sha256sum > /dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum > /dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    echo "[boucle] build: needs sha256sum or shasum -a 256 to fingerprint package-lock.json" >&2
+    return 1
+  fi
+}
+
+if [ ! -f package-lock.json ]; then
+  echo "[boucle] build: no package-lock.json — npm ci && npm run build, no install reuse"
+  npm ci
+  npm run build
+  exit 0
+fi
+
+node_major=$(node --version)
+node_major=${node_major#v}
+node_major=${node_major%%.*}
+
+stamp="node_modules/.boucle-build-stamp"
+want="$(sha256_of package-lock.json) ${node_major}"
+
+stamp_want=""
+if [ -f "$stamp" ]; then
+  stamp_want=$(cat "$stamp" 2> /dev/null || true)
+fi
+
+reuse_reason=""
+if [ ! -d node_modules ]; then
+  reuse_reason="node_modules is absent"
+elif [ -z "$stamp_want" ]; then
+  reuse_reason="node_modules carries no install stamp"
+elif [ "$stamp_want" != "$want" ]; then
+  reuse_reason="package-lock.json or the Node major changed since the install"
+elif [ -n "$(find node_modules -newer "$stamp" ! -path "$stamp" -print -quit)" ]; then
+  reuse_reason="node_modules holds files written after the install"
+fi
+
+if [ -z "$reuse_reason" ]; then
+  echo "[boucle] build: reusing node_modules (package-lock.json unchanged, node ${node_major}) — npm ci skipped"
+else
+  echo "[boucle] build: npm ci — ${reuse_reason}"
+  npm ci
+  # Only a successful install reaches this line; a failing `npm ci` exits the
+  # script above, leaving no stamp for the next job to trust.
+  printf '%s\n' "$want" > "$stamp"
+fi
+
+npm run build

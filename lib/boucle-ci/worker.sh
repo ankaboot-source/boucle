@@ -719,7 +719,9 @@ EOF
       # cannot fix by editing project files. Say so in the feedback and the
       # note, so the next iteration (and the human) do not chase a phantom
       # code bug. Observed on a consumer: `npm run build` without `npm ci`
-      # burned every iteration with the same 127.
+      # burned every iteration with the same 127. The default command
+      # (`boucle-build`) installs on demand by construction; a custom one MUST
+      # install what it runs.
       local build_hint note_hint
       build_hint=""
       note_hint=""
@@ -729,10 +731,11 @@ EOF
 Exit 127 = command not found. This is an ENVIRONMENT problem, not a code bug:
 the build tool or its dependencies are missing on the runner (e.g. node_modules
 never installed), or BOUCLE_BUILD_CMD names a command that does not exist.
-BOUCLE_BUILD_CMD must install its own dependencies (default: npm ci && npm run
-build). Editing project files will NOT fix this — report it as an environment
+BOUCLE_BUILD_CMD must install its own dependencies (default: boucle-build,
+which runs npm ci when node_modules no longer matches package-lock.json).
+Editing project files will NOT fix this — report it as an environment
 issue instead of churning code."
-        note_hint=" Exit 127 = command not found — likely BOUCLE_BUILD_CMD missing its dependency install (default: \`npm ci && npm run build\`), not a code bug."
+        note_hint=" Exit 127 = command not found — likely BOUCLE_BUILD_CMD missing its dependency install (default: \`boucle-build\`), not a code bug."
       fi
       {
         tail -c 4000 "$build_log" 2> /dev/null | sed 's/\x1b\[[0-9;]*m//g'
