@@ -817,7 +817,11 @@ doctor to its own schedule, set the project variable
 only when it carries `BOUCLE_DOCTOR_SCHEDULE=true`. The strict mode is never
 turned on by the engine — `bin/doctor` reports a strict mode with no marked
 schedule (the doctor would never run) and, while the mode is off, the other
-active schedules that also run the doctor.
+active schedules that also run the doctor. GitLab shows a schedule's
+variables to a Maintainer, an Owner or the schedule owner only: with any
+other account, `bin/setup` reports that it cannot read the mark instead of
+marking the schedule, and `bin/doctor` reports that it cannot confirm the
+doctor's own schedule instead of a verdict.
 
 **The doctor does not depend on your stage layout.** Its declaration carries
 `needs: []`, so it is a DAG root and MUST start as soon as a schedule pipeline
