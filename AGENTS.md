@@ -169,8 +169,8 @@ boucle workflow adapted for interactive execution:
    prints; or a feature branch) with conventional commits referencing the
    issue (`(#<iid>)`).
 3. **Lessons** — if the harness discovers a new class of mistake, it adds
-   a `LESSONS.yml` entry (running the four-point admission test, stating
-   the justification on stdout/inline).
+   a `LESSONS.yml` entry (walking the admission path, stating which step
+   applies and why on stdout/inline).
  4. **Review** — the harness reviews its own work against the acceptance
     criteria. When `bin/boucle front-impact` exits `0` (front impact proven
     or undetermined, see step 5), it MUST produce a **preview screenshot**
@@ -256,7 +256,7 @@ the retro.
   attachment tooling and the reviewer's screenshot grading read the MR
   only, so evidence that lives elsewhere makes the MR unauditable by the
   pipeline.
-- **NEVER** bypass the `LESSONS.yml` admission test when adding a lesson.
+- **NEVER** bypass the `LESSONS.yml` admission path when adding a lesson.
 
 ### Why
 
@@ -354,29 +354,38 @@ A lesson prevents a **class** of mistakes from recurring. It is NOT:
 - A one-off discovery ("directory X was missing from `SYNC_PATHS`") — if
   the fix is a one-line code change, the doc adds noise.
 
-### Admission test (a new entry MUST pass all four)
+### Admission path (a new class of mistake)
 
-1. **Class, not instance** — it describes a *class* of mistakes, not one
-   incident. If it only makes sense with the incident's specifics (line
-   numbers, variable names, SHAs), it is a bug report.
-2. **Recurrence without the doc** — an agent or CI step would plausibly
-   repeat this mistake *without* reading this doc. If the code fix alone
-   prevents recurrence, do not add a lesson.
-3. **Stable** — true regardless of current code state. No line numbers, no
-   transient config values, no "until X" clauses.
-4. **Not already covered** — not a restatement of an existing lesson or a
-   charter-doc rule.
+A new class of mistake goes through three conditions and then a three-step path.
 
-If an entry fails any test, fix the code and move on — do not add a
-lesson. The worker MUST justify a new entry against this test (state the
-justification on stdout); the reviewer MUST reject entries that fail it.
+**Conditions** — the class MUST be:
 
-### Which file (a fifth question, only in a consumer repo)
+1. **A class, not an instance** — it describes a *class* of mistakes, not one incident. If it only makes sense with the incident's specifics (line numbers, variable names, SHAs), it is a bug report.
+2. **Stable** — true regardless of current code state. No line numbers, no transient config values, no "until X" clauses.
+3. **Not already covered** — not a restatement of an existing prompt lesson, and not a class an `enforced_by` entry already records.
+
+**The path** — walk these steps in order and stop at the first that applies. The worker states on stdout which step applies and why; the reviewer checks that choice.
+
+1. **Code prevents it.** A code change makes the class impossible: a guard, a default, a removed path. Fix the code. No lesson, no check.
+2. **A command detects it.** Code cannot prevent it (an agent or a person will write new code, configuration or prompt text that can recreate it), but a deterministic check can decide it on an artefact: the diff, the CI files, the shell source, the agent output, a fixture. Write or extend the check — a bats test, a `bin/check-*` rule, a linter configuration, the consumer's own test or gate — and record the class as an `enforced_by` entry. No prompt text.
+3. **Neither.** The `❌` needs a judgement no command can apply. Write a prompt lesson (`title`, `❌`, `✅`). It is injectable and counts against the cap.
+
+A class that fits no step is not a lesson: fix the code and move on.
+
+**The check contract** (step 2). A check MUST:
+
+- fail on the known bad instance and pass on the known good one — the bad instance is part of the check: a fixture, a negative test case, or a documented command whose non-zero exit was observed;
+- run where the repository's quality gate runs — `make check` in the engine repository, the consumer's CI or `BOUCLE_GATE_COMMAND` in a consumer;
+- cite the lesson it enforces with the exact text `lesson #<N>`, in a comment or a test name.
+
+**The cap.** The number of injectable lessons (prompt lessons) in a file MUST NOT exceed 121. `bin/check-lessons` fails above it. To add a prompt lesson when the cap is reached, make room first: enforce a lesson with a check (`enforced_by`), merge two lessons that state the same rule (`merged_into`), or prune one that no longer applies (`pruned`). NEVER delete a lesson to get under the cap without stating on stdout which rule replaces it. An `enforced_by` entry does not count.
+
+### Which file (consumer repos only)
 
 Lessons live in **two** files and both are injected into every prompt
 (see [LOOP.md](LOOP.md) § "Lessons — two files, one name"):
 
-5. **Repo-specific or universal?** Would this entry be *noise* in another
+**Repo-specific or universal?** Would this entry be *noise* in another
    repository — does it name this project's stack, test harness or deploy?
    - **Yes, noise elsewhere** → `LESSONS.yml` at the repo root. That file is
      the consumer's own. Validate with
@@ -392,13 +401,18 @@ Lessons live in **two** files and both are injected into every prompt
 
 ### When a lesson is proposed
 
-Two triggers, and **silence is the expected outcome of both**:
+Three triggers, and **a new prompt lesson is the exception, not the rule**:
 
 - **At escalation** — the reviewer emits a candidate on the final iteration;
   the worker validates and commits it.
 - **On recovery** — the worker is asked for one when it is fixing a failed
   iteration (iteration ≥ 2), where the delta between what failed and what
   worked is visible in `iterations.md` and `state.md`'s *Tried and rejected*.
+- **On a declared violation** — the reviewer's `Violated lessons:` line names
+  a lesson that was in the worker's prompt although the work reproduced its
+  `❌`: a text rule did not prevent the mistake. The worker walks the admission
+  path from step 2 — a check, not another text rule ([LOOP.md](LOOP.md)
+  § Which lessons a prompt carried).
 
 A **first-pass success proposes nothing**. Distilling from a run that simply
 worked fills the file with restatements of the charter, and distilling only
@@ -424,19 +438,26 @@ and `✅` (DO) keys. The YAML format enables automated validation
 - `✅` — the correct pattern (one or more DO entries).
 - `pruned: true` — the lesson is obsolete (gap preserved, never renumber).
 - `merged_into: N` — the lesson was merged into lesson #N (gap preserved).
+- `enforced_by: <path>` — a deterministic check enforces this lesson; it is never injected and does not count against the cap.
 
 **How to add a lesson** (worker → reviewer → CI gate):
-1. The worker runs the four-point admission test above and states on stdout
-   which tests the new lesson passes.
-2. The worker adds the entry to LESSONS.yml with the next available number
+1. The worker MUST justify a new entry against the conditions and the path
+   above (state the justification on stdout).
+2. The worker adds an entry in the form the path selected — a prompt lesson
+   (`title`, `❌`, `✅`) or an `enforced_by` entry (`title`, `enforced_by`,
+   `reason`) — to LESSONS.yml with the next available number
    (or reuses a pruned/merged gap only if the class is identical). Re-check
    that next free number against `origin`'s default branch immediately before
    committing — two lanes racing is the observed cause of duplicates.
    Duplicate top-level numbers fail `bin/check-lessons` (and therefore CI).
-3. The reviewer verifies the admission test passes and the format is correct.
-4. `bin/check-lessons` (CI gate) validates: format (title + ❌ + ✅), no
-   `Context:` narratives, no SHA/issue/line numbers, sequential numbering,
-   cross-references valid, and flags potential duplicates by keyword overlap.
+3. The reviewer checks the conditions, the step of the admission path the
+   worker chose, and the form.
+4. `bin/check-lessons` (CI gate) validates: form, the enforced link (the check
+   exists), the reverse link (the check cites `lesson #<N>`), wiring (in
+   `make check` or the CI check job), the cap (at most 121 injectable
+   lessons), no `Context:` narratives, no SHA/issue/line numbers, sequential
+   numbering, cross-references valid, and flags potential duplicates by
+   keyword overlap.
 
 **Never renumber** — a pruned or merged entry leaves a gap, not a shift.
 Cross-references from `.gitlab-ci.yml`, `bin/jc`, and agent prompts use

@@ -1027,6 +1027,27 @@ boucle_cost_summary() {
    ' "$file" 2> /dev/null || true
 }
 
+# Comma-separated list in, JSON array of strings out (`[]` when empty). No jq
+# dependency, matching boucle_health_record: the health row must never break
+# the loop.
+boucle_json_array() {
+  local list="${1:-}" items
+  if [ -z "$list" ]; then
+    printf '[]'
+    return 0
+  fi
+  items=$(printf '%s' "$list" | tr ',' '\n' \
+    | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
+    | grep -v '^$' \
+    | sed 's/.*/"&"/' \
+    | paste -sd, - 2> /dev/null || true)
+  if [ -z "$items" ]; then
+    printf '[]'
+  else
+    printf '[%s]' "$items"
+  fi
+}
+
 # ── Loop-health measurement (#52) ─────────────────────────────────────
 # Append one JSONL line per agent run to .boucle-state/<issue>/health.jsonl.
 # Derived from what bin/jc already emits ([boucle:metrics], [boucle:prompt],
@@ -1099,12 +1120,20 @@ boucle_health_record() {
 # merger: merged/conflict). One line per stage outcome.
 boucle_health_outcome() {
   local iid="$1" role="$2" outcome="$3" detail="${4:-}"
+  local violated="${5:-}" declared="${6:-}"
   local file="${BOUCLE_WORKSPACE:-.}/.boucle-state/${iid}/health.jsonl"
   mkdir -p "$(dirname "$file")" 2> /dev/null || true
-  local ts
+  local ts extra=""
   ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  printf '{"timestamp":"%s","role":"%s","outcome":"%s","detail":"%s"}\n' \
-    "$ts" "$role" "$outcome" "$detail" \
+  if [ -n "$declared" ]; then
+    case "$declared" in
+      true) declared=true ;;
+      *) declared=false ;;
+    esac
+    extra=$(printf ',"violated":%s,"violations_declared":%s' "$(boucle_json_array "$violated")" "$declared")
+  fi
+  printf '{"timestamp":"%s","role":"%s","outcome":"%s","detail":"%s"%s}\n' \
+    "$ts" "$role" "$outcome" "$detail" "$extra" \
     >> "$file" 2> /dev/null || true
   boucle_metrics_sync_health "$iid" || true
 }
@@ -1452,6 +1481,8 @@ boucle_metrics_row() {
     ([.[] | select(has("iteration")) | .iteration] | map(select(type == "number"))) as $iters
     | ([.[] | select(has("skills")) | .skills[]] | unique) as $skills
     | ([.[] | select(has("lessons")) | .lessons[]] | unique) as $lessons
+    | ([.[] | select(.role == "reviewer" and .violations_declared == true)]) as $vrows
+    | ([$vrows[] | (.violated // [])[]] | unique) as $violations
     | ([.[] | select(has("arm")) | .arm] | map(select(. != null and . != "")) | last // "full") as $arm
     | ([.[] | select(has("setup_fail")) | .setup_fail] | map(select(. != null and . != ""))) as $setup
     | ([.[] | select(has("outcome"))]) as $outcomes
@@ -1483,7 +1514,11 @@ boucle_metrics_row() {
         # could NOT measure instead of leaving the reader to infer it from an
         # absent key. Additive too — schema-1 and schema-2 keys keep their
         # names and meaning.
-        schema: 3,
+        # 4 adds the violated-lesson keys: violations / violations_n /
+        # runs_violations_declared / runs_pass_with_violations — what the
+        # reviewer DECLARED the work violated, the companion of the lessons
+        # keys. Additive as well.
+        schema: 4,
         timestamp: $ts,
         project: $project,
         issue: $iid,
@@ -1516,6 +1551,17 @@ boucle_metrics_row() {
         runs_lessons_default: ([.[] | select(.lessons_source == "default")] | length),
         runs_lessons_withheld: ([.[] | select(.lessons_source == "withheld")] | length),
         runs_lessons_unbuilt: ([.[] | select(.lessons_source == "unbuilt")] | length),
+        # What the reviewer DECLARED the work violated: the union of `violated`
+        # over the reviewer rows where the Violated lessons line was written
+        # (violations_declared == true). Only declared rows count — an issue
+        # with none is unmeasured, never clean, and its empty union says
+        # nothing was declared rather than nothing was violated. A PASS that
+        # names a violation is recorded as is and counted in
+        # runs_pass_with_violations, never overridden.
+        violations: $violations,
+        violations_n: ($violations | length),
+        runs_violations_declared: ($vrows | length),
+        runs_pass_with_violations: ([$vrows[] | select(.outcome == "PASS" and ((.violated // []) | length) > 0)] | length),
         setup_failures: ($setup | length),
         setup_failure_families: ($setup | unique),
         human_spec: $spec,
@@ -1585,7 +1631,7 @@ boucle_metrics_gap_row() {
     --arg reason "$reason" \
     --argjson max_iter "$max_iter" \
     '{
-       schema: 3,
+       schema: 4,
        timestamp: $ts,
        project: $project,
        issue: $iid,
@@ -1605,6 +1651,10 @@ boucle_metrics_gap_row() {
        runs_lessons_default: 0,
        runs_lessons_withheld: 0,
        runs_lessons_unbuilt: 0,
+       violations: [],
+       violations_n: 0,
+       runs_violations_declared: 0,
+       runs_pass_with_violations: 0,
        setup_failures: null,
        setup_failure_families: [],
        human_spec: null,
