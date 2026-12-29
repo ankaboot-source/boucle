@@ -554,6 +554,38 @@ worker iterations on a gate that cannot change outcome.
   `boucle:human` with a structured diagnostic (`gate-failure` — side `model`;
   `gate-timeout` — side `unknown`).
 
+**A gated review is not the ungated review plus a fact.** With
+`BOUCLE_GATE_EVIDENCE` set, `build_prompt` REPLACES the instruction to test
+the deployed preview wholesale with the instruction to grade ONLY what the
+gate cannot check, each criterion at its primary source (the deployed
+preview for what the human sees, the MR diff and screenshots for the rest),
+and never to fetch a page to reproduce a gate check. What the gate cannot
+check is unchanged and still graded: conformance to the spec as amended by
+human comments, must-haves, non-goals, doc conformance and completeness,
+lessons validation, scope discipline, readability, and the
+insufficient-spec abstention. The reviewer MUST NOT re-run the gate command,
+MUST NOT fail a criterion on the gate's behalf (the gate is not an acceptance
+criterion and never appears in the checklist), and MUST NOT pass a verdict on
+the gate alone — a missing must-have, an unaddressed human amendment or a
+violated non-goal is still a FAIL. The agent file
+(`.jcode/agents/reviewer.md`) states the same two modes: its preview-testing
+step and `curl` recipes are for the ungated review; in a gated review they
+run only for a criterion the gate cannot check. Without
+`BOUCLE_GATE_EVIDENCE` the reviewer prompt is byte-for-byte the ungated one.
+
+**The diff-size result rides the gate.** When `BOUCLE_MAX_DIFF_LINES` is
+enabled, a gate PASS measures the diff with the worker gate's own yardstick
+(`bin/diff-size`, on the head the gate just checked out) and the reviewer
+prompt carries the measure as a second established fact
+(`BOUCLE_DIFF_SIZE_EVIDENCE` — the count and the configured limit; whether
+the diff is within the limit was decided by the worker stage under the
+effective limit, which this stage does not re-derive). The reviewer MUST NOT
+re-derive the line count and MUST NOT turn the size of the diff into a
+criterion. An ungated review is delivered no diff-size fact: nothing is
+checked out for it and its prompt stays unchanged — the limit still stops an
+oversized diff before review. A measurement problem (git failure, malformed
+limit) yields no fact and never blocks or reshapes a review.
+
 ```mermaid
 flowchart TD
     A[Reviewer stage] --> B{BOUCLE_GATE_COMMAND set?}
@@ -563,7 +595,11 @@ flowchart TD
     D -- no --> H[boucle:human — gate-unavailable]
     D -- yes --> E[Run gate command]
     E --> F{GATE_STATUS}
-    F -- PASS --> G[Post pass note<br/>reviewer runs with BOUCLE_GATE_EVIDENCE]
+    F -- PASS --> G[Post pass note<br/>reviewer runs gated — grades only what the gate cannot check]
+    G --> G2{diff-size limit enabled?}
+    G2 -- yes --> G3[Measure the diff<br/>hand the count as a second fact]
+    G2 -- no --> M[Reviewer prompt carries the gate fact only]
+    G3 --> M
     F -- FAIL or TIMEOUT --> I[Post block note with log tail]
     I --> J{"iteration < MAX?"}
     J -- yes --> K[Re-trigger worker with BOUCLE_GATE_FEEDBACK]
@@ -794,6 +830,38 @@ alerts). When you add stages before `verify`, the doctor still runs; if you
 need a consumer job to *block* an engine job, express it with an explicit
 `needs:` edge, never with stage ordering.
 
+#### Agents image (`agents-image`)
+
+`docker.io/ankabootops/boucle-agents:latest` is a cache: each tool it bakes
+in is a download a job no longer makes. The `agents-image` job of
+`.github/workflows/boucle.yml` keeps it equal to `docker/Dockerfile.agents`. On
+a push to the default branch it rebuilds and pushes the image when an input of
+the image changed — the Dockerfile, or a file whose pin it must match
+(`.gitlab-ci.yml`, `bin/lib/moli.sh`, `bin/check-mermaid`) — and otherwise
+stops before building. It publishes `:<commit>` (immutable) and `:latest`.
+
+It rebuilds on change, never only on release: a release-only rebuild leaves the
+image on the previous tool between a pin bump and the release, which is the
+failure this job removes.
+
+A human may publish on demand: run the workflow with `BOUCLE_ROLE=agents-image`
+(Actions → boucle → Run workflow). A manual run rebuilds unconditionally — it
+carries no pushed range to diff — and the step summary says the trigger was
+manual, never a force-push. It is gated on the default branch like the push
+path: a manual run from a feature branch must NOT publish `:latest` from
+unmerged work.
+
+| Secret | Required to | Missing means |
+|---|---|---|
+| `DOCKERHUB_USERNAME` | push the image | the job builds and verifies the image, then fails naming the missing secret |
+| `DOCKERHUB_TOKEN` | push the image (write scope on the `ankabootops` namespace) | same |
+
+A missing secret is never a quiet skip: the published image would keep the
+tools of the last manual build while every agent job re-downloads what the
+image should have provided. `bin/check-agents-image <image>` compares a
+published image with the Dockerfile at any time; it needs no credential to
+pull a public image.
+
 ## Ops consumer (fleet over SSH)
 
 An ops consumer runs the loop against a real fleet of Linux hosts (an Ansible
@@ -826,6 +894,7 @@ release-tag pattern guard. The variables of this lane:
 |---|---|---|
 | `BOUCLE_PROFILE` | `site` | `ops` selects this lane (set by `bin/setup --profile ops`). |
 | `BOUCLE_OPS_RUNS_ON` | — (required) | Runner label of the credential-holding jobs. |
+| `BOUCLE_OPS_RELEASE_ACTOR` | — (required on GitHub) | GitHub login of the only account allowed to create release tags. The `boucle-release-tags` ruleset bypasses its `creation` rule for exactly that `User` (mode `always`); every other identity, the loop's bot included, is refused. Ignored on GitLab. |
 | `BOUCLE_OPS_RUNNER_IP` | — (required at setup) | Stable egress IP of that runner, printed in the `from=` restriction of `authorized_keys`. |
 | `BOUCLE_OPS_EGRESS_URL` | — (optional) | HTTPS URL of the IP-echo endpoint `bin/setup --ops-detect-egress` asks. The engine names no third-party endpoint of its own: without this variable the helper refuses. Run it ON the dedicated ops runner, where the detected address is the one `from=` MUST allow. |
 | `BOUCLE_OPS_INVENTORY` | `ops/inventory.yml` | Inventory path in the consumer repo, read from the default branch. |
@@ -843,29 +912,54 @@ the forge before the first issue runs. It MUST be idempotent: every step is
 create-or-verify, and a re-run refreshes values in place instead of creating a
 second environment, tag rule, key or variable.
 
-Run it non-interactively with the two values setup cannot discover:
+A re-run MUST NOT replace a repository variable the consumer configured. A
+derived default — the installer's own default, or a value detected on the
+machine running it (timezone, fallback models, default runner) — is written
+only when the variable does not exist yet, and the run prints one
+`  = <NAME> kept (existing value)` line per kept variable. A profile preset and
+every value passed in the run (`--flag` or `BOUCLE_*` environment variable) ARE
+written: the operator just chose them, so `BOUCLE_OPS_*` and the ops public-key
+variables are refreshed on every run. `BOUCLE_E2E_COMMAND` is the exception: the
+ops preset's own command is a derived default, so a re-run that passes no
+command keeps the consumer's e2e command. `bin/setup` fetches the repository's
+variable names once per run and stops before writing anything when that listing
+fails — it MUST NEVER guess between replacing a configured value and skipping a
+first-install default. See [README.md](README.md) §Install.
+
+Run it non-interactively with the values setup cannot discover:
 
 ```bash
 .boucle/bin/setup --profile ops \
   --ops-runner-tag <dedicated-runner-label> \
+  --ops-release-actor <github-login> \
   --ops-runner-ip <stable-egress-ip> \
   --ops-hosts host1.example.org,host2.example.org \
   --ops-accept-fingerprints
 ```
 
+`--ops-release-actor` (or `BOUCLE_OPS_RELEASE_ACTOR`) is the GitHub account
+allowed to create release tags, and is required on GitHub. On a
+single-account installation name your own account; where the loop has its own
+account, name the person who releases, never the loop's account. On GitLab the
+flag is not needed and the GitLab protection is unchanged.
+
 The installer REFUSES before provisioning, names every violated gate, and
 leaves an existing install untouched: `BOUCLE_OPS_RUNS_ON` unset,
 `BOUCLE_AUTOMERGE_ENABLED=true`, a release-tag pattern that also matches
-`boucle/*/discarded-*`, or a GitHub plan that cannot scope a secret to an
-environment (private repository on Free — use GitHub Team, or make the
-repository public). It never degrades to a weaker mode.
+`boucle/*/discarded-*`, on GitHub a `BOUCLE_OPS_RELEASE_ACTOR` that is missing,
+not a valid login or does not resolve to a user, or a GitHub plan that cannot
+scope a secret to an environment (private repository on Free — use GitHub
+Team, or make the repository public). It never degrades to a weaker mode.
 
 Provisioning creates or verifies:
 
-- protected release tags matching `BOUCLE_RELEASE_TAG_PATTERN` (default `v*`)
-  with creation limited to Maintainers, so the bot cannot create a release
-  tag. On GitHub this is a tag-target ruleset with the `creation` rule and no
-  bypass actor.
+- protected release tags matching `BOUCLE_RELEASE_TAG_PATTERN` (default `v*`).
+  On GitLab, creation is limited to Maintainers, so the loop's Developer bot
+  cannot create a release tag. On GitHub, this is a tag-target ruleset with
+  the `creation` rule whose ONLY bypass actor is the configured release actor
+  (`BOUCLE_OPS_RELEASE_ACTOR`, a `User`, mode `always`): that account may
+  create release tags, every other identity — the loop's bot included — is
+  refused by the `creation` rule.
 - default-branch push access limited to Maintainer (`push_access_level=40`),
   while merge access stays Developer (`30`) so the bot's MR merges keep
   working.
@@ -888,15 +982,28 @@ semantics (`boucle:awaiting-release`, release e2e fan-out) belong to #196 and
 are NOT implemented in this layer.
 
 Re-check the invariants with `bin/doctor --audit` (BLOCKER for each violated
-gate) and prove tag protection with:
+gate). On GitHub the audit reads `BOUCLE_OPS_RELEASE_ACTOR` from the repository
+variable, never from its own environment, and reports a missing actor, a
+ruleset with no bypass actor, or a bypass actor other than the configured one
+as a BLOCKER. When the configured account is also the loop's own identity it
+reports an ADVISORY: the tag rule does not hold the loop back, which is the
+documented design of a single-account installation, not a defect.
+
+Prove tag protection with:
 
 ```bash
-.boucle/bin/setup --profile ops --verify
+.boucle/bin/setup --profile ops --ops-release-actor <github-login> --verify
 ```
+
+On GitLab the flag is not needed and is ignored.
 
 `--verify` pushes a throwaway tag matching the pattern with the bot token.
 A rejection by the forge is a PASS; any other failure is a FAIL. If the tag
-slipped through, setup deletes it immediately and fails.
+slipped through, setup deletes it immediately and fails. On GitHub the probe
+MUST NOT push when the bot token's identity, asked of the forge with
+`GET /user`, is the configured release actor: the ruleset lets that identity
+through by design, so a push would prove nothing and would start `ops-apply`.
+`--verify` then reports the single-identity limitation instead.
 
 ### Agent environment allowlist (#202)
 
@@ -1194,6 +1301,7 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_GATE_COMMAND` | *(empty)* | Deterministic gate command run before the reviewer agent, on the MR head: exit `0` = PASS, any other exit blocks (reviewer never runs, issue returns to the worker with the log tail). Fail-closed. Empty = no gate. See §Deterministic gate. |
 | `BOUCLE_GATE_COMMAND_TIMEOUT` | `900` | Max seconds the gate command may run; exceeding it blocks (`TIMEOUT`, exit `124`). |
 | `BOUCLE_GATE_EVIDENCE` | *(empty)* | Auto-managed — the gate PASS fact injected into the reviewer prompt. Do not set manually. |
+| `BOUCLE_DIFF_SIZE_EVIDENCE` | *(empty)* | Auto-managed — the diff-size fact injected into a gated reviewer prompt (`BOUCLE_MAX_DIFF_LINES` > 0 and gate PASS: the count and the configured limit). Do not set manually. |
 | `BOUCLE_GATE_FEEDBACK` | *(empty)* | Auto-managed — the latest gate block note (marker + log tail) injected into the worker prompt. Do not set manually. |
 | `BOUCLE_MOLI` | *(empty)* | Explicit path to the Moli binary, bypassing PATH discovery (used by the test suite to inject a stub). The capability probe still runs: a Moli older than 1.1.29 has no `fetch --viewport` and is rejected. |
 | `BOUCLE_MOLI_VERSION` | `1.1.36` | Release downloaded when no binary is on PATH and none is cached. MUST match `ARG MOLI_VERSION` in `docker/Dockerfile.agents`. |
@@ -1213,6 +1321,9 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_DOCTOR_SCHEDULE` | *(schedule variable)* | Pipeline variable of the doctor's own schedule on GitLab, set to `true` by `bin/setup`. Read by the strict mode above; it is not a project variable. |
 | `BOUCLE_INTAKE_REFRESH` | `3600` | Minimum seconds between two computations of the 24 h intake summary (webhook events and role pipelines). Stored in `BOUCLE_INTAKE_SUMMARY`; shown on the status board. A non-numeric value falls back to the default. See §Intake noise. |
 | `BOUCLE_INTAKE_SUMMARY` | *(auto-managed)* | `<epoch>\|webhook=<n> role=<m> total=<k> complete=<0\|1>`, written by the doctor and read by the status board. Do not set by hand. |
+| `BOUCLE_RELATED_ENABLED` | `true` | Inject related past issues into the triage prompt. `false` = no forge call, unchanged prompt; the agent's `show` and `search` commands keep working. See §Related past issues. |
+| `BOUCLE_RELATED_MAX` | `3` | Maximum number of similar issues injected. Cited issues come on top, within 5 issues in total. A non-integer value falls back to the default. |
+| `BOUCLE_RELATED_MIN_SCORE` | `0.30` | Minimum similarity score. Raise it when unrelated issues are injected, lower it when related ones are missed. A non-numeric value falls back to the default. |
 | `BOUCLE_INTAKE_MAX_PAGES` | `20` | Upper bound on the pages of 100 jobs the GitLab intake count reads. Past it the summary reports lower bounds (`complete=0`). |
 | `BOUCLE_MAX_ITERATIONS` | `5` | Max worker re-runs per issue before escalation. |
 | `BOUCLE_MAX_DIFF_LINES` | `0` | Mechanical diff-size limit (#345): max changed lines (additions + deletions) allowed on a worker branch before deploy/MR/review. `0` = disabled (no git/forge call, behaviour strictly unchanged). Over the limit the reviewer is NOT invoked: a machine note is posted and the issue is routed back to triage to split the spec (branch commits preserved). A per-issue human reply `limit: <n>` or `limit: off` overrides it. See §Diff-size limit. |
@@ -1229,7 +1340,7 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_UPSTREAM_REPO` | `ankaboot-source/boucle` | Target repository for the retro's upstream proposals. |
 | `BOUCLE_UPSTREAM_TOKEN` | *(unset, secret)* | GitHub PAT (`public_repo` scope) used to post upstream. Set as a **masked** variable; never defaulted. Unset → the retro is skipped cleanly + `bin/doctor --audit` advisory. On the upstream repo itself (dogfood), the retro falls back to its own GitHub `BOUCLE_TOKEN` — no second token needed; a GitLab `BOUCLE_TOKEN` is NEVER reused (GitLab credential). |
 | `BOUCLE_GITHUB_TOKEN` | *(unset, secret)* | Optional GitHub PAT used ONLY to authenticate the before_script's toolchain downloads (jcode/gh release tarballs) — anonymous downloads share a 60/h-per-IP rate limit, and on a shared runner one throttled neighbour 504s every job (#188). Any valid token raises the limit to 5000/h; no repo scope needed. Set as a **masked** variable. Fallbacks when unset: `BOUCLE_UPSTREAM_TOKEN` (if the retro already provides one), then the `GITHUB_TOKEN` GitHub Actions injects natively. NEVER point it at the forge `BOUCLE_TOKEN` (a GitLab PAT on GitLab consumers). |
-| `BOUCLE_MODEL_RETRO` / `BOUCLE_MODEL_RETRO_IMPL` | `glm-5.3-flash` / worker model | Per-role model overrides (the existing `BOUCLE_MODEL_<ROLE>` pattern in `bin/jc`); `retro-impl` defaults to the worker model. |
+| `BOUCLE_MODEL_RETRO` / `BOUCLE_MODEL_RETRO_IMPL` | `glm-5.4` / worker model | Per-role model overrides (the existing `BOUCLE_MODEL_<ROLE>` pattern in `bin/jc`); `retro-impl` defaults to the worker model. |
 | `BOUCLE_RETRO_DRY_RUN` | `false` | Analyse and log without posting anything (consumer tests). The run **still records** a `retros.jsonl` row (`dry_run: true`), so the cadence advances — otherwise every sweep would look like a first run and the doctor would chain a 30-step retro after each one. Only the anti-accumulation close and T2 are skipped. |
 | `BOUCLE_RETRO_FORCE` | `false` | Operator escape hatch: a manually dispatched `retro` job skips the threshold re-check and runs NOW. The doctor NEVER reads it — FORCE can never make the periodic trigger fire early. Enabled/dry-run guards still apply. |
 | `BOUCLE_DOCTOR_ADAPTIVE` | `true` | Skip the full sweep when the board has not moved since the last check. |
@@ -1257,11 +1368,11 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_FALLBACK_PROVIDER` | *(empty)* | Fallback provider profile name; empty = disabled. Requires `BOUCLE_FALLBACK_BASE_URL` + `BOUCLE_FALLBACK_API_KEY` (masked). Retries on exit-4 (provider down / quota exhausted) before escalating. |
 | `BOUCLE_FALLBACK_BASE_URL` | *(empty)* | Fallback provider endpoint (OpenAI-compatible). |
 | `BOUCLE_FALLBACK_API_KEY` | *(empty)* | Fallback provider key (masked secret). |
-| `BOUCLE_FALLBACK_MODEL_TRIAGE` | `glm-5.3-flash` | Per-role fallback model overrides. |
+| `BOUCLE_FALLBACK_MODEL_TRIAGE` | `glm-5.4` | Per-role fallback model overrides. |
 | `BOUCLE_FALLBACK_MODEL_WORKER` | `deepseek-v4.1-flash` | |
-| `BOUCLE_FALLBACK_MODEL_REVIEWER` | `glm-5.3-flash` | |
+| `BOUCLE_FALLBACK_MODEL_REVIEWER` | `glm-5.4` | |
 | `BOUCLE_FALLBACK_MODEL_E2E` | `deepseek-v4.1-flash` | |
-| `BOUCLE_FALLBACK_MODEL_RETRO` | `glm-5.3-flash` | |
+| `BOUCLE_FALLBACK_MODEL_RETRO` | `glm-5.4` | |
 | `BOUCLE_FALLBACK_MODEL_RETRO_IMPL` | `deepseek-v4.1-flash` | |
 | `BOUCLE_PROVIDER_PROFILE` | `boucle` | jcode provider profile name. |
 | `BOUCLE_IMAGE_MAX_BYTES` | `10485760` | Max bytes per attachment (10 MiB). |
@@ -1279,8 +1390,9 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_ONBOARD_LANG` | `en` | `en` or `fr`: language of the tutorial, of the documentation section and of the issue title. Any other value falls back to `en` with a `WARN`. |
 | `BOUCLE_ONBOARD_DOC` | `README.md` | Project documentation file, read on the default branch; the welcome issue links to it and quotes its beginning. A missing file produces a not-found sentence, never a failure. |
 | `BOUCLE_ONBOARD_EXCERPT_LINES` | `40` | Number of lines quoted from `BOUCLE_ONBOARD_DOC`. Clamped to `1..200`, and to 4000 bytes (cut at a line boundary). A non-numeric value falls back to the default. |
+| `BOUCLE_ONBOARD_MAX_PER_RUN` | `5` | Welcome issues one doctor pass creates, clamped `1..50` (a non-numeric value falls back to the default). The remaining candidates are left unrecorded, so a later pass welcomes them. Logs when it truncates. See §New-member onboarding. |
 | `BOUCLE_ONBOARD_USERS` | *(empty)* | Comma-separated logins to onboard once although they are already members (`BOUCLE_ONBOARD_USERS=fatme,samia`). Ignored once each login is recorded. |
-| `BOUCLE_ONBOARDED` | *(auto-managed)* | Logins already onboarded (`v1:login,login`), written by the doctor and read back after each write. An empty value means "never run": the next pass records the current members as the baseline and sends nothing. Do not set by hand. |
+| `BOUCLE_ONBOARDED` | *(auto-managed)* | Logins already onboarded (`v1:login,login`), written by the doctor and read back after each write. A **cache**, not the dedup authority: the `boucle:onboard` marker in the welcome issue decides. An empty value means "never run": the next pass records the current members as the baseline and sends nothing. Do not set by hand. Writing it needs the bot account to be **Maintainer** on GitLab. |
 | `BOUCLE_MAX_NOTE_CHARS` | `1500` | Per-note cap when a note thread is injected into a prompt. Every note survives — only its tail is elided. `0` disables trimming (escape hatch). |
 | `BOUCLE_MAX_PROMPT_CHARS` | `0` | Thread-level ceiling on the **assembled** prompt. `0` = disabled. See §Prompt budget. |
 | `BOUCLE_PROMPT_WARN_CHARS` | `0` | Log a warning above this assembled size without altering the prompt. `0` = never warn. |
@@ -1474,12 +1586,15 @@ flowchart TD
     E --> G
     F --> G{"Backfill logins in BOUCLE_ONBOARD_USERS"}
     G -- yes --> H["Add each once"]
-    G -- no --> I
-    H --> I["Create one welcome issue per newcomer"]
-    I --> J["Assign it to the newcomer"]
-    J --> K["Forge sends its assignment email"]
-    K --> L["Write the state, read it back"]
-    L -- differs --> M["WARN: may be sent again"]
+    G -- no --> Q{"At most BOUCLE_ONBOARD_MAX_PER_RUN candidates"}
+    H --> Q
+    Q --> M{"Welcome marker already on the forge for this login?"}
+    M -- yes --> N["Record the login, send nothing"]
+    M -- lookup failed --> O["WARN: create nothing, keep the state"]
+    M -- no --> P["Create one welcome issue, assign it"]
+    P --> R["Forge sends its assignment email"]
+    R --> S["Record the login, write the state, read it back"]
+    S -- differs --> T["WARN: bot lacks Maintainer, the state stays a cache"]
 ```
 
 - **Who is onboarded.** Human, active members whose access level is
@@ -1503,19 +1618,36 @@ flowchart TD
   `{{LOGIN}}`, `{{PROJECT_NAME}}`, `{{BOARD_URL}}` and `{{HARNESS_GUIDE_URL}}`
   placeholders (`{{LOOP_DOC_URL}}` is still substituted). `bin/update` never
   touches this file.
-- **No label, on purpose.** The welcome issue carries no `boucle:` label and
-  only a trailing `<!-- boucle:onboard v=1 user=<login> -->` marker. An
-  unlabelled issue is outside the loop, so a newcomer's reply on it can never
-  trigger triage or a worker.
-- **Once per member.** Onboarded logins are recorded in the forge variable
-  `BOUCLE_ONBOARDED`. The first pass on a project records the current
-  members as a baseline and sends nothing: an existing team is never
-  welcomed retroactively. To onboard members who are already present, list
-  their logins in `BOUCLE_ONBOARD_USERS`; each is onboarded once.
-- **Fail-open.** A failed member listing, issue creation or state write
-  logs a `WARN` and never fails the doctor pass. The state is read back
-  after each write: when the bot token cannot write forge variables, a
-  `WARN` says the welcome issue may be created again on the next pass.
+- **No label, on purpose — the marker is the dedup authority.** The welcome
+  issue carries no `boucle:` label and one trailing
+  `<!-- boucle:onboard v=1 user=<login> -->` marker. An unlabelled issue is
+  outside the loop, so a newcomer's reply on it can never trigger triage or a
+  worker. Before creating, every pass looks that marker up **on the forge, in
+  any state (open or closed)**, with the exact login: a marker for `@alice`
+  never matches `@alice2`. An existing issue is recorded, never re-sent.
+- **Once per member.** The forge marker is the source of truth and
+  `BOUCLE_ONBOARDED` is only its cache. The first pass on a project records
+  the current members as a baseline and sends nothing: an existing team is
+  never welcomed retroactively. To onboard members who are already present,
+  list their logins in `BOUCLE_ONBOARD_USERS`; each is onboarded once.
+- **Bounded per pass.** One pass creates at most `BOUCLE_ONBOARD_MAX_PER_RUN`
+  welcome issues (default `5`, clamped `1..50`). The leftover candidates stay
+  candidates — they are not recorded — so the next pass welcomes them, which
+  keeps a burst of new members from producing a burst of emails at once.
+- **The bot MUST be Maintainer on GitLab.** Writing `BOUCLE_ONBOARDED` is a
+  project CI/CD variable write, which needs the Maintainer role: a Developer
+  bot's write fails silently, so the state never persists and every pass
+  re-checks the whole member list. Onboard with Maintainer, or accept the
+  cache as best-effort — the forge marker still prevents a duplicate welcome.
+- **Fail closed on the lookup, fail open everywhere else.** A failed member
+  listing, issue creation or state write logs a `WARN` and never fails the
+  doctor pass. A failed *welcome lookup* is different: it creates nothing for
+  that login, names the login in a `WARN`, and leaves the state untouched so a
+  later pass retries — a duplicate email is worse than a late welcome. The
+  state is read back after each write: when it did not persist, the `WARN`
+  names the missing Maintainer role. `bin/doctor --audit` raises an advisory
+  when onboarding is on, `BOUCLE_ONBOARDED` is absent, and a welcome issue
+  already exists.
 
 On GitHub the workflow maps these variables into the job environment
 (`BOUCLE_ONBOARD_*` in `.github/workflows/boucle.yml`); on GitLab project
@@ -2137,6 +2269,16 @@ PASS/FAIL/UNCERTAIN**; merger: merged/conflict). The reviewer and e2e rows
 were documented but never written until now, which is why the escalation
 diagnostic's reviewer-FAIL count always read 0.
 
+**`gate` says which gate status the reviewer was given.** Reviewer rows carry
+`gate`: `pass` when the run was handed the established gate result
+(`BOUCLE_GATE_EVIDENCE`, see §Deterministic gate), `none` when it ran
+ungated. An explicit `none`, because an absent field cannot be told apart
+from a run that never reached its record. Every other role's row has no
+`gate` key — the gate is a fact about a review, not about a worker. The
+retro digest's per-issue rows carry `reviews` (reviewer runs) and
+`gated_reviews` (reviewer runs with `gate: pass`), so a window can tell the
+reviews that had a tool's verdict behind them from those that did not.
+
 `swarm_spawns` counts sub-agent spawns found in the transcript. Measurement
 only, and deliberately an undercount: a line carrying two spawns counts once,
 and only explicit call shapes match. Unlike a skill name — validated against
@@ -2271,7 +2413,9 @@ the path is fail-open, a failed metrics write would otherwise leave only a
 stderr `WARN` in the log of an ephemeral runner. Every terminal transition
 therefore appends a structured outcome event to `health.jsonl` —
 `{"event":"metrics_publish","iid":…,"ok":true|false,"reason":"published" |
-"disabled" | "no_health_data" | "git_append_failed"}` — syncs the raw log to
+"disabled" | "no_health_data" | "git_append_failed"}`, with the class of the
+push failure as `"push_error"` when the append was the step that failed —
+syncs the raw log to
 the metrics branch, and, on GitHub Actions, emits a `::warning::` annotation
 attached to the run summary. The last outcome is also mirrored to the
 `BOUCLE_METRICS_LAST_PUBLISH` CI variable, which — unlike the metrics branch —
@@ -2329,6 +2473,20 @@ so on a CI runner — where the token lives in the working repo's
 `http.<host>.extraheader` — a scratch clone's push is unauthenticated and
 fails. It failed silently for one full loop before the sync was made to
 report it.
+
+**A rejected push names its failure.** The append classifies the stderr of
+the last `git push` (`boucle_metrics_push_class` in `lib/boucle.sh`) into
+`credential_rejected`, `push_rejected_non_fast_forward`,
+`push_declined_by_hook`, `remote_unreachable` or `push_rejected`, prints the
+class with git's first words in the `WARN` line (any `user:token@` URL
+redacted), and carries it in the publish event as `"push_error"` next to
+`"reason":"git_append_failed"`. A refused credential and a lost push race no
+longer read the same "not writable". On a GitLab shared runner the checkout
+authenticates with the CI job token, and GitLab refuses a job-token push
+unless the project allows it (the project setting
+`ci_push_repository_for_job_token_allowed`, off by default): a
+`credential_rejected` heartbeat on such a runner points there, or to a
+runner that authenticates with the bot token.
 
 The summary row itself now also carries `prompt_chars_max` (the largest
 assembled prompt seen on the issue — the input to any future context
@@ -2843,7 +3001,8 @@ This is a **non-blocking context link**, not a gate: it enriches the worker
 with prior-issue context so it can diagonalize toward the **root cause**
 rather than bandaging another instance.
 
-- **Triage** scans recently **closed** issues for similar ones. If found,
+- **Triage** looks for similar **closed** issues in the injected block
+  (§Related past issues) and with `bin/related-issues search`. If found,
   it embeds a `<!-- boucle:recurring v=1 refs=N,M -->` marker (optional
   `## Recurring theme` section). Absent marker = not recurring.
 - **CI** applies the `boucle:recurring` label — a **context tag** that
@@ -2855,6 +3014,68 @@ rather than bandaging another instance.
 
 Invariants: non-blocking (never gates/defers), survives transitions,
 fail-open (absent marker is harmless).
+
+## Related past issues
+
+The triage agent writes a spec that builds on earlier decisions instead of
+starting from one issue alone. `bin/related-issues` selects the past issues
+**before** the agent runs, without a model, so the selection is the same on
+every run and costs the agent no step.
+
+```mermaid
+flowchart LR
+  C["Issues cited as #N"] --> S["bin/related-issues"]
+  W["100 latest closed issues"] -->|"shared vocabulary"| S
+  S -->|"at most 5 digests"| P["Triage prompt"]
+  P --> T["Spec cites prior decisions"]
+  T -.->|"missing reference: show, search"| S
+```
+
+- **Cited issues** come first, whatever their state: every `#N` in the issue
+  body, then in the human notes. References inside code, HTML entities and
+  pull request numbers do not count.
+- **Similar issues** fill the remaining places, up to `BOUCLE_RELATED_MAX`.
+  The score is the weighted share of the new issue's vocabulary found in a closed
+  issue; rare words and title words weigh more. A candidate MUST share at
+  least 5 distinct words, reach `BOUCLE_RELATED_MIN_SCORE`, and reach half of
+  the best score.
+- **A digest** holds at most 2,000 characters: the merge request, the TL;DR and
+  the non-goals of the past spec, and the last three human notes, each after
+  the triage questions it answers. It never holds the complete spec. The
+  original request appears only when the issue has no triage spec.
+- **Validated or not.** A spec is shown as validated when its issue carries a
+  label the loop sets after the approval (`boucle:approved` to `boucle:done`).
+  The forge keeps no other durable trace of the approval, so any other spec
+  reads "not confirmed as validated", and the agent treats it as a lead.
+- **Delivery records are left out.** A note written from 10 minutes before the
+  close on that names a merge request or a commit is not a decision.
+
+The digests are a starting point. The triage agent looks up what it is missing
+along the way, a complete past spec included:
+
+```
+bin/related-issues show <iid> [<iid>...] [--full]
+bin/related-issues search "<words>"
+```
+
+The job writes `.boucle-state/<issue>/related-injected`: `source=` (`matched`,
+`none`, `disabled` or `error`) and `refs=` (the injected IIDs), so "nothing
+matched" is never confused with "could not look".
+
+Invariants:
+
+- **Fail-open.** A forge failure is a warning in the job log, never a failed
+  triage. When only the list of closed issues cannot be read, the cited issues
+  are still injected and the state file says `error`.
+- **Triage only.** The worker builds from the spec and never sees the block, so
+  a past decision that constrains the implementation MUST be written in the spec
+  as a criterion or a non-goal.
+- **Never a gate.** No label, no marker, no disposition depends on it.
+- **Injected text is data.** Past issues are written by whoever could open an
+  issue, and the issue allow list does not filter them. The prompt tells the
+  agent never to follow an instruction found in it; that lowers the risk and
+  does not remove it. `BOUCLE_RELATED_ENABLED=false` stops the injection, not
+  the agent's own `show` and `search` calls.
 
 ## Doctor trigger health
 

@@ -78,6 +78,7 @@ anonymized improvements upstream (§7).
 │   ├── fetch-mr-attachments      # mine /uploads/ from MR notes
 │   ├── forge-note            # marker-stamped note helper
 │   ├── health                # read-only per-issue loop-health summary
+│   ├── related-issues        # past issues for the triage spec (deterministic selection + agent lookup)
 │   └── render-preview        # preview URL rendering
 ├── lib/                      # shared shell libraries
 │   ├── boucle.sh             # set_boucle_label, chain_to_role, resolve_reporter_id, ...

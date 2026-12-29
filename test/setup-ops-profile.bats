@@ -148,6 +148,7 @@ SH
   assert_success
   assert_output --partial "--profile"
   assert_output --partial "--ops-runner-tag"
+  assert_output --partial "--ops-release-actor"
   assert_output --partial "--ops-runner-ip"
   assert_output --partial "--ops-inventory"
   assert_output --partial "--ops-hosts"
@@ -351,4 +352,353 @@ SH
   assert_failure
   assert_output --partial "cannot run with --dry-run"
   rm -rf "$tmp"
+}
+
+# ── Release actor (#423) ─────────────────────────────────────────────────
+
+# github_preflight [env...] — call ops_preflight_reasons with a stub gh that
+# answers the two GitHub plan probes and GET /users/<login>.
+github_preflight() {
+  tmp="$(mktemp -d)"
+  mkdir -p "$tmp/stubs"
+  cat > "$tmp/stubs/gh" << 'SH'
+#!/usr/bin/env bash
+case "$*" in
+  "api /repos/owner/repo/environments") printf '{"environments":[]}\n' ;;
+  "api /repos/owner/repo/rulesets") printf '[]\n' ;;
+  "api /users/no-such-user") exit 1 ;;
+  "api /users/releaser") printf '{"id":6049027,"login":"releaser"}\n' ;;
+  *) exit 1 ;;
+esac
+exit 0
+SH
+  chmod +x "$tmp/stubs/gh"
+  run env -i PATH="$tmp/stubs:$PATH" HOME="$HOME" \
+    BOUCLE_PROFILE=ops BOUCLE_FORGE=github BOUCLE_PROJECT_ID=owner/repo \
+    BOUCLE_TOKEN=fake BOUCLE_OPS_RUNS_ON=ops BOUCLE_OPS_RUNNER_IP=203.0.113.10 \
+    BOUCLE_RELEASE_TAG_PATTERN='v*' "$@" bash -c '
+      source lib/boucle-ci/ops-common.sh
+      source lib/boucle-ci/doctor.sh
+      ops_preflight_reasons'
+  rm -rf "$tmp"
+}
+
+@test "ops preflight on GitHub refuses a missing release actor (#423)" {
+  github_preflight
+  assert_success
+  assert_output --partial "BOUCLE_OPS_RELEASE_ACTOR is unset"
+  assert_output --partial "--ops-release-actor"
+}
+
+@test "ops preflight plans a dry run without the release actor (#423)" {
+  github_preflight DRY_RUN=true
+  assert_success
+  assert_output ""
+}
+
+@test "ops preflight refuses a release actor that is not a GitHub login (#423)" {
+  github_preflight BOUCLE_OPS_RELEASE_ACTOR='bad--login'
+  assert_success
+  assert_output --partial "is not a GitHub login"
+}
+
+@test "ops preflight refuses a release actor that does not resolve (#423)" {
+  github_preflight BOUCLE_OPS_RELEASE_ACTOR='no-such-user'
+  assert_success
+  assert_output --partial "does not resolve to a GitHub user"
+}
+
+@test "ops preflight accepts a resolvable release actor (#423)" {
+  github_preflight BOUCLE_OPS_RELEASE_ACTOR='releaser'
+  assert_success
+  assert_output ""
+}
+
+@test "ops preflight on GitLab does not require a release actor (#423)" {
+  run env -i PATH="$PATH" HOME="$HOME" \
+    BOUCLE_PROFILE=ops BOUCLE_FORGE=gitlab BOUCLE_PROJECT_ID=1 \
+    BOUCLE_OPS_RUNS_ON=ops BOUCLE_OPS_RUNNER_IP=203.0.113.10 \
+    BOUCLE_RELEASE_TAG_PATTERN='v*' bash -c '
+      source lib/boucle-ci/ops-common.sh
+      source lib/boucle-ci/doctor.sh
+      ops_preflight_reasons'
+  assert_success
+  assert_output ""
+  refute_output --partial "BOUCLE_OPS_RELEASE_ACTOR"
+}
+
+@test "ops profile on GitHub refuses a missing release actor before any write (#423)" {
+  tmp="$(mktemp -d)"
+  mkdir -p "$tmp/consumer" "$tmp/stubs"
+  cat > "$tmp/stubs/gh" << 'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$GH_LOG"
+exit 1
+SH
+  chmod +x "$tmp/stubs/gh"
+  export GH_LOG="$tmp/gh.log"
+  : > "$GH_LOG"
+  cd "$tmp/consumer"
+  run env -i PATH="$tmp/stubs:$PATH" HOME="$HOME" GH_LOG="$GH_LOG" \
+    BOUCLE_FORGE=github BOUCLE_PROJECT=owner/repo BOUCLE_HOST=github.com \
+    BOUCLE_OPS_RUNS_ON=ops BOUCLE_OPS_RUNNER_IP=203.0.113.10 \
+    bash "$SETUP" --profile ops
+  assert_failure
+  assert_output --partial "BOUCLE_OPS_RELEASE_ACTOR is unset"
+  assert_output --partial "Nothing was changed"
+  [ ! -e .github ]
+  [ ! -f .gitlab-ci.yml ]
+  run grep -c 'variable set' "$GH_LOG"
+  assert_output "0"
+  rm -rf "$tmp"
+}
+
+# github_dry_run [setup args...] — a consumer directory plus a permissive gh
+# stub, for a GitHub ops dry run that must reach the ops block. The caller can
+# set ACTOR_FROM_ENV to seed BOUCLE_OPS_RELEASE_ACTOR in the environment.
+github_dry_run() {
+  tmp="$(mktemp -d)"
+  mkdir -p "$tmp/consumer" "$tmp/stubs"
+  cat > "$tmp/stubs/gh" << 'SH'
+#!/usr/bin/env bash
+case "$*" in
+  "variable list"*) printf '[]\n' ;;
+  "api /repos/owner/repo/environments") printf '{"environments":[{"name":"ops-observe"},{"name":"ops-apply-staging"},{"name":"ops-apply-production"}]}\n' ;;
+  "api /repos/owner/repo/rulesets") printf '[]\n' ;;
+  "api /repos/owner/repo") printf '{"default_branch":"main"}\n' ;;
+  "api /repos/owner/repo/labels"*) printf '[]\n' ;;
+  "api /repos/owner/repo/branches/"*) printf '{"required_pull_request_reviews":{}}\n' ;;
+  "api user") printf '{"login":"the-bot"}\n' ;;
+  "api /users/"*) printf '{"id":6049027,"login":"releaser"}\n' ;;
+  "secret list"*) ;;
+  *) printf '{}\n' ;;
+esac
+exit 0
+SH
+  chmod +x "$tmp/stubs/gh"
+  cd "$tmp/consumer"
+  run env -i PATH="$tmp/stubs:$PATH" HOME="$HOME" \
+    BOUCLE_FORGE=github BOUCLE_PROJECT=owner/repo BOUCLE_HOST=github.com \
+    BOUCLE_OPS_RUNS_ON=ops BOUCLE_OPS_RUNNER_IP=203.0.113.10 \
+    BOUCLE_UPDATE_DISABLE=true BOUCLE_AUTOMERGE_ENABLED=false \
+    BOUCLE_RELEASE_TAG_PATTERN='v*' \
+    BOUCLE_OPS_RELEASE_ACTOR="${ACTOR_FROM_ENV:-}" \
+    bash "$SETUP" --profile ops --dry-run --bot-token fake "$@"
+}
+
+@test "ops profile on GitHub plans the missing release actor in a dry run (#423)" {
+  github_dry_run
+  assert_success
+  assert_output --partial "[dry-run] BOUCLE_OPS_RELEASE_ACTOR unset"
+  assert_output --partial "--ops-release-actor"
+  rm -rf "$tmp"
+}
+
+@test "ops profile on GitHub refuses an unknown release actor before any write (#423)" {
+  tmp="$(mktemp -d)"
+  mkdir -p "$tmp/consumer" "$tmp/stubs"
+  cat > "$tmp/stubs/gh" << 'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$GH_LOG"
+case "$*" in
+  "api /users/no-such-user") exit 1 ;;
+  *) exit 1 ;;
+esac
+SH
+  chmod +x "$tmp/stubs/gh"
+  export GH_LOG="$tmp/gh.log"
+  : > "$GH_LOG"
+  cd "$tmp/consumer"
+  run env -i PATH="$tmp/stubs:$PATH" HOME="$HOME" GH_LOG="$GH_LOG" \
+    BOUCLE_FORGE=github BOUCLE_PROJECT=owner/repo BOUCLE_HOST=github.com \
+    BOUCLE_OPS_RUNS_ON=ops BOUCLE_OPS_RUNNER_IP=203.0.113.10 \
+    bash "$SETUP" --profile ops --ops-release-actor no-such-user
+  assert_failure
+  assert_output --partial "does not resolve to a GitHub user"
+  assert_output --partial "Nothing was changed"
+  [ ! -e .github ]
+  rm -rf "$tmp"
+}
+
+@test "ops profile on GitHub writes the release actor as an ops preset variable (#423)" {
+  github_dry_run --ops-release-actor releaser
+  assert_success
+  assert_output --partial "[dry-run] set BOUCLE_OPS_RELEASE_ACTOR=releaser"
+  rm -rf "$tmp"
+}
+
+@test "a command-line release actor wins over the environment (#423)" {
+  ACTOR_FROM_ENV=from-env github_dry_run --ops-release-actor from-flag
+  assert_success
+  assert_output --partial "[dry-run] set BOUCLE_OPS_RELEASE_ACTOR=from-flag"
+  refute_output --partial "BOUCLE_OPS_RELEASE_ACTOR=from-env"
+  rm -rf "$tmp"
+}
+
+# ensure_github_tag <rulesets-json> <ruleset-one-json> [env...] — run
+# ops_ensure_github_tag with a stub gh; records the write body in GH_BODY.
+ensure_github_tag() {
+  local rulesets="$1" one="$2"
+  shift 2
+  tmp="$(mktemp -d)"
+  mkdir -p "$tmp/stubs"
+  cat > "$tmp/stubs/gh" << 'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$GH_LOG"
+case "$*" in
+  "api /users/releaser") printf '{"id":6049027,"login":"releaser"}\n' ;;
+  "api /users/"*) exit 1 ;;
+  "api /repos/owner/repo/rulesets") printf '%s\n' "$GH_RULESETS" ;;
+  "api /repos/owner/repo/rulesets/7") printf '%s\n' "$GH_RULESET_ONE" ;;
+  "api -X PUT"* | "api -X POST"*) cat > "$GH_BODY" ;;
+  *) exit 1 ;;
+esac
+exit 0
+SH
+  chmod +x "$tmp/stubs/gh"
+  export GH_LOG="$tmp/gh.log" GH_BODY="$tmp/body.json"
+  : > "$GH_LOG"
+  run env -i PATH="$tmp/stubs:$PATH" HOME="$HOME" \
+    GH_LOG="$GH_LOG" GH_BODY="$GH_BODY" \
+    GH_RULESETS="$rulesets" GH_RULESET_ONE="$one" \
+    BOT_TOKEN=fake PROJECT_ID=owner/repo \
+    BOUCLE_OPS_RELEASE_ACTOR="${ACTOR:-releaser}" \
+    DRY_RUN="${DRY_RUN:-false}" "$@" bash -c '
+      source <(sed -n "/^_ops_github_user_id()/,/^}/p" lib/boucle-ci/doctor.sh)
+      source <(sed -n "/^ops_ensure_github_tag()/,/^}/p" bin/setup)
+      log_pass() { echo "PASS: $*"; }
+      log_skip() { echo "SKIP: $*"; }
+      log_fail() { echo "FAIL: $*"; }
+      ops_ensure_github_tag "v*"'
+}
+
+@test "the GitHub tag ruleset bypasses exactly the release actor (#423)" {
+  DRY_RUN=false ensure_github_tag '[]' ''
+  assert_success
+  assert_output --partial "tag ruleset created for refs/tags/v* (creation, User bypass actor 'releaser')"
+  run jq -e '.bypass_actors == [{"actor_id":6049027,"actor_type":"User","bypass_mode":"always"}]' "$GH_BODY"
+  assert_success
+}
+
+@test "an existing ruleset with no bypass actor is updated to the release actor (#423)" {
+  DRY_RUN=false ensure_github_tag \
+    '[{"id":7,"name":"boucle-release-tags","target":"tag"}]' \
+    '{"id":7,"name":"boucle-release-tags","target":"tag","enforcement":"active","conditions":{"ref_name":{"include":["refs/tags/v*"],"exclude":[]}},"rules":[{"type":"creation"}],"bypass_actors":[]}'
+  assert_success
+  assert_output --partial "tag ruleset updated for refs/tags/v* (creation, User bypass actor 'releaser')"
+  run jq -e '.bypass_actors[0].actor_id == 6049027' "$GH_BODY"
+  assert_success
+}
+
+@test "an existing ruleset bypassing another identity is updated (#423)" {
+  DRY_RUN=false ensure_github_tag \
+    '[{"id":7,"name":"boucle-release-tags","target":"tag"}]' \
+    '{"id":7,"name":"boucle-release-tags","target":"tag","enforcement":"active","conditions":{"ref_name":{"include":["refs/tags/v*"],"exclude":[]}},"rules":[{"type":"creation"}],"bypass_actors":[{"actor_id":111,"actor_type":"User","bypass_mode":"always"}]}'
+  assert_success
+  assert_output --partial "tag ruleset updated"
+  run jq -e '.bypass_actors[0].actor_id == 6049027' "$GH_BODY"
+  assert_success
+}
+
+@test "a ruleset that already bypasses exactly the release actor is left alone (#423)" {
+  DRY_RUN=false ensure_github_tag \
+    '[{"id":7,"name":"boucle-release-tags","target":"tag"}]' \
+    '{"id":7,"name":"boucle-release-tags","target":"tag","enforcement":"active","conditions":{"ref_name":{"include":["refs/tags/v*"],"exclude":[]}},"rules":[{"type":"creation"}],"bypass_actors":[{"actor_id":6049027,"actor_type":"User","bypass_mode":"always"}]}'
+  assert_success
+  assert_output --partial "already protects refs/tags/v* for release actor 'releaser'"
+  run grep -cE 'api -X (PUT|POST)' "$GH_LOG"
+  assert_output "0"
+}
+
+@test "the tag ruleset update is planned, not performed, in a dry run (#423)" {
+  DRY_RUN=true ensure_github_tag \
+    '[{"id":7,"name":"boucle-release-tags","target":"tag"}]' \
+    '{"id":7,"name":"boucle-release-tags","target":"tag","enforcement":"active","conditions":{"ref_name":{"include":["refs/tags/v*"],"exclude":[]}},"rules":[{"type":"creation"}],"bypass_actors":[]}'
+  assert_success
+  assert_output --partial "[dry-run] update tag ruleset 7 for refs/tags/v* (creation, User bypass actor 'releaser')"
+  run grep -cE 'api -X (PUT|POST)' "$GH_LOG"
+  assert_output "0"
+}
+
+@test "the tag ruleset update fails closed on an unresolvable release actor (#423)" {
+  ACTOR=ghost DRY_RUN=false ensure_github_tag '[]' ''
+  assert_failure
+  assert_output --partial "does not resolve to a GitHub user"
+  run grep -cE 'api -X (PUT|POST)' "$GH_LOG"
+  assert_output "0"
+}
+
+# verify_tag_github <authenticated-login> <release-actor> — run the probe with
+# stub git and gh; GIT_LOG records every git invocation.
+verify_tag_github() {
+  tmp="$(mktemp -d)"
+  cat > "$tmp/git" << 'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$GIT_LOG"
+case "$1" in
+  tag) exit 0 ;;
+  push)
+    case "$*" in
+      *":refs/tags/"*) exit 0 ;;
+      *) printf 'remote: protected tag\n' >&2; exit 1 ;;
+    esac
+    ;;
+esac
+exit 0
+SH
+  chmod +x "$tmp/git"
+  cat > "$tmp/gh" << 'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$GH_LOG"
+case "$*" in
+  "api user --jq .login") printf '%s\n' "$GH_AUTH_LOGIN" ;;
+  *) exit 1 ;;
+esac
+SH
+  chmod +x "$tmp/gh"
+  export GIT_LOG="$tmp/git.log" GH_LOG="$tmp/gh.log"
+  : > "$GIT_LOG"
+  : > "$GH_LOG"
+  run env -i PATH="$tmp:$PATH" HOME="$HOME" GIT_LOG="$GIT_LOG" GH_LOG="$GH_LOG" \
+    GH_AUTH_LOGIN="$1" BOUCLE_OPS_RELEASE_ACTOR="$2" \
+    BOUCLE_RELEASE_TAG_PATTERN='v*' BOT_TOKEN=fake FORGE=github \
+    PROJECT=owner/repo GIT_ASKPASS=/bin/false \
+    bash -c '
+      source <(sed -n "/^ops_verify_tag_protection()/,/^}/p" bin/setup)
+      ops_release_tag_pattern() { printf "v*\n"; }
+      ops_is_release_tag() { case "$1" in v*) return 0 ;; esac; return 1; }
+      ops_verify_tag_protection
+    '
+}
+
+@test "--verify on GitHub pushes nothing when the bot is the release actor (#423)" {
+  verify_tag_github releaser releaser
+  assert_success
+  assert_output --partial "the refusal probe cannot prove anything and pushed nothing"
+  run cat "$GIT_LOG"
+  assert_output ""
+}
+
+@test "--verify on GitHub compares the release actor case-insensitively (#423)" {
+  verify_tag_github RELEASER releaser
+  assert_success
+  assert_output --partial "pushed nothing"
+  run cat "$GIT_LOG"
+  assert_output ""
+}
+
+@test "--verify on GitHub still probes when the bot is not the release actor (#423)" {
+  verify_tag_github the-bot releaser
+  assert_success
+  assert_output --partial "rejected the bot's tag"
+  run grep -c '^push' "$GIT_LOG"
+  assert_output "1"
+}
+
+@test "--verify on GitHub refuses when the release actor is unset (#423)" {
+  verify_tag_github the-bot ''
+  assert_failure
+  assert_output --partial "needs the release actor"
+  run cat "$GIT_LOG"
+  assert_output ""
 }

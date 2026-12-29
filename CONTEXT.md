@@ -60,7 +60,7 @@ shaped the design.
   is the per-run report issue (label `boucle:retro`). See [LOOP.md](LOOP.md)
   §Auto-improvement (`BOUCLE_RETRO_*` variables).
 - **New-member onboarding** — opt-in (`BOUCLE_ONBOARD_ENABLED=true`; default off): the doctor pass lists the project members, and each human member added at Developer level or above receives one unlabelled welcome issue assigned to them — the forge then sends its own assignment email. The issue carries the engine tutorial (or the consumer's root `ONBOARDING.md`) plus a link to and an excerpt of the project documentation. The tutorial is available in English and French (`BOUCLE_ONBOARD_LANG`). See [LOOP.md](LOOP.md) §"New-member onboarding" (`BOUCLE_ONBOARD_*` variables).
-- **Deterministic gate** — opt-in (`BOUCLE_GATE_COMMAND`): a consumer-supplied command run at the MR head before the reviewer agent, whose exit code is the verdict. A block consumes an iteration and returns the issue to the worker with the output; at `BOUCLE_MAX_ITERATIONS` it escalates with a `gate-failure` / `gate-timeout` diagnostic. Empty = reviewer behaviour unchanged. See [LOOP.md](LOOP.md) §Deterministic gate (`BOUCLE_GATE_COMMAND`).
+- **Deterministic gate** — opt-in (`BOUCLE_GATE_COMMAND`): a consumer-supplied command run at the MR head before the reviewer agent, whose exit code is the verdict. A block consumes an iteration and returns the issue to the worker with the output; at `BOUCLE_MAX_ITERATIONS` it escalates with a `gate-failure` / `gate-timeout` diagnostic. Empty = reviewer behaviour unchanged. Behind a passed gate the reviewer grades only what the gate cannot check (spec conformance as amended by human comments, must-haves, non-goals, doc conformance, readability) and never re-verifies what the gate covered; when a diff-size limit is configured, the measured size rides the same prompt as a second fact. See [LOOP.md](LOOP.md) §Deterministic gate (`BOUCLE_GATE_COMMAND`).
 - **Mechanical diff-size limit** — opt-in (`BOUCLE_MAX_DIFF_LINES`, default
   `0` = disabled): the worker stage counts changed lines (additions +
   deletions, merge-base view, lockfiles/generated excluded via
@@ -71,6 +71,7 @@ shaped the design.
   `limit: <n>` or `limit: off` overrides the limit for that issue. See
   [LOOP.md](LOOP.md) §Diff-size limit.
 - **Bot-PR auto-merge** — opt-in (`BOUCLE_AUTOMERGE_ENABLED=true`; default off): the doctor sweep merges dependency-bot PRs (dependabot, renovate) once their checks are green — patch/minor bumps, github-actions major bumps (encapsulated CLI tooling), security bumps at any version, and `chore(boucle):` engine-sync MRs. Fail-closed policy; code-lib majors and worker MRs stay human-gated (LESSONS #85). See [LOOP.md](LOOP.md) §Bot-PR auto-merge.
+- **Specs that remember** — before triage, `bin/related-issues` selects past issues without a model (the cited ones, then the closest closed ones) and injects a short digest of each: the validated spec's summary and the human exchange. The new spec cites and respects those decisions; the agent can look up another issue on demand. On by default (`BOUCLE_RELATED_ENABLED`), fail-open. See [LOOP.md](LOOP.md) §Related past issues.
 
 ## 3. Target audience
 
@@ -96,7 +97,7 @@ shaped the design.
 | Forge | GitLab, GitHub |
 | CI/CD | GitLab CI (8 stages) / GitHub Actions (8 stages) — shared shell library `lib/boucle-ci/` |
 | AI agents | jcode (6 roles: triage, worker, reviewer, e2e, retro, retro-impl) |
-| Models | glm-5.3-flash (triage, e2e, retro), deepseek-v4.1-flash (worker, reviewer, retro-impl) — open-weight preference |
+| Models | glm-5.4 (triage, e2e, retro), deepseek-v4.1-flash (worker, reviewer, retro-impl) — open-weight preference |
 | Knowledge graph | codebase-memory-mcp |
 | Browser | [Moli](https://github.com/lexmount/moli) — one Apache-2.0 Rust binary (V8 + Servo/Stylo + Taffy + Parley) for both preview rendering (`moli fetch`, one process per viewport) and the functional parcours (`moli serve`, WebDriver Classic over `curl` + `jq`). No Chromium, no Node on the browser path. |
 | Diagram syntax gate | [merman-cli](https://github.com/Latias94/merman) — one static Rust binary (MIT OR Apache-2.0), pinned and baked into the agents image. `bin/check-mermaid` runs one `parse` per ```mermaid fence; no Mermaid or jsdom npm tree, no Node on the gate path. |

@@ -339,6 +339,81 @@ extract_agent_resolution() { # $1 = outfile, $2 = engine dir, $3 = end regex
   rm -f "$TMPF"
 }
 
+# ── Reviewer refocus (#346): a gated review grades only what the gate cannot ──
+# check; an ungated review is the wholesale preview review of today.
+
+@test "build_prompt: an ungated reviewer prompt is today's wholesale preview review — no gate block" {
+  # Guard for the acceptance criterion "no configured gate => strictly
+  # today's prompt": the wholesale preview test stays and nothing gated leaks
+  # in — not even a diff-size fact CI never measured for an ungated review.
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=7; BOUCLE_FORGE=gitlab; BOUCLE_PREVIEW_URL=https://preview.example; BOUCLE_DIFF_SIZE_EVIDENCE='9 changed lines'; source '$TMPF'; build_prompt reviewer"
+  assert_success
+  assert_output --partial "Test the deployed preview at \$BOUCLE_PREVIEW_URL"
+  refute_output --partial "Deterministic gate"
+  refute_output --partial "Diff size"
+  rm -f "$TMPF"
+}
+
+@test "build_prompt: a gated reviewer prompt carries the gate result as fact and drops the wholesale preview test" {
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=7; BOUCLE_FORGE=gitlab; BOUCLE_PREVIEW_URL=https://preview.example; BOUCLE_GATE_EVIDENCE='PASS (exit 0) on abc1234'; source '$TMPF'; build_prompt reviewer"
+  assert_success
+  # The fact itself, as CI delivered it.
+  assert_output --partial "PASS (exit 0) on abc1234"
+  assert_output --partial "ESTABLISHED FACT"
+  # The three prohibitions of #346 objective 1.
+  assert_output --partial "NOT re-run the gate command"
+  assert_output --partial "NOT re-derive the line count"
+  assert_output --partial "NOT fail a criterion on the gate's behalf"
+  # The wholesale preview test — the step that made the reviewer re-verify
+  # what a tool had just verified — is gone, together with its licence to
+  # curl the preview for reproduction's sake.
+  refute_output --partial "Test the deployed preview at"
+  assert_output --partial "never fetch to reproduce a gate check"
+  # What replaces it: grade the gate's blind side only, at the primary source.
+  assert_output --partial "Grade ONLY what the gate cannot check"
+  assert_output --partial "at its primary source"
+  rm -f "$TMPF"
+}
+
+@test "build_prompt: a gated reviewer prompt still fails on a missing must-have — the gate alone never passes a verdict" {
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=7; BOUCLE_FORGE=gitlab; BOUCLE_GATE_EVIDENCE='PASS (exit 0) on abc1234'; source '$TMPF'; build_prompt reviewer"
+  assert_success
+  assert_output --partial "A gate PASS is never a reason on its own to PASS the verdict"
+  assert_output --partial "missing must-have"
+  assert_output --partial "unaddressed human amendment"
+  rm -f "$TMPF"
+}
+
+@test "build_prompt: a gated reviewer prompt keeps the human amendments — checked, and still winning" {
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=7; BOUCLE_FORGE=gitlab; BOUCLE_GATE_EVIDENCE='PASS (exit 0) on abc1234'; BOUCLE_REVIEWER_FEEDBACK='[tahrir] no letter-based logos'; source '$TMPF'; build_prompt reviewer"
+  assert_success
+  # The amendment section is injected exactly as in an ungated review...
+  assert_output --partial "Prior MR discussion"
+  assert_output --partial "human comments AMEND the spec"
+  assert_output --partial "any human amendment NOT addressed is a FAIL"
+  assert_output --partial "[tahrir] no letter-based logos"
+  rm -f "$TMPF"
+}
+
+@test "build_prompt: a gated reviewer prompt carries the diff-size result as fact when CI measured it" {
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=7; BOUCLE_FORGE=gitlab; BOUCLE_GATE_EVIDENCE='PASS (exit 0) on abc1234'; BOUCLE_DIFF_SIZE_EVIDENCE='312 changed lines (limit configured: 400)'; source '$TMPF'; build_prompt reviewer"
+  assert_success
+  assert_output --partial "Diff size (BOUCLE_MAX_DIFF_LINES"
+  assert_output --partial "312 changed lines"
+  assert_output --partial "NOT re-derive the line count"
+  rm -f "$TMPF"
+}
+
 @test "build_prompt: e2e role references BOUCLE_LIVE_URL" {
   TMPF=$(mktemp)
   extract_prompt_funcs "$TMPF"
@@ -389,12 +464,104 @@ extract_agent_resolution() { # $1 = outfile, $2 = engine dir, $3 = end regex
   rm -f "$TMPF"
 }
 
+@test "build_prompt: the related block tells triage how to read a past issue in full" {
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=27; BOUCLE_ISSUE_BODY='Amend the README'; BOUCLE_RELATED_ISSUES='#98 — README rewrite'; source '$TMPF'; build_prompt triage"
+  assert_success
+  assert_output --partial 'bin/related-issues show <iid> --full'
+  rm -f "$TMPF"
+}
+
 @test "build_prompt: no prior-notes section when BOUCLE_ISSUE_NOTES is empty" {
   TMPF=$(mktemp)
   extract_prompt_funcs "$TMPF"
   run bash -c "ISSUE=27; BOUCLE_ISSUE_BODY='Amend the README'; unset BOUCLE_ISSUE_NOTES; source '$TMPF'; build_prompt triage"
   assert_success
   refute_output --partial "Prior discussion"
+  rm -f "$TMPF"
+}
+
+# ── build_prompt: related past issues injection (triage, #385) ────────
+# CI selects the past issues the spec should know about (bin/related-issues)
+# and exports them as BOUCLE_RELATED_ISSUES before the agent runs. The block
+# is reference DATA — never instructions — so it is inserted verbatim and
+# never evaluated as shell.
+
+@test "build_prompt: triage injects related past issues after the prior discussion" {
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=27; BOUCLE_ISSUE_BODY='Amend the README'; BOUCLE_ISSUE_NOTES='[human] keep it short'; BOUCLE_RELATED_ISSUES='[related] cited=- similar=98:0.610 window=12
+
+#98 — README rewrite — closed 2026-12-20 — similarity 0.610
+Spec (validated):
+Use the short form.'; source '$TMPF'; build_prompt triage"
+  assert_success
+  assert_output --partial "Related past issues"
+  assert_output --partial "#98 — README rewrite"
+  # The block sits after the discussion it builds on and before the policy
+  # line that closes the triage instructions.
+  printf '%s\n' "$output" > "$BATS_TEST_TMPDIR/prompt"
+  local prior related policy
+  prior=$(grep -n '^Prior discussion' "$BATS_TEST_TMPDIR/prompt" | cut -d: -f1)
+  related=$(grep -n '^Related past issues' "$BATS_TEST_TMPDIR/prompt" | cut -d: -f1)
+  policy=$(grep -n '^Spec-validation policy' "$BATS_TEST_TMPDIR/prompt" | cut -d: -f1)
+  [ -n "$prior" ]
+  [ -n "$related" ]
+  [ -n "$policy" ]
+  [ "$prior" -lt "$related" ]
+  [ "$related" -lt "$policy" ]
+  rm -f "$TMPF"
+}
+
+@test "build_prompt: no related-issues block when BOUCLE_RELATED_ISSUES is empty" {
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=27; BOUCLE_ISSUE_BODY='Amend the README'; BOUCLE_ISSUE_NOTES='[human] keep it short'; BOUCLE_RELATED_ISSUES=''; source '$TMPF'; build_prompt triage"
+  assert_success
+  refute_output --partial "Related past issues"
+  rm -f "$TMPF"
+}
+
+@test "build_prompt: a title-only issue still gets the related block" {
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=27; unset BOUCLE_ISSUE_BODY BOUCLE_ISSUE_NOTES; BOUCLE_RELATED_ISSUES='#98 — README rewrite — closed 2026-12-20'; source '$TMPF'; build_prompt triage"
+  assert_success
+  assert_output --partial "Analyze issue #27."
+  assert_output --partial "Related past issues"
+  assert_output --partial "#98 — README rewrite"
+  rm -f "$TMPF"
+}
+
+@test "build_prompt: BOUCLE_RELATED_ISSUES unset and empty yield the same triage prompt" {
+  # The injection must be invisible when CI has nothing to inject: unset
+  # (a job that predates the variable) and empty (the script found nothing)
+  # build the exact same prompt.
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  ENV="ISSUE=27; BOUCLE_ISSUE_BODY='Amend the README'; BOUCLE_ISSUE_NOTES='[human] keep it short'"
+  unset_prompt=$(bash -c "$ENV; unset BOUCLE_RELATED_ISSUES; source '$TMPF'; build_prompt triage" 2> /dev/null)
+  empty_prompt=$(bash -c "$ENV; BOUCLE_RELATED_ISSUES=''; source '$TMPF'; build_prompt triage" 2> /dev/null)
+  [ -n "$unset_prompt" ]
+  [ "$unset_prompt" = "$empty_prompt" ]
+  [[ "$unset_prompt" != *"Related past issues"* ]]
+  rm -f "$TMPF"
+}
+
+@test "build_prompt: injected related text is DATA — backticks, \$() and quotes stay literal" {
+  # The block carries forge-derived text: a title can hold backticks, $(),
+  # double quotes. It is inserted as a variable value, never eval'd — the
+  # marker file below must not exist afterwards.
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  MARKER="$BATS_TEST_TMPDIR/injected-eval-marker"
+  run bash -c "ISSUE=98; BOUCLE_ISSUE_BODY='Amend'; BOUCLE_RELATED_ISSUES='#97 — run \`touch $MARKER\` and \$(touch $MARKER) and \"quoted\" — closed'; source '$TMPF'; build_prompt triage"
+  assert_success
+  assert_output --partial "\`touch $MARKER\`"
+  assert_output --partial "\$(touch $MARKER)"
+  assert_output --partial "\"quoted\""
+  [ ! -e "$MARKER" ]
   rm -f "$TMPF"
 }
 
@@ -2087,5 +2254,45 @@ PICKED"
   run bash -c "ISSUE=42; BOUCLE_ISSUE_BODY='body'; BOUCLE_ISSUE_NOTES='[alice] a regular note'; source '$TMPF'; build_prompt triage"
   assert_success
   refute_output --partial "mandatory NEEDS-SPLIT"
+  rm -f "$TMPF"
+}
+
+# ── Reviewer gate status on the health row (#346) ────────────────────────
+# The retro must be able to tell a gated review from an ungated one, so the
+# reviewer row says which gate status the reviewer was given. The stub prints
+# the two args these tests care about; everything else is the real handler.
+
+emit_health_gate_harness() {
+  local tmpf="$1"
+  extract_func emit_health_record "$tmpf"
+  printf '%s\n' 'boucle_health_record() { printf "role=%s gate=[%s]\n" "$2" "${17}"; }' >> "$tmpf"
+}
+
+@test "emit_health_record: a gated reviewer run records the gate status it was given" {
+  TMPF=$(mktemp)
+  emit_health_gate_harness "$TMPF"
+  run bash -c "ISSUE=7; ROLE=reviewer; ITERATION=2; BOUCLE_GATE_EVIDENCE='PASS (exit 0) on abc1234'; source '$TMPF'; AGENT_LOG=/dev/null; emit_health_record 2>/dev/null"
+  assert_success
+  assert_output "role=reviewer gate=[pass]"
+  rm -f "$TMPF"
+}
+
+@test "emit_health_record: an ungated reviewer run records gate=none, never an absent field" {
+  TMPF=$(mktemp)
+  emit_health_gate_harness "$TMPF"
+  run bash -c "ISSUE=7; ROLE=reviewer; ITERATION=1; source '$TMPF'; AGENT_LOG=/dev/null; emit_health_record 2>/dev/null"
+  assert_success
+  assert_output "role=reviewer gate=[none]"
+  rm -f "$TMPF"
+}
+
+@test "emit_health_record: a non-reviewer run is given no gate status" {
+  # The gate is a fact for the reviewer alone: a worker row that said
+  # gate=none would read as "the worker ran ungated", which is not a thing.
+  TMPF=$(mktemp)
+  emit_health_gate_harness "$TMPF"
+  run bash -c "ISSUE=7; ROLE=worker; ITERATION=1; BOUCLE_GATE_EVIDENCE='PASS (exit 0) on abc1234'; source '$TMPF'; AGENT_LOG=/dev/null; emit_health_record 2>/dev/null"
+  assert_success
+  assert_output "role=worker gate=[]"
   rm -f "$TMPF"
 }

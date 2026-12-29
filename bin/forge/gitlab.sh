@@ -157,20 +157,85 @@ forge_issue_add_reaction() {
 
 # ── Issue listing ─────────────────────────────────────────────────────────
 
+# _gl_json_list <api-path>
+#
+# A JSON array on every exit path, or the reason there is none. glab api
+# prints the response body on stdout even when it exits non-zero, so the
+# former `glab api … || echo "[]"` appended "[]" AFTER an error body.
+# GitLab's throttle page is plain text ("Retry later"): the stream reached
+# the caller as `Retry later[]`, jq failed on it, and under `set -euo
+# pipefail` the doctor died with jq's exit status on every full sweep (#434).
+# Capture, then decide: the body when it is an array, "[]" otherwise, with
+# the forge's reason on stderr. The function itself succeeds — an empty list
+# is an answer, the skip line is the warning — so a caller piping it into jq
+# keeps running.
+_gl_json_list() {
+  local path="${1:-}" body="" err="" rc=0 reason tmp
+  tmp=$(mktemp 2> /dev/null) || tmp=""
+  body=$(glab api --hostname "${BOUCLE_FORGE_HOST:-}" "$path" 2> "${tmp:-/dev/null}") || rc=$?
+  if [ "$rc" -eq 0 ] && [ -n "$body" ] \
+    && printf '%s' "$body" | jq -e 'type == "array"' > /dev/null 2>&1; then
+    [ -n "$tmp" ] && rm -f "$tmp"
+    printf '%s\n' "$body"
+    return 0
+  fi
+  err=$(head -n 1 "${tmp:-/dev/null}" 2> /dev/null || true)
+  [ -n "$tmp" ] && rm -f "$tmp"
+  if [ "$rc" -ne 0 ]; then
+    reason="glab exited $rc${err:+ — $err}"
+  elif [ -z "$body" ]; then
+    reason="the forge answered an empty body"
+  else
+    reason="the body is not a JSON array"
+  fi
+  echo "[boucle] skip: issue list ($path) — $reason; this list is empty this pass" >&2
+  echo "[]"
+}
+
 forge_issue_list_by_label() {
   local label_csv="$1" state="${2:-opened}"
   # URL-encode ':' → %3A: boucle:* labels contain a colon, and a raw ':' in the
   # labels= query param makes GitLab return [] (doctor never found spec-review
   # / todo issues — approvals stranded at boucle:spec-review, 2026-08).
   label_csv=$(printf '%s' "$label_csv" | sed 's/:/%3A/g')
-  glab api --hostname "$BOUCLE_FORGE_HOST" \
-    "/projects/$BOUCLE_PROJECT_ID/issues?state=$state&labels=$label_csv&per_page=100" 2> /dev/null || echo "[]"
+  _gl_json_list "/projects/${BOUCLE_PROJECT_ID:-}/issues?state=$state&labels=$label_csv&per_page=100"
 }
 
 forge_issue_list_all() {
   local state="${1:-opened}"
-  glab api --hostname "$BOUCLE_FORGE_HOST" \
-    "/projects/$BOUCLE_PROJECT_ID/issues?state=$state&per_page=100" 2> /dev/null || echo "[]"
+  _gl_json_list "/projects/${BOUCLE_PROJECT_ID:-}/issues?state=$state&per_page=100"
+}
+
+# forge_issue_list_closed_recent: one page of closed issues, newest-created
+# first (contract: bin/forge/common.sh). GitLab's /issues endpoint excludes
+# merge requests by nature. One request; on any failure (non-zero exit,
+# empty output, non-array JSON) print [] and return non-zero so callers can
+# tell an outage from a project without closed issues.
+forge_issue_list_closed_recent() {
+  local raw rc=0 out
+  raw=$(glab api --hostname "${BOUCLE_FORGE_HOST:-}" \
+    "/projects/${BOUCLE_PROJECT_ID:-}/issues?state=closed&per_page=100&order_by=created_at&sort=desc" 2> /dev/null) || rc=$?
+  if [ "$rc" -ne 0 ] || [ -z "$raw" ]; then
+    echo "[]"
+    return 1
+  fi
+  out=$(printf '%s' "$raw" | jq -c '
+    if type == "array" then
+      .[0:100] | map(select(type == "object") | {
+        iid: .iid,
+        title: (.title // ""),
+        description: (.description // ""),
+        state: (.state // ""),
+        labels: (.labels // []),
+        closed_at: (.closed_at // null)
+      })
+    else empty end
+  ' 2> /dev/null) || out=""
+  if [ -z "$out" ]; then
+    echo "[]"
+    return 1
+  fi
+  printf '%s\n' "$out"
 }
 
 forge_issue_count_by_label() {
@@ -198,6 +263,37 @@ forge_member_list() {
     | select((.username // "") != "")
     | [(.id // 0), .username, (.name // ""), (.access_level // 0)] | @tsv
   ' 2> /dev/null || true
+}
+
+# ── Welcome-issue lookup (onboarding dedup, #410) ─────────────────────────
+
+# forge_onboard_issue_lookup [login] — the IID of the welcome issue already
+# created for <login> (ANY state), or of any welcome issue when no login is
+# given; prints nothing when there is none. Exits non-zero when the search
+# itself failed, so the sweep can fail CLOSED instead of mailing a duplicate.
+# Contract in bin/forge/common.sh.
+#
+# `search` tokenizes the description, so it only PREFILTERS: the exact
+# marker match is decided here, on the returned bodies.
+forge_onboard_issue_lookup() {
+  local login="${1:-}" resp rc=0 iid b64 desc
+  [ -n "${BOUCLE_PROJECT_ID:-}" ] || return 1
+  resp=$(glab api --hostname "${BOUCLE_FORGE_HOST:-gitlab}" \
+    "/projects/$BOUCLE_PROJECT_ID/issues?search=$(forge_onboard_search_term "$login")&in=description&state=all&per_page=100" 2> /dev/null) || rc=$?
+  if [ "$rc" -ne 0 ] || [ -z "$resp" ]; then
+    return 1
+  fi
+  printf '%s' "$resp" | jq -e 'type == "array"' > /dev/null 2>&1 || return 1
+  while IFS=$'\t' read -r iid b64; do
+    [ -n "$iid" ] || continue
+    desc=$(printf '%s' "$b64" | base64 -d 2> /dev/null || true)
+    if forge_onboard_marker_matches "$desc" "$login"; then
+      printf '%s' "$iid"
+      return 0
+    fi
+  done < <(printf '%s' "$resp" | jq -r \
+    '.[] | [(.iid // "" | tostring), ((.description // "") | @base64)] | @tsv' 2> /dev/null)
+  return 0
 }
 
 # ── Issue update ──────────────────────────────────────────────────────────
@@ -1201,7 +1297,7 @@ forge_label_create() {
 }
 
 forge_label_list() {
-  glab api --hostname "$BOUCLE_FORGE_HOST" "/projects/$BOUCLE_PROJECT_ID/labels" 2> /dev/null || echo "[]"
+  _gl_json_list "/projects/${BOUCLE_PROJECT_ID:-}/labels"
 }
 
 # ── Project ─────────────────────────────────────────────────────────────

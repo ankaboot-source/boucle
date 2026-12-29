@@ -718,3 +718,155 @@ SCRIPT
   assert_success
   rm -rf "$tmp"
 }
+
+# ── forge_issue_list_closed_recent ───────────────────────────────────────
+# Related-issues discovery (#385) reads the project's recently closed issues
+# in one request. GitLab's /issues endpoint already excludes merge requests.
+# A failure prints [] AND returns non-zero so the caller can tell an outage
+# from a project with no closed issues.
+
+@test "gitlab forge_issue_list_closed_recent: one page, newest-created first, required fields" {
+  tmp=$(mktemp -d)
+  LOG="$tmp/calls.log"
+  cat > "$tmp/run.sh" <<'SCRIPT'
+set -euo pipefail
+BOUCLE_PROJECT_ID="126561"
+BOUCLE_FORGE_HOST="gitlab.example.com"
+glab() {
+  printf '%s\n' "$*" >> "$TEST_LOG"
+  printf '%s\n' '[{"iid":30,"title":"Newest","description":"third","state":"closed","labels":["boucle:done"],"closed_at":"2026-12-03T10:00:00.000Z","web_url":"https://example.invalid/30"},{"iid":20,"title":"Middle","description":"second","state":"closed","labels":[],"closed_at":"2026-12-02T10:00:00.000Z"},{"iid":10,"title":"Oldest","description":"first","state":"closed","labels":["bug"],"closed_at":"2026-12-01T10:00:00.000Z"}]'
+}
+source bin/forge/gitlab.sh
+forge_issue_list_closed_recent
+SCRIPT
+  run env TEST_LOG="$LOG" bash "$tmp/run.sh"
+  assert_success
+  result="$output"
+  run jq -r 'length' <<< "$result"
+  assert_output "3"
+  run jq -cS '.[0]' <<< "$result"
+  assert_output '{"closed_at":"2026-12-03T10:00:00.000Z","description":"third","iid":30,"labels":["boucle:done"],"state":"closed","title":"Newest"}'
+  run jq -r '[.[] | has("iid") and has("title") and has("description") and has("state") and has("labels") and has("closed_at")] | all' <<< "$result"
+  assert_output "true"
+  run grep -c . "$LOG"
+  assert_output "1"
+  run grep -q "/projects/126561/issues?state=closed&per_page=100&order_by=created_at&sort=desc" "$LOG"
+  assert_success
+  rm -rf "$tmp"
+}
+
+@test "gitlab forge_issue_list_closed_recent: [] and a non-zero status on failure" {
+  tmp=$(mktemp -d)
+  cat > "$tmp/run.sh" <<'SCRIPT'
+set -euo pipefail
+BOUCLE_PROJECT_ID="126561"
+BOUCLE_FORGE_HOST="gitlab.example.com"
+case "$1" in
+  exit) glab() { printf '[{"iid":1,"title":"t","description":"d","state":"closed","labels":[],"closed_at":null}]\n'; return 1; } ;;
+  empty) glab() { :; } ;;
+  object) glab() { printf '{"message":"500 Internal Server Error"}\n'; } ;;
+  garbage) glab() { printf 'not json\n'; } ;;
+esac
+source bin/forge/gitlab.sh
+rc=0
+out=$(forge_issue_list_closed_recent) || rc=$?
+printf '%s\n' "$out"
+exit "$rc"
+SCRIPT
+  for mode in exit empty object garbage; do
+    run bash "$tmp/run.sh" "$mode"
+    assert_failure
+    assert_output "[]"
+  done
+  rm -rf "$tmp"
+}
+
+# ── Issue lists: a JSON array on EVERY exit path (#434) ───────────────────
+#
+# glab api prints the response body on stdout even when it exits non-zero.
+# The old `glab api … || echo "[]"` therefore appended "[]" AFTER an error
+# body, and GitLab's throttle page is plain text: the stream handed to the
+# caller was `Retry later[]`. jq died on it, and under `set -euo pipefail`
+# the doctor died with jq's exit code on every full sweep.
+
+@test "gitlab forge_issue_list_by_label: a throttled forge (plain-text body, non-zero exit) yields []" {
+  run bash -c '
+    set -euo pipefail
+    BOUCLE_PROJECT_ID="122739"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    glab() { printf "Retry later"; echo "glab: 429 Too Many Requests (HTTP 429)" >&2; return 1; }
+    source bin/forge/gitlab.sh
+    forge_issue_list_by_label "boucle:human" opened 2>/dev/null
+  '
+  assert_success
+  assert_output "[]"
+}
+
+@test "gitlab forge_issue_list_by_label: a degraded list says the forge reason on stderr" {
+  # "[]" without a word is an empty project to every caller; the operator
+  # must be able to tell a throttle from a project with no such issue.
+  run bash -c '
+    BOUCLE_PROJECT_ID="122739"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    glab() { printf "Retry later"; echo "glab: 429 Too Many Requests (HTTP 429)" >&2; return 1; }
+    source bin/forge/gitlab.sh
+    forge_issue_list_by_label "boucle:human" opened 2>&1 1>/dev/null
+  '
+  assert_output --partial "[boucle] skip:"
+  assert_output --partial "boucle%3Ahuman"
+  assert_output --partial "429"
+}
+
+@test "gitlab forge_issue_list_by_label: a JSON error object is not a list" {
+  run bash -c '
+    set -euo pipefail
+    BOUCLE_PROJECT_ID="122739"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    glab() { printf "{\"message\":\"403 Forbidden\"}"; echo "glab: forbidden (HTTP 403)" >&2; return 1; }
+    source bin/forge/gitlab.sh
+    forge_issue_list_by_label "boucle:human" opened 2>/dev/null
+  '
+  assert_success
+  assert_output "[]"
+}
+
+@test "gitlab forge_issue_list_by_label: a JSON error object with a zero glab exit is still not a list" {
+  # The body decides, not the exit code: a proxy can hand back an error
+  # document with a 2xx status.
+  run bash -c '
+    set -euo pipefail
+    BOUCLE_PROJECT_ID="122739"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    glab() { printf "{\"message\":\"403 Forbidden\"}"; return 0; }
+    source bin/forge/gitlab.sh
+    forge_issue_list_by_label "boucle:human" opened 2>/dev/null
+  '
+  assert_success
+  assert_output "[]"
+}
+
+@test "gitlab forge_issue_list_by_label: a valid list passes through untouched and silently" {
+  run bash -c '
+    set -euo pipefail
+    BOUCLE_PROJECT_ID="122739"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    glab() { printf "[{\"iid\":129,\"labels\":[\"boucle:human\"]}]"; return 0; }
+    source bin/forge/gitlab.sh
+    forge_issue_list_by_label "boucle:human" opened 2>&1
+  '
+  assert_success
+  assert_output '[{"iid":129,"labels":["boucle:human"]}]'
+}
+
+@test "gitlab forge_issue_list_all: a throttled forge yields [] without an error status" {
+  run bash -c '
+    set -euo pipefail
+    BOUCLE_PROJECT_ID="122739"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    glab() { printf "Retry later"; return 1; }
+    source bin/forge/gitlab.sh
+    forge_issue_list_all opened 2>/dev/null
+  '
+  assert_success
+  assert_output "[]"
+}

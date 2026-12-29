@@ -208,6 +208,16 @@ dump_lacks() {
   dump_has "BOUCLE_LLM_API_KEY=llm-key-1234567890"
 }
 
+@test "regression: the related-issues floor crosses, so the agent's own search honours it (#385)" {
+  export BOUCLE_RELATED_MIN_SCORE=0.42
+  export BOUCLE_DRY_RUN=true
+  stub_jcode
+  run bash "$REPO/bin/jc" e2e
+  [ -f "$TMP/env.1" ]
+  run grep -x 'BOUCLE_RELATED_MIN_SCORE=0.42' "$TMP/env.1"
+  assert_success
+}
+
 @test "edge: an unset allowlisted LLM variable leaves nothing behind and jcode still starts" {
   # Freeride mode: the legacy pair must be absent, one freeride key stays
   # unset. The key is permitted, not required.

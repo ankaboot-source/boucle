@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# bin/check-agents-image — is an agents image the one docker/Dockerfile.agents
+# describes?
+#
+# Usage: bin/check-agents-image [--no-pull] [--dockerfile <path>] <image>
+#
+# Every tool a job expects from the agents image is pinned by an `ARG
+# <NAME>_VERSION=<value>` line in the Dockerfile, and the build asserts each
+# pin at build time. That assertion says
+# nothing about the image a runner actually pulls: nothing rebuilt
+# docker.io/ankabootops/boucle-agents:latest, so a pin could be bumped on the
+# default branch and the published image kept the previous tool for as long as
+# no human rebuilt it by hand. Each job then re-downloaded the binary — the
+# image had stopped paying for itself without anything saying so.
+#
+# This script is that "something saying so". For each pinned tool it runs
+# `<tool> --version` inside <image> and requires the pinned value in the
+# output. The pins AND the list of tools are read from the Dockerfile, never
+# restated here: one bump in the Dockerfile, and this script measures against
+# the new value; one tool added, and this script measures it too.
+#
+#   --no-pull            judge an image already present locally (a build this
+#                       same job just produced). Default: pull, so the verdict
+#                       is about what a runner can actually download.
+#   --dockerfile <path>  default docker/Dockerfile.agents, relative to the
+#                       repository root.
+#
+# Exit status
+#   0 — every pinned tool in the image matches the Dockerfile
+#   1 — drift: at least one tool differs, or is missing from the image; or the
+#       Dockerfile pins its tools in a form this script no longer recognises
+#       (never silence that: correct the rule so the check keeps covering them)
+#   2 — usage, or Docker is not usable on this host
+
+set -eu
+
+_SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DOCKERFILE="${_SELF_DIR}/../docker/Dockerfile.agents"
+PULL=1
+IMAGE=""
+
+die() {
+  echo "check-agents-image: $*" >&2
+  exit 2
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --no-pull)
+      PULL=0
+      shift
+      ;;
+    --dockerfile)
+      [ "$#" -ge 2 ] || die "--dockerfile needs a path"
+      DOCKERFILE="$2"
+      shift 2
+      ;;
+    -h | --help)
+      sed -n '2,/^$/p' "$_SELF_DIR/check-agents-image" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    --* | -*) die "unknown option: $1 (see --help)" ;;
+    *)
+      [ -z "$IMAGE" ] || die "one image reference only: '$IMAGE' and '$1'"
+      IMAGE="$1"
+      shift
+      ;;
+  esac
+done
+[ -n "$IMAGE" ] || die "usage: check-agents-image [--no-pull] [--dockerfile <path>] <image> (see --help)"
+[ -f "$DOCKERFILE" ] || die "no Dockerfile at $DOCKERFILE"
+
+command -v docker > /dev/null 2>&1 || die "docker is not on PATH — run this on a host with the Docker CLI"
+docker info > /dev/null 2>&1 || die "the Docker daemon is not reachable"
+
+if [ "$PULL" -eq 1 ]; then
+  docker pull "$IMAGE" > /dev/null || die "cannot pull $IMAGE — is it published?"
+fi
+
+# The pinned tools are the ones the Dockerfile declares, by a fixed rule: each
+# `ARG <NAME>_VERSION=<value>` line, where <NAME> lower-cased is the tool whose
+# `--version` output must contain <value> (MOLI_VERSION → moli). The list is
+# read from the Dockerfile, never restated here, so this script and the
+# Dockerfile cannot disagree about which tools are baked in: a tool added to or
+# removed from the Dockerfile is followed without editing this script. That
+# is what keeps the check correct whichever of two pull requests lands first.
+#
+# NAME_TOOL exceptions: an ARG whose tool name is not its lower-cased name.
+#   MERMAN_VERSION  merman-cli  (the release asset names the binary, not the crate)
+PIN_TOOL_NAME="MERMAN_VERSION:merman-cli"
+
+PIN_TABLE=$(
+  awk -v exceptions="$PIN_TOOL_NAME" '
+    BEGIN {
+      n = split(exceptions, ex, " ")
+      for (i = 1; i <= n; i++) { split(ex[i], kv, ":"); override[kv[1]] = kv[2] }
+    }
+    # An ARG that feeds `npm install -g "<pkg>@${ARG}"` pins an npm package, not
+    # a command on PATH: there is no `<tool> --version` to run for it. The
+    # Dockerfile draws that line itself (a tool pin is asserted with
+    # `<tool> --version` at build time, an npm pin is not), so follow it.
+    # The ARG lines come BEFORE the npm line, so the file is passed to awk
+    # TWICE (see the invocation): pass 1 collects the npm pins, pass 2 lists the tools.
+    FNR == NR {
+      if ($0 ~ /npm install -g/) {
+        line = $0
+        while (match(line, /\$\{[A-Z0-9]+_VERSION\}/)) {
+          a = substr(line, RSTART + 2, RLENGTH - 3)
+          npm_pin[a] = 1
+          line = substr(line, RSTART + RLENGTH)
+        }
+      }
+      next
+    }
+    $1 == "ARG" && $2 ~ /^[A-Z0-9]+_VERSION=/ {
+      arg = $2; sub(/=.*/, "", arg)
+      if (arg in npm_pin) next
+      pin = $2; sub(/^[A-Z0-9]+_VERSION=/, "", pin)
+      # The tool is the ARG name minus its _VERSION suffix: GLAB_VERSION -> glab.
+      tool = arg; sub(/_VERSION$/, "", tool); tool = tolower(tool)
+      if (arg in override) tool = override[arg]
+      print arg "\t" pin "\t" tool
+    }
+  ' "$DOCKERFILE" "$DOCKERFILE"
+)
+
+if [ -z "$PIN_TABLE" ]; then
+  echo "agents-image: $DOCKERFILE declares no 'ARG <NAME>_VERSION=<value>' line — the pin rule in bin/check-agents-image no longer matches how the Dockerfile pins its tools; update the rule, never silence this check" >&2
+  exit 1
+fi
+
+drift=0
+checked=0
+while IFS="$(printf '\t')" read -r arg pin tool; do
+  [ -n "$arg" ] || continue
+  checked=$((checked + 1))
+  if ! out=$(docker run --rm --entrypoint sh "$IMAGE" -c "JCODE_NO_AUTO_UPDATE=1 JCODE_NO_UPDATE=1 JCODE_NO_TELEMETRY=1 command -v $tool > /dev/null 2>&1 && $tool --version" 2>&1); then
+    echo "agents-image: $tool is not in $IMAGE (pin: $arg=$pin) — stale or broken image" >&2
+    drift=1
+    continue
+  fi
+  if printf '%s\n' "$out" | grep -qF -- "$pin"; then
+    echo "OK   $tool $pin"
+  else
+    echo "FAIL $tool — image has '$(printf '%s\n' "$out" | head -n 1)', $DOCKERFILE pins $arg=$pin" >&2
+    drift=1
+  fi
+done << EOF
+$PIN_TABLE
+EOF
+
+if [ "$drift" -ne 0 ]; then
+  echo "agents-image: $IMAGE does not match $DOCKERFILE — rebuild and push it (.github/workflows/boucle.yml, job agents-image)" >&2
+  exit 1
+fi
+echo "agents-image: $IMAGE matches $DOCKERFILE ($checked tools)"

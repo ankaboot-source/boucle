@@ -26,11 +26,11 @@ When they disagree, the frontmatter wins and this table is the bug.
 
 | Agent      | Model                            | Steps | Temp | Effort | Role                                                                                                                |
 | ---------- | -------------------------------- | ----- | ---- | ------ | ------------------------------------------------------------------------------------------------------------------- |
-| triage     | ollama-cloud/glm-5.3-flash       | 300   | 0.5  | high   | Analyzes issue, posts structured comment (TL;DR + Diagram + Questions and optional Creative proposals and Consequences unfolded on top; Analysis and one `## Criteria` section — acceptance, must-haves, non-goals — folded in a collapsed "Detailed spec" block; then one collapsed `## Metadata` section: impacts, impacted files, size S/M/L, validation, disposition) |
+| triage     | ollama-cloud/glm-5.4             | 300   | 0.5  | high   | Analyzes issue, posts structured comment (TL;DR + Diagram + Questions and optional Creative proposals and Consequences unfolded on top; Analysis and one `## Criteria` section — acceptance, must-haves, non-goals — folded in a collapsed "Detailed spec" block; then one collapsed `## Metadata` section: impacts, impacted files, size S/M/L, validation, disposition) |
 | worker     | ollama-cloud/deepseek-v4.1-flash | 100   | —    | max    | Implements on branch `boucle/<iid>-<slug>`, reads `state.md`, uses codebase-memory-mcp, conventional commit          |
-| reviewer   | ollama-cloud/deepseek-v4.1-flash | 35    | 0.2  | max    | Adversarial review against preview URL, SHA-anchored verdict; the deterministic gate (`BOUCLE_GATE_COMMAND`) runs before it and its exit code is final |
-| e2e        | ollama-cloud/glm-5.3-flash       | 30    | —    | off    | Verifies on production URL, SHA-anchored verdict                                                                    |
-| retro      | ollama-cloud/glm-5.3-flash       | 30    | 0.3  | high   | Retrospective analyst: window analysis, anonymized upstream proposals                                               |
+| reviewer   | ollama-cloud/deepseek-v4.1-flash | 35    | 0.2  | max    | Adversarial review against preview URL, SHA-anchored verdict; the deterministic gate (`BOUCLE_GATE_COMMAND`) runs before it and its exit code is final; behind a passed gate the reviewer grades only what the gate cannot check |
+| e2e        | ollama-cloud/glm-5.4             | 30    | —    | off    | Verifies on production URL, SHA-anchored verdict                                                                    |
+| retro      | ollama-cloud/glm-5.4             | 30    | 0.3  | high   | Retrospective analyst: window analysis, anonymized upstream proposals                                               |
 | retro-impl | ollama-cloud/deepseek-v4.1-flash | 60    | —    | max    | Bounded upstream contributor: implements S/M proposals as human-reviewed PRs                                        |
 
 The reviewer stage runs the deterministic gate BEFORE any paid work. When the
@@ -40,10 +40,21 @@ timeout, or an unreachable head) means the reviewer agent is NOT invoked and
 no `boucle:verdict` is posted; the issue returns to the worker with the gate
 output, and at `BOUCLE_MAX_ITERATIONS` it escalates to `boucle:human` with a
 `gate-failure` / `gate-timeout` / `gate-unavailable` diagnostic. A pass is an
-established fact in the reviewer prompt (`BOUCLE_GATE_EVIDENCE`): the reviewer
-covers only what the gate cannot check (spec conformance, must-haves,
-non-goals, readability). Empty `BOUCLE_GATE_COMMAND` leaves the stage
-unchanged. See [LOOP.md](LOOP.md) §Deterministic gate (`BOUCLE_GATE_COMMAND`).
+established fact in the reviewer prompt (`BOUCLE_GATE_EVIDENCE`): the review
+is then **gated** — the reviewer is no longer asked to test the deployed
+preview wholesale, MUST NOT re-run the command or re-verify what it covered,
+and covers only what the gate cannot check (conformance to the spec as
+amended by human comments, must-haves, non-goals, doc conformance and
+completeness, lessons validation, scope discipline, readability). A gate
+PASS is never a reason on its own to pass a verdict: a missing must-have or
+an unaddressed human amendment is still a FAIL. When a diff-size limit is
+configured, the measured size rides the same prompt as a second established
+fact (`BOUCLE_DIFF_SIZE_EVIDENCE`): the reviewer MUST NOT re-derive the line
+count or turn the size of the diff into a criterion. The reviewer's health
+row records which gate status it was given (`gate`: `pass` or `none`), so the
+retro can tell a gated review from an ungated one. Empty `BOUCLE_GATE_COMMAND`
+leaves the stage and the reviewer prompt unchanged. See
+[LOOP.md](LOOP.md) §Deterministic gate (`BOUCLE_GATE_COMMAND`).
 
 See [LOOP.md](LOOP.md) for the pipeline and state machine details.
 
@@ -471,6 +482,16 @@ are the contract; `bin/check-shell` enforces the static half, and `make lint`
   (`configure_git_push`) and fail loudly if one survives or if the token's
   scopes cannot write the paths being pushed (`assert_push_credential` in
   `bin/update`). NEVER swallow a push failure.
+- **A forge list helper answers a JSON array or says why.** `glab api`
+  prints the response body on stdout even when it exits non-zero, so
+  `cmd || echo "[]"` appends `[]` AFTER an error body — GitLab's throttle
+  page is plain text — and the stream is no longer JSON. Capture the output,
+  check it is an array, answer `[]` otherwise with `[boucle] skip: <reason>`
+  on stderr, and return success: an empty list is an answer, the skip line
+  is the warning. A caller under `set -euo pipefail` MUST read a list through
+  a guarded helper (`_gl_json_list` in `bin/forge/gitlab.sh`,
+  `doctor_issue_ids` in `lib/boucle-ci/doctor.sh`) and NEVER pipe the raw
+  forge call into `jq` itself: jq's exit status then becomes the doctor's.
 - **Suppress only with a reason.** A repo-wide exception belongs in
   `.shellcheckrc` with a comment; a per-line exception is
   `# shellcheck disable=SCxxxx # why`. NEVER add a bare disable.
