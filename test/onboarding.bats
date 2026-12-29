@@ -14,11 +14,15 @@ setup() {
   ONBOARD_ENABLED=true
   ONBOARD_LANG=en
   ONBOARD_USERS=""
+  ONBOARD_MAX_PER_RUN=""
   STUBS='
 forge_issue_list_by_label() { echo "[]"; }
 forge_issue_assign() { printf "%s" "$2" > "$TMP/assignee"; }
 forge_ci_var_get() { cat "$TMP/state" 2> /dev/null || true; }
 forge_ci_var_set() { printf "%s" "$2" > "$TMP/state"; }
+# No welcome issue exists unless a test says otherwise (#410). The lookup is
+# the forge-side dedup authority, so every sweep calls it.
+forge_onboard_issue_lookup() { :; }
 '
 }
 
@@ -36,6 +40,7 @@ run_onboarding() {
     "BOUCLE_ONBOARD_ENABLED=$ONBOARD_ENABLED" \
     "BOUCLE_ONBOARD_LANG=$ONBOARD_LANG" \
     "BOUCLE_ONBOARD_USERS=$ONBOARD_USERS" \
+    "BOUCLE_ONBOARD_MAX_PER_RUN=$ONBOARD_MAX_PER_RUN" \
     bash -c "$1"
 }
 
@@ -417,6 +422,197 @@ boucle_onboarding_run'
   '
   assert_success
   assert_output "$(printf '10\tadmin1\tA\t40\n11\tmaintain1\tM\t40\n12\tpush1\t\t30\n13\tpull1\t\t20\n14\tnone1\t\t10')"
+}
+
+# ── Forge-side dedup and per-run cap (#410) ────────────────────────────
+#
+# The incident: the bot was a GitLab Developer, so its BOUCLE_ONBOARDED write
+# failed silently. Every sweep re-read an empty state, treated the backfill
+# login as a candidate and created one more welcome issue — 693 issues for
+# one member. The welcome marker in the forge is the guard that survives a
+# lost write, and a failed lookup MUST NOT create.
+
+@test "onboarding: an existing welcome issue marker is recorded, not re-sent" {
+  printf 'v1:alice' > "$TEST_TMP/state"
+  run_onboarding "$STUBS"'
+forge_member_list() { printf "1\talice\tAlice\t40\n2\tbob\tBob\t30\n"; }
+forge_onboard_issue_lookup() { [ "$1" = "bob" ] && echo 77; return 0; }
+forge_issue_create() { echo "CREATE" >> "$TMP/calls"; echo 42; }
+source lib/boucle-ci/onboarding.sh
+boucle_onboarding_run'
+  assert_success
+  assert_output --partial "onboarding: @bob already has welcome issue #77 — recording, not re-sending"
+  run test -e "$TEST_TMP/calls"
+  assert_failure
+  run cat "$TEST_TMP/state"
+  assert_output "v1:alice,bob"
+}
+
+@test "onboarding: ten sweeps with a non-writable state variable send exactly one welcome per member" {
+  seed_readme
+  ONBOARD_USERS=bob
+  run_onboarding "$STUBS"'
+forge_member_list() { printf "1\talice\tAlice\t40\n2\tbob\tBob\t30\n"; }
+# A GitLab Developer bot: the variable write fails silently.
+forge_ci_var_set() { :; }
+forge_ci_var_get() { :; }
+# The forge marker is the only durable state.
+forge_onboard_issue_lookup() { grep -qixF -- "$1" "$TMP/created" 2> /dev/null && echo 42; return 0; }
+forge_issue_create() {
+  printf "%s\n" "$2" | grep -o "boucle:onboard v=1 user=[^ ]*" | sed "s/.*user=//" >> "$TMP/created"
+  echo 42
+}
+source lib/boucle-ci/onboarding.sh
+for _ in $(seq 10); do boucle_onboarding_run > /dev/null 2>&1 || exit 9; done
+boucle_onboarding_run'
+  assert_success
+  assert_output --partial "WARN: onboarding: BOUCLE_ONBOARDED did not persist"
+  run sort "$TEST_TMP/created"
+  assert_output "bob"
+}
+
+@test "onboarding: one sweep creates at most BOUCLE_ONBOARD_MAX_PER_RUN issues, the rest wait" {
+  seed_readme
+  printf 'v1:alice' > "$TEST_TMP/state"
+  run_onboarding "$STUBS"'
+forge_member_list() {
+  printf "1\talice\tAlice\t40\n"
+  for i in $(seq -w 1 20); do printf "%s\tm$i\tM\t30\n" "$((10#$i + 1))"; done
+}
+forge_issue_create() { echo "CREATE $1" >> "$TMP/calls"; echo 42; }
+source lib/boucle-ci/onboarding.sh
+boucle_onboarding_run'
+  assert_success
+  assert_output --partial "onboarding: capping this sweep at 5 welcome issue(s) — 15 candidate(s) wait for a later sweep"
+  run grep -c '^CREATE ' "$TEST_TMP/calls"
+  assert_output "5"
+  # Only the created logins are recorded: the rest stay candidates.
+  run cat "$TEST_TMP/state"
+  assert_output "v1:alice,m01,m02,m03,m04,m05"
+}
+
+@test "onboarding: BOUCLE_ONBOARD_MAX_PER_RUN falls back and clamps" {
+  run bash -c '
+    source lib/boucle-ci/onboarding.sh
+    printf "%s " "$(_onboarding_int "" 5 1 50)"
+    printf "%s " "$(_onboarding_int bogus 5 1 50)"
+    printf "%s " "$(_onboarding_int 0 5 1 50)"
+    printf "%s" "$(_onboarding_int 999 5 1 50)"
+  '
+  assert_success
+  assert_output "5 5 1 50"
+}
+
+@test "onboarding: a failed welcome lookup creates nothing, warns and leaves the state untouched" {
+  seed_readme
+  printf 'v1:alice' > "$TEST_TMP/state"
+  run_onboarding "$STUBS"'
+forge_member_list() { printf "1\talice\tAlice\t40\n2\tbob\tBob\t30\n"; }
+forge_onboard_issue_lookup() { return 1; }
+forge_issue_create() { echo "CREATE" >> "$TMP/calls"; echo 42; }
+forge_ci_var_set() { echo "WRITE" >> "$TMP/calls"; }
+source lib/boucle-ci/onboarding.sh
+boucle_onboarding_run'
+  assert_success
+  assert_output --partial "WARN: onboarding: could not look up an existing welcome issue for @bob"
+  run test -e "$TEST_TMP/calls"
+  assert_failure
+  run cat "$TEST_TMP/state"
+  assert_output "v1:alice"
+}
+
+@test "onboarding: a missing welcome lookup skips the sweep instead of guessing" {
+  run_onboarding '
+forge_member_list() { printf "1\talice\tAlice\t40\n"; }
+forge_issue_create() { echo "CREATE" >> "$TMP/calls"; echo 42; }
+source lib/boucle-ci/onboarding.sh
+boucle_onboarding_run'
+  assert_success
+  assert_output --partial "WARN — forge_onboard_issue_lookup is unavailable"
+  run test -e "$TEST_TMP/calls"
+  assert_failure
+}
+
+@test "onboarding: a marker for @alice2 does not make @alice look welcomed" {
+  seed_readme
+  ONBOARD_USERS=alice
+  run_onboarding "$STUBS"'
+source bin/forge/common.sh
+forge_member_list() { printf "1\talice\tAlice\t40\n2\talice2\tAlice Two\t30\n"; }
+forge_onboard_issue_lookup() { forge_onboard_marker_matches "<!-- boucle:onboard v=1 user=alice2 -->" "$1" && echo 55; return 0; }
+forge_issue_create() { printf "%s" "$2" > "$TMP/body"; echo 56; }
+source lib/boucle-ci/onboarding.sh
+boucle_onboarding_run'
+  assert_success
+  refute_output --partial "already has welcome issue"
+  assert_output --partial "onboarding: welcome issue #56 for @alice"
+  run grep -c 'boucle:onboard v=1 user=alice -->' "$TEST_TMP/body"
+  assert_output "1"
+}
+
+@test "onboarding: the body marker is exactly the one the dedup lookup parses" {
+  # Pins lib/boucle-ci/onboarding.sh's literal to forge_onboard_marker
+  # (bin/forge/common.sh): a format drift would silently disable the dedup.
+  run bash -c '
+    source bin/forge/common.sh
+    source lib/boucle-ci/onboarding.sh
+    body=$(_onboarding_body bob proj en 2> /dev/null)
+    [ "$(forge_onboard_marker bob)" = "<!-- boucle:onboard v=1 user=bob -->" ] || exit 1
+    forge_onboard_marker_matches "$body" bob || exit 2
+    [ "$(printf "%s\n" "$body" | grep -c "boucle:onboard v=1 user=")" = "1" ] || exit 3
+  '
+  assert_success
+}
+
+# ── Forge helper: forge_onboard_issue_lookup ───────────────────────────
+
+@test "gitlab forge_onboard_issue_lookup matches the marker exactly, any state" {
+  run bash -c '
+    BOUCLE_PROJECT_ID="123"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    glab() {
+      printf "%s\n" "[{\"iid\":42,\"description\":\"hello\n<!-- boucle:onboard v=1 user=alice -->\",\"state\":\"closed\"},{\"iid\":43,\"description\":\"<!-- boucle:onboard v=1 user=alice2 -->\"}]"
+    }
+    source bin/forge/gitlab.sh
+    printf "alice=%s\n" "$(forge_onboard_issue_lookup alice)"
+    printf "alice2=%s\n" "$(forge_onboard_issue_lookup alice2)"
+    printf "any=%s\n" "$(forge_onboard_issue_lookup)"
+    printf "none=[%s]\n" "$(forge_onboard_issue_lookup bob)"
+  '
+  assert_success
+  assert_output "$(printf 'alice=42\nalice2=43\nany=42\nnone=[]')"
+}
+
+@test "gitlab forge_onboard_issue_lookup fails closed on an API error or garbage" {
+  run bash -c '
+    BOUCLE_PROJECT_ID="123"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    glab() { return 1; }
+    source bin/forge/gitlab.sh
+    forge_onboard_issue_lookup alice; printf "error=%s\n" "$?"
+    glab() { printf "%s" "not json"; }
+    forge_onboard_issue_lookup alice; printf "garbage=%s\n" "$?"
+  '
+  assert_success
+  assert_output "$(printf 'error=1\ngarbage=1')"
+}
+
+@test "github forge_onboard_issue_lookup filters the issue list on the body marker" {
+  run bash -c '
+    BOUCLE_PROJECT_ID="owner/repo"
+    BOUCLE_TOKEN="x"
+    gh() {
+      printf "%s\n" "[{\"number\":7,\"body\":\"hi\n<!-- boucle:onboard v=1 user=alice2 -->\"},{\"number\":9,\"body\":\"hello\n<!-- boucle:onboard v=1 user=alice -->\"},{\"number\":10,\"pull_request\":{},\"body\":\"<!-- boucle:onboard v=1 user=alice -->\"}]"
+    }
+    source bin/forge/github.sh
+    printf "alice=%s\n" "$(forge_onboard_issue_lookup alice)"
+    printf "alice2=%s\n" "$(forge_onboard_issue_lookup alice2)"
+    printf "none=[%s]\n" "$(forge_onboard_issue_lookup bob)"
+    gh() { return 1; }
+    forge_onboard_issue_lookup alice; printf "error=%s\n" "$?"
+  '
+  assert_success
+  assert_output "$(printf 'alice=9\nalice2=7\nnone=[]\nerror=1')"
 }
 
 # ── Doctor hook ────────────────────────────────────────────────────────
