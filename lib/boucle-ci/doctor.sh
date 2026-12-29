@@ -348,6 +348,8 @@ boucle_ci_doctor() {
   source "$BOUCLE_HOME/lib/boucle-ci/gates.sh" 2> /dev/null || true
   # New-member onboarding (#339) — self-contained and fail-open.
   source "$BOUCLE_HOME/lib/boucle-ci/onboarding.sh" 2> /dev/null || true
+  # Charter bootstrap (#453) — self-contained and fail-open.
+  source "$BOUCLE_HOME/lib/boucle-ci/charter.sh" 2> /dev/null || true
 
   # ── Bot-PR auto-merge (#138) ───────────────────────────────────────────
   # MUST run on EVERY doctor pass: a bot PR moves no issue label, so the
@@ -361,6 +363,14 @@ boucle_ci_doctor() {
   # never wake the sweep for it. Cost when disabled (the default): one
   # variable check, zero API calls.
   boucle_onboarding_run || true
+
+  # ── Charter bootstrap (#453) ───────────────────────────────────────────
+  # MUST run on EVERY doctor pass, BEFORE the adaptive-cadence early return:
+  # a missing charter doc moves no issue label, so the board fingerprint can
+  # never wake the sweep for it. Cost when disabled (the default): one
+  # variable check, zero API calls.
+  boucle_charter_bootstrap_run || true
+
   # ── Trigger health (silent-dead-token incident) ────────────────────────
   # MUST run on EVERY doctor pass (before the adaptive-cadence fingerprint
   # can skip the sweep): a dead trigger token is the one failure mode that

@@ -1563,6 +1563,7 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_ONBOARD_MAX_PER_RUN` | `5` | Welcome issues one doctor pass creates, clamped `1..50` (a non-numeric value falls back to the default). The remaining candidates are left unrecorded, so a later pass welcomes them. Logs when it truncates. See §New-member onboarding. |
 | `BOUCLE_ONBOARD_USERS` | *(empty)* | Comma-separated logins to onboard once although they are already members (`BOUCLE_ONBOARD_USERS=fatme,samia`). Ignored once each login is recorded. |
 | `BOUCLE_ONBOARDED` | *(auto-managed)* | Logins already onboarded (`v1:login,login`), written by the doctor and read back after each write. A **cache**, not the dedup authority: the `boucle:onboard` marker in the welcome issue decides. An empty value means "never run": the next pass records the current members as the baseline and sends nothing. Do not set by hand. Writing it needs the bot account to be **Maintainer** on GitLab. |
+| `BOUCLE_CHARTER_BOOTSTRAP` | `false` | Charter bootstrap master switch: `true` offers to generate each missing consumer charter doc (`CONTEXT.md`, `DESIGN.md`) as one dispatched issue. Off = one log line per doctor pass, no API call. See §Charter bootstrap. |
 | `BOUCLE_MAX_NOTE_CHARS` | `1500` | Per-note cap when a note thread is injected into a prompt. Every note survives — only its tail is elided. `0` disables trimming (escape hatch). |
 | `BOUCLE_MAX_PROMPT_CHARS` | `0` | Thread-level ceiling on the **assembled** prompt. `0` = disabled. See §Prompt budget. |
 | `BOUCLE_PROMPT_WARN_CHARS` | `0` | Log a warning above this assembled size without altering the prompt. `0` = never warn. |
@@ -1822,6 +1823,87 @@ flowchart TD
 On GitHub the workflow maps these variables into the job environment
 (`BOUCLE_ONBOARD_*` in `.github/workflows/boucle.yml`); on GitLab project
 CI/CD variables reach every job directly.
+
+## Charter bootstrap
+
+Every role reads the consumer's charter docs: the triage needs the project's
+constraints before proposing scope, the worker needs the design tokens before
+touching UI, the reviewer needs a charter to check conformance against. A
+consumer that has neither `CONTEXT.md` nor `DESIGN.md` still runs — it just
+knows less, and nothing fails to tell its owner.
+
+Opt in with `BOUCLE_CHARTER_BOOTSTRAP=true` and the doctor sweep — **every**
+pass, BEFORE the board-fingerprint short-circuit, because a missing file moves
+no issue label and can never wake the sweep by fingerprint — offers to generate
+each missing doc as **one issue**, dispatched through the loop like any other
+work: triage writes the spec, the worker writes the file, the human reviews the
+MR.
+
+```mermaid
+flowchart TD
+    A["Doctor pass"] --> B{"BOUCLE_CHARTER_BOOTSTRAP?"}
+    B -- "off (default)" --> B1["one log line, zero forge calls"]
+    B -- on --> C{"charter doc present?"}
+    C -- "CONTEXT.md exists" --> Z["nothing"]
+    C -- "DESIGN.md, checker exit 1" --> C1["present but incomplete: the project's own, never generated over"]
+    C -- "missing (checker exit 2)" --> D{"marker on any issue, open or closed?"}
+    D -- yes --> D1["already offered: not re-offered"]
+    D -- "lookup failed" --> D2["WARN, create nothing (fail closed)"]
+    D -- no --> E["create issue, labels boucle:triage + boucle::status::bot"]
+    E --> F["assign to the bot, chain_to_role (triage launch)"]
+```
+
+**One offer per doc, ever.** The body's trailing marker
+`<!-- boucle:charter v=1 doc=CONTEXT.md -->` is the dedup **source of truth**,
+looked up in ANY state before creating: an open issue (in flight) and a closed
+one (landed, or declined by a human) both mean the offer was made.
+`CONTEXT.md` and `DESIGN.md` carry different markers, so the two passes are
+independent — one failing creation never blocks the other.
+
+The lookup is forge-side (`forge_marker_issue_lookup`, contracted in
+`bin/forge/common.sh` beside the welcome-issue one): GitLab searches the
+descriptions with `state=all` and re-checks exactness, GitHub walks the newest
+issue page, filters PRs out and matches the body. Matching is exact and
+anchored to a whole line — a marker quoted inside prose, or one naming
+`CONTEXT.md.bak`, never matches `CONTEXT.md`. When the helper is unavailable
+the pass refuses to run: creating without a dedup is a duplicate issue.
+
+**Only a missing doc qualifies.** `bin/check-design-charter` is the detector
+and its exit codes are the contract:
+
+| Exit | Meaning | Action |
+|---|---|---|
+| `0` | present and valid | nothing |
+| `1` | present but incomplete | nothing — this is the consumer's own partial charter, and generating over it would overwrite their work |
+| `2` | missing or unreadable | offer |
+
+`CONTEXT.md` has no checker: any file at that path counts as present. A state
+that cannot be read (the design checker missing, or exiting with anything
+else) is a `[boucle] skip:` line and the pass creates nothing — an unreadable
+state is **never** read as "missing".
+
+**Fail closed on the lookup, fail open everywhere else.** A failed creation,
+assignment or chained trigger logs a `WARN` and never fails the doctor pass;
+the next pass retries. A failed *marker lookup* is the one exception: it
+creates nothing, because a duplicate issue on the human's board is worse than
+a late one — the same trade the welcome issue makes (see §New-member
+onboarding). The helper's exit status carries that distinction: `0` with an
+empty answer means "no marker anywhere", and a non-zero exit means "could not
+answer", never "not found".
+
+**The dispatch needs the chain.** The issue carries `boucle:triage` and
+`boucle::status::bot` and is assigned to the bot, but dispatch's anti-loop
+guard ignores an issue the bot created itself, so the pass chains it
+explicitly — `chain_to_role <iid> ""`, a triage launch — the same seam the
+triage split and the e2e follow-up use. When `chain_to_role` is unavailable
+the pass refuses to run rather than leave an offer nobody works.
+
+Detection reads `BOUCLE_WORKSPACE`; the design checker comes from the engine
+(`BOUCLE_HOME/bin/check-design-charter`). On GitLab project CI/CD variables
+reach every job directly; on GitHub the workflow's `env:` map carries
+`BOUCLE_CHARTER_BOOTSTRAP` beside the `BOUCLE_ONBOARD_*` block in
+`.github/workflows/boucle.yml`, so a repo Variable of that name is all a GitHub
+consumer needs.
 
 ## Bot-PR auto-merge
 
