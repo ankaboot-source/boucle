@@ -85,7 +85,15 @@ variables:
   #
   # `bin/setup --runner-tag <tag>` writes that block for you. See README
   # "Advanced — dedicated runners".
-  BOUCLE_BUILD_CMD: "npm ci && npm run build"
+  # Build command, evaluated verbatim by the worker build gate and by
+  # build-site: it MUST install its own dependencies, because a gate run may
+  # land on a fresh runner. The default helper reuses the node_modules a
+  # previous job installed when package-lock.json and the Node major are
+  # unchanged and nothing under it was written after the install, and runs
+  # `npm ci` otherwise — a runner that keeps its workspace between jobs saves
+  # one install per iteration. Any self-sufficient command works here
+  # (`make build`, `pytest -m unit`, ...); an empty value skips the gate.
+  BOUCLE_BUILD_CMD: "boucle-build"
   BOUCLE_BUILD_OUTPUT: "public"
   # Deploy: swap to any deploy command. Use $$BRANCH (escaped so eval expands it at runtime with
   # the job-local BRANCH var: "$CI_DEFAULT_BRANCH" for deploy, "boucle/$BOUCLE_ISSUE-<slug>" for worker preview).
@@ -424,7 +432,7 @@ default:
       # through Moli (a static binary), so enabling it must not pull node in.
       _NEED_NODE=0
       echo "$BOUCLE_DEPLOY_CMD" | grep -q wrangler && _NEED_NODE=1
-      echo "$BOUCLE_BUILD_CMD"  | grep -q npm      && _NEED_NODE=1
+      echo "$BOUCLE_BUILD_CMD"  | grep -qE 'npm|boucle-build' && _NEED_NODE=1
       if [ "$_NEED_NODE" = "1" ] && { ! command -v node &>/dev/null || ! command -v npm &>/dev/null; }; then
         echo "Installing Node.js (shell executor has no image support)..."
         NODE_VER="v22.23.2"
@@ -1033,6 +1041,17 @@ worker:
     policy: pull-push
   variables:
     npm_config_cache: .npm
+    # Keep the install across jobs on a runner whose workspace persists
+    # between jobs (docker and shell executors). GitLab's default
+    # `GIT_CLEAN_FLAGS` — `-ffdx` — deletes the gitignored tree before every
+    # job, which would force one full `npm ci` per iteration; the exclusion
+    # keeps the directory, and bin/boucle-build's stamp guard still reinstalls
+    # whenever package-lock.json, the Node major or anything written into the
+    # tree after the install no longer match. Setting the variable replaces
+    # the default, so `-ffdx` MUST stay. Deliberately NOT a cache path: no
+    # archive upload/download traffic. A runner that discards its workspace
+    # simply installs every time, as before.
+    GIT_CLEAN_FLAGS: -ffdx -e node_modules
   needs:
     - job: dispatch
       optional: true
@@ -1505,7 +1524,7 @@ retro:
 # excluded. gitlab-pages keeps this job: `pages` needs its artifact.
 #
 # No `image:` override, on purpose: this job runs the default BOUCLE_BUILD_CMD
-# (`npm ci && npm run build`). On a bare node:22-slim — which is
+# (`boucle-build`). On a bare node:22-slim — which is
 # debian:bookworm-slim, so no make and no compiler — any dependency with a
 # node-gyp step died with `gyp ERR! ... make: not found`. The agents image
 # carries the build toolchain, so inherit it.
@@ -1521,8 +1540,8 @@ build-site:
     - if: $BOUCLE_ENABLED != "true"
       when: never
     # Nothing consumes this artifact when boucle is not the one deploying.
-    # Unguarded, this job ran `npm ci && npm run build` (the default
-    # BOUCLE_BUILD_CMD) on EVERY push to the consumer's default branch, in
+    # Unguarded, this job ran the default build (`boucle-build`) on EVERY
+    # push to the consumer's default branch, in
     # external mode as much as in self mode — a red job on any repo that is
     # not a Node site, and wasted runner minutes on the ones that are, for a
     # build whose only consumers (deploy, pages) are themselves skipped.

@@ -21,7 +21,8 @@ enabled: false
 Update the project's dependencies to their latest compatible versions.
 
 Acceptance criteria:
-- `npm ci && npm run build` succeeds.
+- the default build command (`boucle-build`, i.e. `npm ci` + `npm run build`
+  with the install reused while the lockfile matches) succeeds.
 - No major-version bump without a note in the MR explaining the migration.
 - The deployed preview renders the home page unchanged.
 ```
