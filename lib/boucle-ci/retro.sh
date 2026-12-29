@@ -344,6 +344,40 @@ _retro_publish_hook_defined() {
   declare -F boucle_metrics_publish > /dev/null 2>&1 && echo yes || echo no
 }
 
+# _retro_lesson_title <id>
+#
+# The title of lesson <id> in the file its prefix names: e<N> the engine file
+# (${BOUCLE_HOME}/LESSONS.yml), l<N> this repository's own file
+# (${BOUCLE_WORKSPACE}/LESSONS.yml) when that is a DIFFERENT file — the same
+# number in the two files is two unrelated entries. Prints nothing when no
+# title is found; the caller falls back to the id alone.
+_retro_lesson_title() {
+  local id="$1" num file
+  local engine_file="${BOUCLE_HOME:-}/LESSONS.yml"
+  local repo_file="${BOUCLE_WORKSPACE:-}/LESSONS.yml"
+  case "$id" in
+    e*)
+      num="${id#e}"
+      file="$engine_file"
+      ;;
+    l*)
+      num="${id#l}"
+      [ -n "${BOUCLE_WORKSPACE:-}" ] || return 0
+      file="$repo_file"
+      [ -f "$file" ] || return 0
+      if [ "$(readlink -f "$file" 2> /dev/null)" = "$(readlink -f "$engine_file" 2> /dev/null)" ]; then
+        return 0
+      fi
+      ;;
+    *) return 0 ;;
+  esac
+  [ -f "$file" ] || return 0
+  awk -v want="$num" '
+    /^[0-9]+:/ { num = $0; sub(/:.*/, "", num); next }
+    num == want && /^  title:/ { sub(/^  title:[[:space:]]*/, ""); print; exit }
+  ' "$file" 2> /dev/null
+}
+
 _retro_build_digest() {
   local out="$1" since="$2"
   local tmp
@@ -709,6 +743,11 @@ _retro_build_digest() {
               verdicts: $verdicts,
               outcomes: ([.[] | select(.outcome != null) | .outcome] | unique),
               setup_failures: ([.[] | select(.setup_fail != null and .setup_fail != "")] | length),
+              # What the reviewer DECLARED violated (the verdict Violated
+              # lessons line): only declared rows count, so an issue whose
+              # reviewer never declared is unmeasured, not clean.
+              violations: ([.[] | select(.role == "reviewer" and .violations_declared == true) | (.violated // [])[]] | unique),
+              violations_declared: ([.[] | select(.role == "reviewer" and .violations_declared == true)] | length),
               tokens: $tokens,
               cost_usd: $cost,
               gaps: $gaps,
@@ -975,6 +1014,30 @@ _retro_build_digest() {
     ' "$lessons_file" 2> /dev/null | tail -n "$_RETRO_MAX_LESSONS" || echo "")
   fi
 
+  # ── Lessons declared violated by reviewers ───────────────────────────
+  # The reviewer verdict names the lessons the work violated (#390). Count,
+  # per lesson id, the issues whose reviewer declared it — most issues first —
+  # and resolve each title from the file its prefix names (e<N> engine,
+  # l<N> this repository's own file). The per-issue rows are already
+  # renumbered (S3): only the lesson ids are consumer-agnostic facts here.
+  local violations_block="" violations_tsv=""
+  if [ -s "$tmp/rows.out.jsonl" ]; then
+    violations_tsv=$(jq -s -r '
+      [.[] | (.violations // [])[]] | group_by(.)
+      | map({id: .[0], n: length})
+      | sort_by([-.n, .id])
+      | .[] | "\(.id)\t\(.n)"' "$tmp/rows.out.jsonl" 2> /dev/null || echo "")
+  fi
+  if [ -n "$violations_tsv" ]; then
+    local vid vn vtitle vsep=""
+    while IFS=$'\t' read -r vid vn; do
+      [ -n "$vid" ] || continue
+      vtitle=$(_retro_lesson_title "$vid")
+      violations_block+="${vsep}- $vid — $vn issues — ${vtitle:-$vid}"
+      vsep=$'\n'
+    done <<< "$violations_tsv"
+  fi
+
   # ── Open upstream proposals (enrichment candidates) ──────────────────
   local upstream_block=""
   if retro_upstream_ready; then
@@ -1152,6 +1215,13 @@ _retro_build_digest() {
     echo "## Recent lesson titles (last $_RETRO_MAX_LESSONS)"
     if [ -n "$lessons_block" ]; then
       echo "$lessons_block"
+    else
+      echo "(none)"
+    fi
+    echo
+    echo "## Lessons carried and violated (reviewer-declared)"
+    if [ -n "$violations_block" ]; then
+      echo "$violations_block"
     else
       echo "(none)"
     fi
