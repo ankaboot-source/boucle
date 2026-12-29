@@ -1113,3 +1113,4 @@ x
 {"schema":1,"timestamp":"2026-12-29T10:58:59Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"doctor-opportunistic"}
 {"schema":1,"timestamp":"2026-12-29T10:59:23Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"doctor-opportunistic"}
 {"schema":1,"timestamp":"2026-12-29T11:12:35Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"doctor-opportunistic"}
+{"schema":1,"timestamp":"2026-12-29T11:13:12Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"catchup"}
