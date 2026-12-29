@@ -13,6 +13,11 @@ setup() {
 board_funcs() {
   awk '/^boucle_board_render\(\) \{/,/^}/' lib/boucle.sh > "$1"
   awk '/^boucle_board_upsert\(\) \{/,/^}/' lib/boucle.sh >> "$1"
+  # The lines the renderer calls. Extracted so a render test exercises the
+  # real formatter instead of swallowing "command not found" on stderr.
+  awk '/^boucle_board_intake_line\(\) \{/,/^}/' lib/boucle.sh >> "$1"
+  awk '/^boucle_thousands\(\) \{/,/^}/' lib/boucle.sh >> "$1"
+  awk '/^boucle_board_cost_line\(\) \{/,/^}/' lib/boucle.sh >> "$1"
 }
 
 stub_forge() {
@@ -354,4 +359,128 @@ STUB
   assert_output --partial "| approval |"
   refute_output --partial ":status::human | 2026"
   rm -f "$TMPF"
+}
+
+# ── Monthly cost line (#452) ──────────────────────────────────────────────
+#
+# The doctor sums boucle/metrics into the forge variable BOUCLE_COST_SUMMARY;
+# the board only prints it. A figure recomputed on a render would change the
+# body on every label transition, and every board edit is a forge write that
+# wakes the doctor's adaptive cadence.
+
+@test "board: renders the monthly cost line from the stored summary" {
+  TMPF=$(mktemp); board_funcs "$TMPF"
+  run bash -c "
+    $(stub_forge)
+    source '$TMPF'
+    # Keyed on the variable name: a renderer reading the wrong variable (or
+    # recomputing) must not pass by accident.
+    forge_ci_var_get() {
+      case \"\$1\" in
+        BOUCLE_COST_SUMMARY) echo '2026-12|4|1234567|1.2345|0' ;;
+        *) echo '' ;;
+      esac
+    }
+    boucle_board_render
+  "
+  assert_success
+  assert_output --partial "💰 Cost (2026-12, 4 issues): 1,234,567 tokens — \$1.2345"
+  refute_output --partial "lower bound"
+  rm -f "$TMPF"
+}
+
+@test "board: an empty cost summary omits the line entirely" {
+  # An absent figure is not a zero: a month nobody measured MUST NOT render
+  # as `$0.00`.
+  TMPF=$(mktemp); board_funcs "$TMPF"
+  run bash -c "
+    $(stub_forge)
+    source '$TMPF'
+    forge_ci_var_get() { echo ''; }
+    boucle_board_render
+  "
+  assert_success
+  refute_output --partial "💰 Cost"
+  refute_output --partial '$0.00'
+  rm -f "$TMPF"
+}
+
+@test "board: a month with no issue counted renders no line (never a zero)" {
+  TMPF=$(mktemp); board_funcs "$TMPF"
+  run bash -c "
+    $(stub_forge)
+    source '$TMPF'
+    forge_ci_var_get() { echo '2026-12|0|||0'; }
+    boucle_board_render
+  "
+  assert_success
+  refute_output --partial "💰 Cost"
+  refute_output --partial '$0'
+  rm -f "$TMPF"
+}
+
+@test "board: an unpriced row makes the monthly total a lower bound" {
+  TMPF=$(mktemp); board_funcs "$TMPF"
+  run bash -c "
+    $(stub_forge)
+    source '$TMPF'
+    forge_ci_var_get() { echo '2026-12|3|1000|0.42|1'; }
+    boucle_board_render
+  "
+  assert_success
+  assert_output --partial "1,000 tokens — \$0.42 (lower bound: 1 of 3 issues unpriced)"
+  rm -f "$TMPF"
+}
+
+@test "board: a wholly unmeasured month prints no dollars" {
+  TMPF=$(mktemp); board_funcs "$TMPF"
+  run bash -c "
+    $(stub_forge)
+    source '$TMPF'
+    forge_ci_var_get() { echo '2026-12|2|1000||2'; }
+    boucle_board_render
+  "
+  assert_success
+  assert_output --partial "cost not measured (2 of 2 issues unpriced)"
+  refute_output --partial '$0.00'
+  rm -f "$TMPF"
+}
+
+@test "board: a malformed cost summary renders no line" {
+  TMPF=$(mktemp); board_funcs "$TMPF"
+  run bash -c "
+    $(stub_forge)
+    source '$TMPF'
+    forge_ci_var_get() { echo 'not-a-summary'; }
+    boucle_board_render
+  "
+  assert_success
+  refute_output --partial "💰 Cost"
+  rm -f "$TMPF"
+}
+
+@test "board: an unchanged cost summary renders a byte-identical body" {
+  # The body is written by byte comparison and the doctor's adaptive cadence
+  # wakes on a body change: two renders of the same stored value MUST be the
+  # same bytes, or every transition would rewrite the board.
+  TMPF=$(mktemp); board_funcs "$TMPF"
+  run bash -c "
+    $(stub_forge)
+    source '$TMPF'
+    forge_ci_var_get() { echo '2026-12|4|1234567|1.2345|0'; }
+    a=\$(boucle_board_render)
+    b=\$(boucle_board_render)
+    if [ \"\$a\" = \"\$b\" ]; then echo IDENTICAL; else echo DIFFERENT; fi
+  "
+  assert_success
+  assert_output --partial "IDENTICAL"
+  rm -f "$TMPF"
+}
+
+@test "board: the cost line only prints — it never fetches, sums or writes" {
+  # The invariant the whole design rests on (#452): the doctor computes, the
+  # variable carries, the renderer prints. A fetch here edits the board on
+  # every render and re-wakes the doctor each time.
+  run bash -c "awk '/^boucle_board_cost_line\(\) \{/,/^}/' lib/boucle.sh | grep -cE 'git |jq |forge_'"
+  assert_output "0"
 }

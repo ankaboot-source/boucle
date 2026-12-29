@@ -59,6 +59,7 @@ run_done() {
     FAKE_BRANCHES="${FAKE_BRANCHES:-}" FAKE_DELETE_FAILS="${FAKE_DELETE_FAILS:-}" \
     FAKE_CLOSE_LANDS="${FAKE_CLOSE_LANDS:-}" FAKE_NOTES_JSON="${FAKE_NOTES_JSON:-}" \
     BOUCLE_BOT_USERNAME="${BOUCLE_BOT_USERNAME:-}" BOUCLE_BOT_ID="${BOUCLE_BOT_ID:-}" \
+    BOUCLE_METRICS_ENABLED="${BOUCLE_METRICS_ENABLED:-}" \
     BOUCLE_HOME="${FAKE}/home" BOUCLE_FORGE=gitlab BOUCLE_PROJECT_ID=1 \
     BOUCLE_PROJECT_PATH=o/r BOUCLE_FORGE_HOST=example.test \
     bash -c "cd '${FAKE}/work' && '${BOUCLE_BIN}' done \"\$@\"" bash "$@"
@@ -201,4 +202,63 @@ master"
   run env -i PATH="${PATH}" HOME="${HOME}" bash "${REAL_HOME}/bin/boucle" help
   assert_success
   assert_output --partial "done <iid>"
+}
+
+# ── Cost in the evidence note (#452) ──────────────────────────────────────
+#
+# `done` runs in the human's checkout, where `.boucle-state/<iid>/cost.json`
+# does not exist: the durable source is the issue's own row on the metrics
+# branch. Every failure mode is fail-open — the note posts, the issue closes,
+# and the line says the cost is unknown rather than printing $0.00.
+
+@test "done: the evidence note carries the issue's cost from the metrics branch" {
+  merged_mr
+  # A real remote holding boucle/metrics — the durable source.
+  git init -q --bare "${FAKE}/remote.git"
+  git -C "${FAKE}/work" init -q
+  git -C "${FAKE}/work" remote add origin "file://${FAKE}/remote.git"
+  SEED="${FAKE}/seed"
+  git init -q "$SEED"
+  printf '%s\n' '{"timestamp":"2026-12-02T10:00:00Z","issue":"7","terminal":"done","runs":3,"tokens":4200,"cost_usd":0.42,"coverage":"complete"}' \
+    > "$SEED/metrics.jsonl"
+  git -C "$SEED" add metrics.jsonl
+  git -C "$SEED" -c user.name=t -c user.email=t@t commit -qm metrics
+  git -C "$SEED" push -q "file://${FAKE}/remote.git" HEAD:refs/heads/boucle/metrics
+  run_done 7
+  assert_success
+  assert_output --partial "Issue #7 closed"
+  grep -q 'Cost: 4,200 tokens across 3 agent runs — \$0.42' "${FAKE}/notes"
+  # The marker still travels with the note, so a retry stays idempotent.
+  grep -q 'boucle:interactive v=1' "${FAKE}/notes"
+}
+
+@test "done: the cost line does not weaken the idempotence marker" {
+  merged_mr
+  run_done 7
+  assert_success
+  : > "${FAKE}/notes"
+  FAKE_NOTES_JSON='[{"body":"<!-- boucle:interactive v=1 -->"}]'
+  run_done 7
+  assert_success
+  [ ! -s "${FAKE}/notes" ]
+  [ "$(wc -l < "${FAKE}/close_calls")" -eq 1 ]
+}
+
+@test "done: an unreachable metrics branch still closes and says the cost is unknown" {
+  merged_mr
+  git -C "${FAKE}/work" init -q
+  run_done 7
+  assert_success
+  assert_output --partial "Issue #7 closed"
+  grep -q 'Cost: unknown — this checkout has no origin remote.' "${FAKE}/notes"
+  ! grep -q '0\.00' "${FAKE}/notes"
+}
+
+@test "done: metrics disabled still closes and says the cost is unknown, never a zero" {
+  merged_mr
+  BOUCLE_METRICS_ENABLED=false run_done 7
+  assert_success
+  assert_output --partial "Issue #7 closed"
+  grep -q 'Cost: unknown — metrics are disabled (BOUCLE_METRICS_ENABLED).' "${FAKE}/notes"
+  ! grep -q '\$0\.00' "${FAKE}/notes"
 }
