@@ -405,6 +405,13 @@ _retro_build_digest() {
   # window. An older heartbeat proves only that it once worked, and must not
   # turn a blackout into "the wiring landed mid-window".
   local metrics_heartbeats=0 metrics_window_heartbeats=0 metrics_last_issue_ts=""
+  # `measurements` are issue rows that carry run facts: not a coverage row
+  # (`coverage: no-data` / a `no_health_data` gap) and not a degenerate shell
+  # row (`runs = 0` / a `no_runs` gap). The digest legend has always called the
+  # last issue row "the newest measurement"; counting coverage and shell rows
+  # there made the line claim a measurement the window did not have, and put a
+  # window-internal timestamp beside `issue rows: 0` (#399).
+  local metrics_window_measurements=0
   : > "$tmp/metrics.jsonl"
   : > "$tmp/raw-list"
   if git rev-parse --git-dir > /dev/null 2>&1 \
@@ -437,13 +444,19 @@ _retro_build_digest() {
     _mstats=$(jq -R -s -r --arg since "$since" '
       split("\n") | map(fromjson? // empty) | map(select(type == "object")) as $rows
       | ($rows | map(select(.issue != null and .issue != ""))) as $issues
+      | ($issues
+          | map(select(.coverage != "no-data"))
+          | map(select(((.telemetry_gap // []) | index("no_health_data")) == null))
+          | map(select(((.telemetry_gap // []) | index("no_runs")) == null))
+          | map(select(.runs != 0))) as $measured
       | ($rows | map(select(.event == "heartbeat"))) as $hb
       | [ ($issues | length),
           ([$issues[] | select((.timestamp // "") >= $since)] | length),
           (([$rows[] | .timestamp // empty] | max) // ""),
-          (([$issues[] | .timestamp // empty] | max) // ""),
+          (([$measured[] | .timestamp // empty] | max) // ""),
           ($hb | length),
-          ([$hb[] | select((.timestamp // "") >= $since)] | length)
+          ([$hb[] | select((.timestamp // "") >= $since)] | length),
+          ([$measured[] | select((.timestamp // "") >= $since)] | length)
         ] | @tsv' "$tmp/metrics.jsonl" 2> /dev/null || echo "")
     if [ -n "$_mstats" ]; then
       metrics_rows=$(printf '%s' "$_mstats" | cut -f1)
@@ -452,6 +465,7 @@ _retro_build_digest() {
       metrics_last_issue_ts=$(printf '%s' "$_mstats" | cut -f4)
       metrics_heartbeats=$(printf '%s' "$_mstats" | cut -f5)
       metrics_window_heartbeats=$(printf '%s' "$_mstats" | cut -f6)
+      metrics_window_measurements=$(printf '%s' "$_mstats" | cut -f7)
     fi
     # A jq parse error can still emit partial output, so coerce the counts back
     # to integers: a count is compared with -eq, never trusted as text (the
@@ -460,24 +474,92 @@ _retro_build_digest() {
     case "$metrics_window_rows" in '' | *[!0-9]*) metrics_window_rows=0 ;; esac
     case "$metrics_heartbeats" in '' | *[!0-9]*) metrics_heartbeats=0 ;; esac
     case "$metrics_window_heartbeats" in '' | *[!0-9]*) metrics_window_heartbeats=0 ;; esac
+    case "$metrics_window_measurements" in '' | *[!0-9]*) metrics_window_measurements=0 ;; esac
   fi
+  # A tolerant array of the metrics log for every LATER consumer. `--slurpfile`
+  # parses every line or dies, and the real branch carries stray non-JSON
+  # lines: slurping the raw log emptied the per-issue rows while the summary
+  # counts above (parsed per line) saw them — the contradiction this cross-check
+  # exists to catch (#399). One tolerant pass, one file, shared by the row
+  # assembly and the coverage reconciliation.
+  jq -R -s -c '
+    split("\n") | map(fromjson? // empty) | map(select(type == "object"))' \
+    "$tmp/metrics.jsonl" > "$tmp/metrics-rows.json" 2> /dev/null \
+    || printf '[]' > "$tmp/metrics-rows.json"
+  # The ids that MUST have a per-issue file: in-window issue rows that carry
+  # run facts. A coverage/shell row has no health log by construction, so its
+  # absent raw file is explained by the coverage line — never counted as a
+  # failed fetch.
+  jq -r --arg since "$since" '
+    map(select(.issue != null and .issue != ""))
+    | map(select((.timestamp // "") >= $since))
+    | map(select(.coverage != "no-data"))
+    | map(select(((.telemetry_gap // []) | index("no_health_data")) == null))
+    | map(select(((.telemetry_gap // []) | index("no_runs")) == null))
+    | map(select(.runs != 0))
+    | .[].issue | tostring' "$tmp/metrics-rows.json" 2> /dev/null \
+    | sort -u > "$tmp/measurement-ids" || : > "$tmp/measurement-ids"
 
-  # Which issues are in the window? Newest 40 by terminal timestamp when the
-  # metrics rows exist. Without them (an old consumer), fall back to the raw
-  # file names — bounded, not ordered by recency, and the digest says so.
+  # Which issues are in the window? Newest _RETRO_MAX_ISSUES by terminal
+  # timestamp when the summary rows exist. Without them (an old consumer, or a
+  # window the summary query cannot answer), fall back to the raw file names —
+  # bounded, not ordered by recency, and the digest names the fallback.
+  #
+  # The query is parsed PER LINE (`fromjson?`), never with `jq -s`: slurp mode
+  # fails on the first malformed line, and the real metrics branch carries
+  # stray non-JSON lines. That failure used to empty the window list, silently
+  # switch to the raw scan and read zero per-issue rows while the summary rows
+  # were present — the digest then printed `issue rows: 0` beside a
+  # window-internal `last issue row` (#399).
   local issue_list="" issue_list_source=metrics
+  local issue_list_query=skipped issue_list_matched=0 issue_list_fallback=none
   if [ -s "$tmp/metrics.jsonl" ]; then
-    issue_list=$(jq -s -r --arg since "$since" --argjson max "$_RETRO_MAX_ISSUES" \
-      '[.[] | select((.timestamp // "") >= $since)]
-       | sort_by(.timestamp) | reverse | .[0:$max]
-       | .[] | .issue // empty' \
-      "$tmp/metrics.jsonl" 2> /dev/null || echo "")
+    local _window_list
+    if _window_list=$(jq -R -s -r --arg since "$since" --argjson max "$_RETRO_MAX_ISSUES" '
+        split("\n") | map(fromjson? // empty) | map(select(type == "object"))
+        | map(select(.issue != null and .issue != "") | .issue |= tostring)
+        | map(select((.timestamp // "") >= $since))
+        | sort_by(.timestamp) | reverse
+        | reduce .[] as $row ({seen: [], ids: []};
+            if (.seen | index($row.issue)) != null then .
+            else {seen: (.seen + [$row.issue]), ids: (.ids + [$row.issue])}
+            end)
+        | "\(.ids | length)\t" + (.ids[0:$max] | join("\t"))' \
+      "$tmp/metrics.jsonl" 2> /dev/null); then
+      issue_list_query=ok
+      issue_list_matched=$(printf '%s\n' "$_window_list" | cut -f1)
+      issue_list=$(printf '%s\n' "$_window_list" | cut -f2- | tr '\t' '\n' | sed '/^$/d')
+      case "$issue_list_matched" in '' | *[!0-9]*) issue_list_matched=0 ;; esac
+      [ "$issue_list_matched" -gt 0 ] || issue_list_query=empty
+    else
+      issue_list_query=error
+    fi
   fi
-  if [ -z "$issue_list" ]; then
+  # Only a measurement needs a per-issue file: a coverage/shell row has no
+  # health log by construction, and reading (then reporting missing) a file for
+  # it manufactures a fetch failure out of a non-measurement. When the window
+  # query DID answer, intersect with the measurement ids; an empty intersection
+  # is a query/measurement mismatch to flag, never a reason to fall back.
+  if [ "$issue_list_query" = ok ]; then
+    if [ -s "$tmp/measurement-ids" ]; then
+      issue_list=$(printf '%s\n' "$issue_list" | grep -Fxf "$tmp/measurement-ids" 2> /dev/null || true)
+    else
+      issue_list=""
+    fi
+  fi
+  if [ -z "$issue_list" ] && [ "$issue_list_query" != ok ]; then
     issue_list_source=raw
     issue_list=$(sed -n 's|^.*/\([^/]*\)\.jsonl$|\1|p' "$tmp/raw-list" 2> /dev/null \
       | head -n "$_RETRO_MAX_ISSUES" || echo "")
+    if [ -n "$issue_list" ]; then
+      issue_list_fallback=raw-scan
+    else
+      issue_list_fallback=raw-scan-empty
+    fi
   fi
+  local issue_list_selected=0
+  [ -z "$issue_list" ] || issue_list_selected=$(printf '%s\n' "$issue_list" | grep -c . 2> /dev/null || true)
+  case "$issue_list_selected" in '' | *[!0-9]*) issue_list_selected=0 ;; esac
 
   # Tag every raw line with its issue (the file name carries it, the lines do
   # not) and jq-assemble one row per issue. Each row also carries `gaps`: what
@@ -487,13 +569,87 @@ _retro_build_digest() {
   # null (no pricing configured — the money is unknown), and both read as
   # findings about the loop when neither is one.
   : > "$tmp/raw.jsonl"
+  # The bounded fetch is OBSERVABLE: every selected issue ends up counted as
+  # read (at least one parsable object reached raw.jsonl), empty (the file
+  # exists and carries no parsable object) or missing (the file is absent). A
+  # zero read used to be indistinguishable from "the window had no issues",
+  # which is how the digest silently compensated for a failed raw fetch (#399).
   local iid
+  local raw_issues_read=0 raw_issues_missing=0 raw_issues_empty=0
+  local raw_issues_expected=0 raw_expected_read=0 raw_expected_missing=0 raw_expected_empty=0
+  local raw_issue_in="$tmp/raw-issue.in" raw_issue_out="$tmp/raw-issue.out"
   while IFS= read -r iid; do
     [ -n "$iid" ] || continue
-    git cat-file -p "FETCH_HEAD:${BOUCLE_METRICS_RAW_DIR}/${iid}.jsonl" 2> /dev/null \
-      | jq -c --arg iid "$iid" 'select(type == "object") | . + {issue: $iid}' \
-        >> "$tmp/raw.jsonl" 2> /dev/null || true
+    local expected=no
+    if grep -qxF -- "$iid" "$tmp/measurement-ids" 2> /dev/null; then
+      expected=yes
+      raw_issues_expected=$((raw_issues_expected + 1))
+    fi
+    if git cat-file -p "FETCH_HEAD:${BOUCLE_METRICS_RAW_DIR}/${iid}.jsonl" \
+      > "$raw_issue_in" 2> /dev/null; then
+      # Per line, tolerant: a truncated health line (a crash mid-append) MUST
+      # NOT discard the rows that DID parse.
+      if jq -R -c --arg iid "$iid" 'fromjson? | select(type == "object") | . + {issue: $iid}' \
+        "$raw_issue_in" > "$raw_issue_out" 2> /dev/null && [ -s "$raw_issue_out" ]; then
+        raw_issues_read=$((raw_issues_read + 1))
+        [ "$expected" = no ] || raw_expected_read=$((raw_expected_read + 1))
+        cat "$raw_issue_out" >> "$tmp/raw.jsonl" 2> /dev/null || true
+      else
+        raw_issues_empty=$((raw_issues_empty + 1))
+        [ "$expected" = no ] || raw_expected_empty=$((raw_expected_empty + 1))
+      fi
+    else
+      raw_issues_missing=$((raw_issues_missing + 1))
+      [ "$expected" = no ] || raw_expected_missing=$((raw_expected_missing + 1))
+    fi
   done <<< "$issue_list"
+  # Why did the bounded fetch read nothing (or not everything)? A closed
+  # vocabulary, so the digest line and the machine marker name the same cause:
+  # no-measurement = the selected issues are coverage/shell rows (no health log
+  # by construction); source-unavailable = no metrics branch; empty-window =
+  # nothing in window; query-miss/query-error/bound = the window query selected
+  # no measurement id;
+  # raw-missing/raw-empty/raw-unusable = the selected files were absent, empty
+  # or unparsable; partial = some read, some not.
+  local issue_fetch_reason=ok
+  if [ "$issue_list_selected" -gt 0 ]; then
+    if [ "$raw_issues_expected" -gt 0 ]; then
+      if [ "$raw_expected_read" -gt 0 ]; then
+        if [ $((raw_expected_read + raw_expected_missing + raw_expected_empty)) -gt "$raw_expected_read" ]; then
+          issue_fetch_reason=partial
+        fi
+      elif [ "$raw_expected_missing" -gt 0 ]; then
+        issue_fetch_reason=raw-missing
+      elif [ "$raw_expected_empty" -gt 0 ]; then
+        issue_fetch_reason=raw-empty
+      else
+        issue_fetch_reason=raw-unusable
+      fi
+    elif [ "$raw_issues_read" -gt 0 ]; then
+      # The raw fallback named the files and they read: no summary measurement
+      # exists to compare against, but the fetch itself succeeded.
+      issue_fetch_reason=ok
+    elif [ "$metrics_window_measurements" -gt 0 ]; then
+      issue_fetch_reason=query-miss
+    else
+      # Every selected issue is a coverage/shell row: no health log was ever
+      # written for it, so there is nothing to fetch. Naming this apart from
+      # `ok` keeps `0 read of N selected` from reading as a failed fetch.
+      issue_fetch_reason=no-measurement
+    fi
+  elif [ "$issue_list_query" = error ]; then
+    issue_fetch_reason=query-error
+  elif [ "$metrics_fetch" != yes ]; then
+    issue_fetch_reason=source-unavailable
+  elif [ "$metrics_window_rows" -eq 0 ]; then
+    issue_fetch_reason=empty-window
+  elif [ "$metrics_window_measurements" -eq 0 ]; then
+    issue_fetch_reason=no-measurement
+  elif [ "$issue_list_matched" -gt 0 ] && [ "$_RETRO_MAX_ISSUES" -eq 0 ]; then
+    issue_fetch_reason=bound
+  else
+    issue_fetch_reason=query-miss
+  fi
 
   # ── Collector liveness (publish outcome events) ─────────────────────
   # Every terminal transition records what the publish attempt did:
@@ -551,7 +707,7 @@ _retro_build_digest() {
 
   : > "$tmp/rows.jsonl"
   if [ -s "$tmp/raw.jsonl" ]; then
-    jq -s -c --slurpfile m "$tmp/metrics.jsonl" '
+    jq -s -c --slurpfile m "$tmp/metrics-rows.json" '
       group_by(.issue)
       | map(
           (.[0].issue) as $iid
@@ -569,7 +725,7 @@ _retro_build_digest() {
           # "n/a" the health writer records for a value nobody reported.
           | ([.[] | select(has("tokens")) | (.tokens | tonumber? // empty)] | add) as $tokens
           | ([.[] | select(has("cost_usd")) | (.cost_usd | tonumber? // empty)] | add) as $cost
-          | (($m | map(select(.issue == $iid)) | last | .terminal) // "unknown") as $terminal
+          | ((($m[0] // []) | map(select(.issue == $iid)) | last | .terminal) // "unknown") as $terminal
           | [
               (if $runs == 0 then "no_runs" else empty end),
               (if ($models | length) == 0 then "model_unavailable" else empty end),
@@ -744,16 +900,13 @@ _retro_build_digest() {
   # exec then fails, the call is fail-open, and every real window read
   # `metrics_coverage: unavailable` while byte-sized test fixtures stayed green
   # (#376).
-  jq -R -s -c '
-    split("\n") | map(fromjson? // empty) | map(select(type == "object"))' \
-    "$tmp/metrics.jsonl" > "$tmp/rows-all.json" 2> /dev/null || printf '[]' > "$tmp/rows-all.json"
   coverage_out=$(jq -n -r \
     --arg since "$since" \
     --arg fetched "$metrics_fetch" \
     --argjson map "$map_json" \
     --argjson named_max "$_RETRO_MAX_MISSING_IDS" \
     --argjson delivery "$delivery_ids" \
-    --slurpfile rows "$tmp/rows-all.json" '
+    --slurpfile rows "$tmp/metrics-rows.json" '
     # Issue rows only: a heartbeat has no issue and is not coverage of one.
     ($rows[0]
         | map(select(.issue != null and .issue != ""))
@@ -966,16 +1119,57 @@ _retro_build_digest() {
   esac
   last_label="${metrics_last_ts:-never}"
   last_issue_label="${metrics_last_issue_ts:-never}"
-  if [ "$issue_list_source" = raw ]; then
-    list_label="raw file names (metrics-window list empty)"
+  case "$issue_list_source" in
+    metrics)
+      list_label="metrics window ($issue_list_matched id(s) matched, bound $_RETRO_MAX_ISSUES)"
+      ;;
+    raw)
+      if [ "$issue_list_fallback" = raw-scan ]; then
+        list_label="raw file names — fallback raw-scan (window query $issue_list_query, 0 id(s); $issue_list_selected file(s) scanned)"
+      else
+        list_label="raw file names — fallback raw-scan-empty (window query $issue_list_query, 0 id(s); raw scan empty)"
+      fi
+      ;;
+    *)
+      list_label="none (window query $issue_list_query; no issue id to fetch)"
+      ;;
+  esac
+  # The digest's own cross-check (#399): the summary backing a window with
+  # measurement rows and a per-issue fetch that read zero is a contradiction,
+  # not a quiet window. Flag it in the line and machine-readably on stdout, so
+  # CI sees a degraded digest instead of a contradictory one.
+  local issue_rows_inconsistent=no digest_reason="" digest_marker="" inconsistency_note=""
+  if [ "$digest_rows" -eq 0 ] && [ "$metrics_window_measurements" -gt 0 ]; then
+    issue_rows_inconsistent=yes
+    digest_reason="empty-backed-fetch"
   else
-    list_label="metrics window"
+    case "$issue_fetch_reason" in
+      query-miss | query-error | bound | raw-missing | raw-empty | raw-unusable | partial)
+        digest_reason="$issue_fetch_reason"
+        ;;
+      *)
+        if [ "$issue_list_fallback" != none ] \
+          && { [ "$issue_list_query" = error ] || [ "$metrics_window_rows" -gt 0 ]; }; then
+          digest_reason="list-fallback"
+        fi
+        ;;
+    esac
   fi
+  if [ -n "$digest_reason" ]; then
+    digest_marker="degraded reason=$digest_reason fetch=$issue_fetch_reason fallback=$issue_list_fallback"
+    if [ "$issue_rows_inconsistent" = yes ]; then
+      inconsistency_note=" — INCONSISTENT: $metrics_window_measurements measurement row(s) in this window back a per-issue fetch that read 0 ($issue_fetch_reason); the row detail is unavailable, never absent"
+    else
+      inconsistency_note=" — DEGRADED: the per-issue fetch is incomplete (fetch: $issue_fetch_reason; list: $issue_list_fallback); treat the per-issue rows as an undercount, not an absence"
+    fi
+  fi
+  _RETRO_METRICS_DIGEST="$digest_marker"
+  [ -z "$digest_marker" ] || echo "metrics_digest=$digest_marker"
   {
     echo "# Retro window digest"
     echo
     echo "Window: $since → $until"
-    echo "Data source: $BOUCLE_METRICS_BRANCH ($fetch_label; metrics rows: $metrics_window_rows in window, $metrics_rows on branch; heartbeats: $metrics_heartbeats on branch; issue rows: $digest_rows, bounded to $_RETRO_MAX_ISSUES; list: $list_label; last metrics row: $last_label; last issue row: $last_issue_label)"
+    echo "Data source: $BOUCLE_METRICS_BRANCH ($fetch_label; metrics rows: $metrics_window_rows in window, $metrics_rows on branch; measurements: $metrics_window_measurements in window; heartbeats: $metrics_heartbeats on branch; issue rows: $digest_rows read ($issue_list_matched id(s) matched, bound $_RETRO_MAX_ISSUES); per-issue files: $raw_issues_read read of $issue_list_selected selected ($raw_issues_missing missing, $raw_issues_empty empty; $raw_issues_expected required); fetch: $issue_fetch_reason; list: $list_label; last metrics row: $last_label; last issue row: $last_issue_label)$inconsistency_note"
     echo "$coverage_line"
     echo "$bookkeeping_line"
     echo "$unowned_line"
@@ -996,6 +1190,8 @@ _retro_build_digest() {
     echo "## Per-issue rows (oldest → newest)"
     if [ -s "$tmp/rows.jsonl" ]; then
       cat "$tmp/rows.out.jsonl"
+    elif [ "$issue_rows_inconsistent" = yes ]; then
+      echo "(none — the metrics summary carries $metrics_window_measurements measurement row(s) in this window, but the per-issue fetch read zero ($issue_fetch_reason); the INCONSISTENT data-source line above is the finding — the detail is unavailable, not absent)"
     elif [ "$blackout" = yes ]; then
       echo "(none — metrics blackout: no metrics rows for this window; the WARNING above is the finding)"
     else
@@ -1046,7 +1242,8 @@ _retro_build_digest() {
     echo "- coverage_warning: when some delivery issues lack a usable row, this line names how many (with their per-window renumbered ids) and how many of those are shell rows. It is the partial-coverage finding; the total-evidence banner is the only line carrying the machine banner prefix."
     echo "- tokens / cost_usd: null when no run reported a number — never a fake zero; gaps names which fields are missing and why."
     echo "- issue numbers are renumbered per window (#1..#N in order of first appearance); branch prefixes are anonymized by the scrub."
-    echo "- data source: metrics rows are the collector's per-ISSUE rows in the window; on branch = all of them. heartbeats are liveness rows with no issue data — they prove the push path works and never count as evidence. The last metrics row is the newest row of any kind; the last issue row is the newest measurement. A line beginning 'WARNING: metrics' means the window has delivery issues but no metrics evidence — cite it verbatim; never read the empty aggregates as 'no activity'. When the evidence layer is missing, the stage ALSO emits a machine-readable classification on stdout; that is the signal CI acts on, not this file. \`wired-mid-window\` is a grace state — the hook landed after this window's terminals — so the stage watches the next window instead of failing; every other class escalates."
+    echo "- data source: metrics rows are the collector's per-ISSUE rows in the window; on branch = all of them. measurements = issue rows that carry run facts (coverage and shell rows excluded). heartbeats are liveness rows with no issue data — they prove the push path works and never count as evidence. The last metrics row is the newest row of any kind; the last issue row is the newest measurement. A line beginning 'WARNING: metrics' means the window has delivery issues but no metrics evidence — cite it verbatim; never read the empty aggregates as 'no activity'. When the evidence layer is missing, the stage ALSO emits a machine-readable classification on stdout; that is the signal CI acts on, not this file. \`wired-mid-window\` is a grace state — the hook landed after this window's terminals — so the stage watches the next window instead of failing; every other class escalates."
+    echo "- data source fetch: 'issue rows: N read' is the per-issue rows the bounded fetch assembled — never the summary rows; 'M id(s) matched' is what the window query saw before the bound, so N=0 with M>0 (or with measurements in the window) is a contradiction, not an empty window. 'per-issue files: X read of Y selected (Z missing, W empty; E required)' is the fetch itself; E counts the selected issues that MUST have a raw file (in-window measurements), so a coverage-only window reads no-measurement, never raw-missing. fetch names why it read zero or partial: no-measurement (coverage/shell only), source-unavailable, empty-window, query-miss, query-error, bound, raw-missing, raw-empty, raw-unusable, partial. list names the issue-id source; fallback raw-scan / raw-scan-empty means the window query produced no id and the raw file-name scan was used — that fallback is never silent. A degraded digest says INCONSISTENT in the data-source line and the stage prints a machine-readable \`metrics_digest=degraded reason=… fetch=… fallback=…\` on stdout: the per-issue detail is unavailable, never absent, so do not read it as 'no activity' and do not propose a collector defect from it alone."
   } | retro_scrub > "$out" 2> /dev/null || return 1
   [ -s "$out" ] || return 1
 
@@ -1403,6 +1600,38 @@ boucle_ci_retro() {
       fi
       ;;
   esac
+  # A degraded digest is NOT a blackout: the summary evidence exists, but the
+  # per-issue detail the bounded fetch read does not match it (the window query
+  # missed, the list fell back to the raw scan, or the selected raw files were
+  # absent/empty). The digest says INCONSISTENT/DEGRADED in its data-source
+  # line and prints `metrics_digest=...` beside it, so CI sees the degradation
+  # without opening the agent's input file. Warning, never fatal: a deliberate
+  # `BOUCLE_METRICS_SYNC=false` produces the same summary-only state, and a red
+  # stage on a documented opt-out trains the operator to ignore the alarm.
+  if [ -z "${_RETRO_METRICS_BLACKOUT:-}" ]; then
+    case "${_RETRO_METRICS_DIGEST:-}" in
+      "") ;;
+      *)
+        boucle_ci_warning "boucle retro: metrics_digest=${_RETRO_METRICS_DIGEST} — the window digest is degraded: the metrics summary and the per-issue rows disagree. The digest names the fetch reason and the list fallback; the retro still analyses the window. Fix the per-append sync (BOUCLE_METRICS_SYNC) or accept a summary-only digest."
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          {
+            echo "### Degraded retro digest"
+            echo ""
+            echo "\`metrics_digest=${_RETRO_METRICS_DIGEST}\`"
+            echo ""
+            echo "The metrics summary for this window and the per-issue rows the digest"
+            echo "reads disagree. The data-source line says INCONSISTENT or DEGRADED and"
+            echo "names the fetch reason and the list fallback: the per-issue detail is"
+            echo "unavailable, not absent."
+            echo ""
+            echo "Fix the per-append sync (\`BOUCLE_METRICS_SYNC\`) or the collector, or"
+            echo "accept a summary-only digest. This is a warning, not a blackout: the"
+            echo "summary evidence is present and the retro still analyses the window."
+          } >> "$GITHUB_STEP_SUMMARY" 2> /dev/null || true
+        fi
+        ;;
+    esac
+  fi
   export BOUCLE_ROLE=retro
   # The retro job carries no issue: clear any pseudo-iid the CI shim passed,
   # so the agent log lands at a deterministic path (bin/jc keys it on it).
