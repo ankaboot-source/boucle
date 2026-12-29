@@ -45,6 +45,73 @@ spec_criteria_block() {
   printf '%s\n' "$out"
 }
 
+# ── Front-impact gate (#386) ──────────────────────────────────────────────
+# A preview is published only when the change may touch the front. The
+# verdict comes from boucle_front_impact (lib/boucle.sh): a rule over the
+# changed paths, never a judgment. It is computed once per run, right after
+# the rebase (worker_front_impact_gate), and read through the two predicates
+# below — the deploy, the freshness marker, the screenshots and the MR
+# description all follow the same answer. Only `none` skips the preview;
+# `yes`, `undetermined` and an unset verdict keep it, so a failure of the
+# gate can never remove a preview.
+
+# worker_deploys_preview — return 0 when this run must deploy a preview.
+worker_deploys_preview() {
+  boucle_worker_should_deploy || return 1
+  [ "${BOUCLE_FRONT_IMPACT:-yes}" != none ]
+}
+
+# worker_captures_screenshots — return 0 when this run must capture
+# screenshots of the built site.
+worker_captures_screenshots() {
+  boucle_is_screenshot_review_effective || return 1
+  [ "${BOUCLE_FRONT_IMPACT:-yes}" != none ]
+}
+
+# worker_front_impact_gate — compute the verdict once and log it. Sets
+# BOUCLE_FRONT_IMPACT, BOUCLE_FRONT_IMPACT_REASON and
+# BOUCLE_FRONT_IMPACT_FILES (see boucle_front_impact).
+worker_front_impact_gate() {
+  local skipped="the preview deploy and the screenshots are kept"
+  boucle_front_impact || true
+  [ "${BOUCLE_FRONT_IMPACT:-undetermined}" = none ] && skipped="no preview deploy and no screenshot"
+  echo "[boucle] front-impact: ${BOUCLE_FRONT_IMPACT:-undetermined} — ${BOUCLE_FRONT_IMPACT_REASON:-not evaluated}; ${skipped}"
+}
+
+# worker_set_preview_line <preview_url> <screenshot_urls>
+#   Set preview_line, the preview slot of the MR description, from what
+#   this run published: the deployed preview, else the embedded
+#   screenshots, else — when the change has no front impact — the line
+#   saying so, else the declarative Pages site URL or the diff-review
+#   notice. Must run in the caller's shell (it sets the variable).
+worker_set_preview_line() {
+  local preview_url="$1" screenshot_urls="$2"
+  if [ -n "$preview_url" ]; then
+    preview_line="Preview: $preview_url"
+  elif [ -n "$screenshot_urls" ]; then
+    # Screenshot review mode: screenshots were captured and uploaded.
+    # Embed them directly in the MR description so the human and the
+    # reviewer see them inline.
+    preview_line="### Screenshots (screenshot review mode)
+
+${screenshot_urls}"
+  elif [ "${BOUCLE_FRONT_IMPACT:-}" = none ]; then
+    # The change has no front impact: say why there is nothing to look at.
+    preview_line=$(boucle_front_impact_preview_line)
+  elif [ -n "${boucle_site_url:-}" ]; then
+    # Declarative forge Pages (GitLab CE or GitHub Pages): no per-branch
+    # preview — display the real site URL so the MR does not look like a
+    # broken duplicate.
+    preview_line="Site (${BOUCLE_DEPLOY_PROVIDER:-pages}): $boucle_site_url — no per-branch preview; reviewed via diff"
+  else
+    # Diff-review mode (no deploy command — e.g. GitLab Pages): state it
+    # plainly so the MR does not look like a broken duplicate (a blank
+    # Preview: line reads as an unfinished deploy to a human scanning
+    # the MR list).
+    preview_line="Diff review (no preview deploy — BOUCLE_DEPLOY_CMD empty)"
+  fi
+}
+
 boucle_ci_worker() {
   set +o pipefail
   export BOUCLE_ISSUE="${BOUCLE_ISSUE:?BOUCLE_ISSUE must be set}"
@@ -625,6 +692,11 @@ EOF
     boucle_worker_rebase_conflict "🔄 Master advanced since this branch was created, causing a rebase conflict. Re-running the worker on fresh $BOUCLE_DEFAULT_BRANCH (iteration {ITER})."
   fi
 
+  # ── Front-impact gate ────────────────────────────────────────────
+  # After the rebase (the diff against the default branch is final) and
+  # before the build (the build dirties the tree).
+  worker_front_impact_gate
+
   # ── Build gate (#53): fail fast on build errors, feed back to next iter ──
   # BOUCLE_BUILD_CMD is empty for projects without a build → skip entirely.
   if [ -n "${BOUCLE_BUILD_CMD:-}" ]; then
@@ -694,7 +766,7 @@ issue instead of churning code."
     # deploy follows (the marker + deploy need it); clean it only when no
     # deploy is planned, so it does not dirty the tree on non-deploy runs.
     rm -f ".boucle-state/$BOUCLE_ISSUE/build-feedback.md" 2> /dev/null || true
-    if ! boucle_worker_should_deploy && ! boucle_is_screenshot_review_effective; then
+    if ! worker_deploys_preview && ! worker_captures_screenshots; then
       [ -n "${BOUCLE_BUILD_OUTPUT:-}" ] && [ -d "$BOUCLE_BUILD_OUTPUT" ] && rm -rf "$BOUCLE_BUILD_OUTPUT" 2> /dev/null || true
     fi
   else
@@ -708,7 +780,7 @@ issue instead of churning code."
   BOUCLE_BUILD_OUTPUT="${BOUCLE_BUILD_OUTPUT:-public}"
   local head_sha marker_html marker_txt
   head_sha=$(git rev-parse HEAD)
-  if boucle_worker_should_deploy; then
+  if worker_deploys_preview; then
     marker_html="<!-- boucle:commit sha=${head_sha} -->"
     marker_txt="boucle:commit sha=${head_sha}"
     if [ -f "$BOUCLE_BUILD_OUTPUT/index.html" ]; then
@@ -775,7 +847,7 @@ issue instead of churning code."
   local deploy_log deploy_rc preview_url
   preview_url=""
 
-  if boucle_worker_should_deploy; then
+  if worker_deploys_preview; then
     # GitHub Actions does not pass BOUCLE_DEPLOY_PROJECT (cf. GitLab
     # .gitlab-ci.yml:49 which exports it empty); the deploy command
     # references it, so default it here or the eval subshell dies on an
@@ -822,14 +894,14 @@ issue instead of churning code."
   # per-branch preview — github-pages, gitlab-pages), the worker builds the
   # site, serves it locally (python3 -m http.server — zero dependencies,
   # available on every CI runner), captures screenshots of impacted pages via
-  # a browser (reusing bin/render-preview with HTTP URL support),
+  # Moli (reusing bin/render-preview with HTTP URL support),
   # and uploads them as MR attachments. The reviewer then receives the
   # screenshots as text descriptions (via describe-images --criteria) —
   # no deployed preview URL, no token, no CDN propagation wait.
   # Fail-open: a screenshot failure degrades to diff review, never blocks
   # the loop.
   local screenshot_urls=""
-  if boucle_is_screenshot_review_effective && [ -d "$BOUCLE_BUILD_OUTPUT" ]; then
+  if worker_captures_screenshots && [ -d "$BOUCLE_BUILD_OUTPUT" ]; then
     echo "[boucle] Screenshot review mode — capturing impacted pages..."
     local server_pid server_port server_ready
     server_port=8099
@@ -857,9 +929,9 @@ issue instead of churning code."
       [ -z "$impacted_path" ] && impacted_path="/"
       echo "[boucle] Screenshotting: $impacted_path"
 
-      # Screenshot the impacted page. bin/render-preview drives
-      # agent-browser against the Chromium baked into the agents image, so
-      # there is no per-job npm install or /tmp extraction any more.
+      # Screenshot the impacted page. bin/render-preview runs one `moli
+      # fetch` per viewport against the Moli binary baked into the agents
+      # image — one Rust process, no daemon, nothing downloaded at job time.
       local render_stderr
       render_stderr="$BOUCLE_WORKSPACE/.boucle-state/$BOUCLE_ISSUE/screenshot-stderr.log"
       mkdir -p "$(dirname "$render_stderr")"
@@ -901,6 +973,15 @@ issue instead of churning code."
                 fi
                 ;;
             esac
+            # bin/render-preview writes a `<png>.dpr` sidecar when it had to
+            # capture at a reduced device scale factor — the page exceeded
+            # Moli's 128 MiB decoded-image budget at full resolution and was
+            # captured smaller rather than lost. Say so in the caption: the
+            # reviewer grades this image, and a silently downscaled capture
+            # would be read as pixel-exact. No sidecar means full resolution.
+            if [ -s "${png}.dpr" ]; then
+              label="$label — ⚠️ captured at $(tr -d '[:space:]' < "${png}.dpr")× resolution (page too tall for a full-resolution capture)"
+            fi
             screenshot_urls="${screenshot_urls}**${label}**
 
 ![Screenshot ${dims}](${img_path})
@@ -982,27 +1063,7 @@ issue instead of churning code."
   fi
 
   local preview_line=""
-  if [ -n "$preview_url" ]; then
-    preview_line="Preview: $preview_url"
-  elif [ -n "$screenshot_urls" ]; then
-    # Screenshot review mode: screenshots were captured and uploaded.
-    # Embed them directly in the MR description so the human and the
-    # reviewer see them inline.
-    preview_line="### Screenshots (screenshot review mode)
-
-${screenshot_urls}"
-  elif [ -n "${boucle_site_url:-}" ]; then
-    # Declarative forge Pages (GitLab CE or GitHub Pages): no per-branch
-    # preview — display the real site URL so the MR does not look like a
-    # broken duplicate.
-    preview_line="Site (${BOUCLE_DEPLOY_PROVIDER:-pages}): $boucle_site_url — no per-branch preview; reviewed via diff"
-  else
-    # Diff-review mode (no deploy command — e.g. GitLab Pages): state it
-    # plainly so the MR does not look like a broken duplicate (a blank
-    # Preview: line reads as an unfinished deploy to a human scanning
-    # the MR list).
-    preview_line="Diff review (no preview deploy — BOUCLE_DEPLOY_CMD empty)"
-  fi
+  worker_set_preview_line "$preview_url" "$screenshot_urls"
   # Cost breakdown (#35): empty until an agent run reported usage, so the
   # description is unchanged on providers that report none. Only added on
   # runs that ship code — lesson #24 keeps no-changes runs from clobbering

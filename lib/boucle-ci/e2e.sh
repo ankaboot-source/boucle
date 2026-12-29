@@ -40,6 +40,20 @@ boucle_ci_e2e() {
   # we handle).
   set +o pipefail
   export BOUCLE_ISSUE="${BOUCLE_ISSUE:-}"
+
+  # ── Ops profile: fleet verification is agent-free (#204) ─────────────
+  # The collector holds the observe SSH key in the `ops-observe` job, which is
+  # not an agent job. This stage can run inside an agent job (triage/worker/
+  # reviewer/e2e all launch under the environment allowlist, #202), and an
+  # agent job MUST never receive BOUCLE_OPS_SSH_KEY. In the ops profile the
+  # agent-free `ops-observe` job runs the collector + smoke checks and hands
+  # its exit code to the verdict path; the in-job command is therefore skipped
+  # here instead of failing on a credential it is not allowed to hold.
+  if [ -n "${BOUCLE_E2E_COMMAND:-}" ] && [ "${BOUCLE_PROFILE:-}" = "ops" ] && [ -z "${BOUCLE_OPS_SSH_KEY:-}" ]; then
+    echo "[boucle] E2E: ops profile — fleet verification runs in the agent-free ops-observe job (no host credential is exposed to an agent job); skipping the in-job command."
+    exit 0
+  fi
+
   # Use deployment URL passed from deploy job (production domain may not have
   # DNS yet). BOTH env vars can legitimately be absent — doctor re-runs e2e
   # via workflow_dispatch (recovery path), which carries none of the deploy
@@ -57,12 +71,18 @@ boucle_ci_e2e() {
     LIVE_URL=$(boucle_github_pages_url 2> /dev/null || true)
   fi
   if [ -z "$LIVE_URL" ]; then
-    echo "[boucle] E2E: no live URL available (BOUCLE_LIVE_URL / BOUCLE_PRODUCTION_URL unset, Pages URL unresolvable) — skipping e2e for issue ${BOUCLE_ISSUE:-?}." >&2
-    echo "[boucle] This happens on e2e re-runs that bypass the deploy job. Re-run post-merge instead to re-deploy first." >&2
-    exit 0
+    # Command-mode e2e does not need a URL (an Ansible/CLI/backend repo has
+    # none); only the URL-probing agent mode skips loudly here.
+    if [ -z "${BOUCLE_E2E_COMMAND:-}" ]; then
+      echo "[boucle] E2E: no live URL available (BOUCLE_LIVE_URL / BOUCLE_PRODUCTION_URL unset, Pages URL unresolvable) — skipping e2e for issue ${BOUCLE_ISSUE:-?}." >&2
+      echo "[boucle] This happens on e2e re-runs that bypass the deploy job. Re-run post-merge instead to re-deploy first." >&2
+      exit 0
+    fi
+    echo "[boucle] E2E: no live URL — command-mode e2e does not require one." >&2
+  else
+    export BOUCLE_LIVE_URL="$LIVE_URL"
+    echo "E2E testing URL: $LIVE_URL"
   fi
-  export BOUCLE_LIVE_URL="$LIVE_URL"
-  echo "E2E testing URL: $LIVE_URL"
 
   # ── Define MR_HEAD (the deployed commit SHA) ─────────────────────────
   # e2e.sh runs independently from the reviewer (after deploy), so it does
@@ -106,14 +126,26 @@ boucle_ci_e2e() {
     set +e
     e2e_log=$(mktemp)
     e2e_timeout="${BOUCLE_E2E_COMMAND_TIMEOUT:-3600}"
-    # Run the command with a timeout, capturing stdout+stderr to a temp log
-    # (never a fixed path — executors are shared between jobs).
-    timeout --kill-after=30s --signal=TERM "$e2e_timeout" bash -c "$BOUCLE_E2E_COMMAND" > "$e2e_log" 2>&1
-    e2e_exit=$?
+    if [ -n "${BOUCLE_OPS_E2E_EXIT:-}" ]; then
+      # The agent-free ops collector (ops-observe --e2e, #204) already ran the
+      # fleet checks. Its exit code IS the verdict; this stage only posts and
+      # routes it. Never re-run the collector here: the collector holds the
+      # host credential, and this job must not.
+      e2e_exit="${BOUCLE_OPS_E2E_EXIT}"
+      printf 'ops-observe precomputed exit code: %s\n' "$e2e_exit" > "$e2e_log"
+    else
+      # Run the command with a timeout, capturing stdout+stderr to a temp log
+      # (never a fixed path — executors are shared between jobs).
+      timeout --kill-after=30s --signal=TERM "$e2e_timeout" bash -c "$BOUCLE_E2E_COMMAND" > "$e2e_log" 2>&1
+      e2e_exit=$?
+    fi
 
-    # Build the evidence block: via the consumer's evidence parser if set,
-    # else a default block (last 4000 chars of output + exit code).
-    if [ -n "${BOUCLE_E2E_COMMAND_EVIDENCE_PARSER:-}" ]; then
+    # Build the evidence block: the ops fleet snapshot when the agent-free
+    # collector produced one, else the consumer's evidence parser, else the
+    # last 4000 chars of output + exit code.
+    if [ -n "${BOUCLE_OPS_E2E_EVIDENCE_FILE:-}" ] && [ -f "${BOUCLE_OPS_E2E_EVIDENCE_FILE}" ]; then
+      evidence=$(cat "${BOUCLE_OPS_E2E_EVIDENCE_FILE}" 2> /dev/null || echo "")
+    elif [ -n "${BOUCLE_E2E_COMMAND_EVIDENCE_PARSER:-}" ]; then
       # bash -c treats the first arg after the command string as $0, so pass a
       # dummy $0 so the log path lands in $1 (the documented contract).
       evidence=$(bash -c "$BOUCLE_E2E_COMMAND_EVIDENCE_PARSER" "evidence-parser" "$e2e_log" 2> /dev/null || echo "")
@@ -297,7 +329,7 @@ $evidence"
       DEPLOY_NOTE_BODY="✅ Successfully deployed to production.
 
 ## Production URL
-$LIVE_URL
+${LIVE_URL:-n/a (command-mode e2e — no live URL)}
 
 ## Commit
 ${CI_COMMIT_SHA:-${MR_HEAD_SHORT:-unknown}}"

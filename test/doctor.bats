@@ -907,3 +907,61 @@ triage_label_added() { # $1 = age (e.g. "2 minutes ago")
   assert_output ""   # no chain_to_role call recorded
   rm -rf "$tmp"
 }
+
+# ── A list the forge could not deliver never kills the sweep (#434) ───────
+#
+# Under `set -euo pipefail` a `forge_issue_list_by_label … | jq` pipeline
+# hands jq's exit status to errexit. One throttled call (GitLab answers 429
+# with the plain-text "Retry later") aborted every full doctor sweep of a
+# GitLab consumer, and nothing after that scan was ever recovered again.
+
+@test "doctor issue ids: a non-JSON list is an empty list and a said-so skip, not an abort (#434)" {
+  run bash -c '
+    set -euo pipefail
+    source <(awk "/^doctor_issue_ids\(\) \{/{p=1} p{print} p && /^\}/{exit}" lib/boucle-ci/doctor.sh)
+    forge_issue_list_by_label() { printf "Retry later[]"; }
+    doctor_issue_ids "boucle:human" opened 2>/dev/null
+    echo "still-alive"
+  '
+  assert_success
+  assert_output --partial "still-alive"
+  refute_output --partial "Retry later"
+  run bash -c '
+    source <(awk "/^doctor_issue_ids\(\) \{/{p=1} p{print} p && /^\}/{exit}" lib/boucle-ci/doctor.sh)
+    forge_issue_list_by_label() { printf "Retry later[]"; }
+    doctor_issue_ids "boucle:human" opened 2>&1 1>/dev/null
+  '
+  assert_output --partial "[boucle] skip:"
+  assert_output --partial "boucle:human"
+}
+
+@test "doctor issue ids: a JSON error object yields no ids and a said-so skip" {
+  run bash -c '
+    set -euo pipefail
+    source <(awk "/^doctor_issue_ids\(\) \{/{p=1} p{print} p && /^\}/{exit}" lib/boucle-ci/doctor.sh)
+    forge_issue_list_by_label() { printf "{\"message\":\"403 Forbidden\"}"; }
+    doctor_issue_ids "boucle:split" opened 2>&1
+  '
+  assert_success
+  assert_output --partial "[boucle] skip:"
+  refute_output --partial "403"
+}
+
+@test "doctor issue ids: a valid list yields its ids, one per line" {
+  run bash -c '
+    set -euo pipefail
+    source <(awk "/^doctor_issue_ids\(\) \{/{p=1} p{print} p && /^\}/{exit}" lib/boucle-ci/doctor.sh)
+    forge_issue_list_by_label() { printf "[{\"iid\":129},{\"number\":7},{\"iid\":\"x\"}]"; }
+    doctor_issue_ids "boucle:human" opened 2>&1
+  '
+  assert_success
+  assert_output "129
+7"
+}
+
+@test "doctor: no scan pipes forge_issue_list_by_label into jq on its own (#434)" {
+  # Every label scan goes through doctor_issue_ids. A scan that names its
+  # label in the call is a scan that bypasses the guard.
+  run grep -nE 'forge_issue_list_by_label "boucle:' lib/boucle-ci/doctor.sh
+  assert_failure
+}

@@ -150,6 +150,30 @@ doctor_intake_summary() {
   echo "[boucle:intake] 24h: ${webhook:-?} webhook events, ${role:-?} role pipelines${bound}"
 }
 
+# doctor_issue_ids <label_csv> [state]
+#
+# The issue ids carrying <label_csv> (any forge), one per line, digits
+# only — and ALWAYS an answer. A forge backend degrades a list it could
+# not get to `[]` and says why on stderr ([boucle] skip: …); this helper
+# is the second lock, because the doctor runs under `set -euo pipefail`:
+# a caller piping the list into jq itself hands jq's exit status to
+# errexit, and one throttled call (GitLab answers 429 with the plain-text
+# "Retry later") aborted every full sweep of a GitLab consumer (#434) —
+# nothing after that scan was recovered again. Read every label list through
+# this helper: a scan skipped for one pass is recovered by the next one.
+doctor_issue_ids() {
+  local label_csv="${1:-}" state="${2:-opened}" ids
+  if ! ids=$(forge_issue_list_by_label "$label_csv" "$state" \
+    | jq -r 'if type == "array" then .[] | (.iid // .number // empty) else error("not a JSON array") end' \
+      2> /dev/null); then
+    echo "[boucle] skip: issue list (label=$label_csv, state=$state) — the forge did not deliver a JSON array; this scan is skipped this pass" >&2
+    ids=""
+  fi
+  # Only the ids survive the filter above: a forge handing anything but a
+  # non-negative integer yields nothing the scans below can iterate.
+  printf '%s\n' "$ids" | grep -xE '[0-9]+' || true
+}
+
 boucle_ci_doctor() {
   # Disable pipefail: grep in $(...) exits 1 on no-match, killing the script
   # under set -eo pipefail. Without pipefail, the var is just empty (which
@@ -238,7 +262,9 @@ boucle_ci_doctor() {
     for label in boucle:triage boucle:working boucle:review boucle:todo \
       boucle:blocked boucle:human boucle:approval boucle:spec-review \
       boucle:needs-info boucle:split; do
-      out="${out}$(forge_issue_list_by_label "$label" opened 2> /dev/null \
+      # The forge's own skip line stays visible: a throttled list narrows the
+      # fingerprint and is worth a word when it triggers a full sweep.
+      out="${out}$(forge_issue_list_by_label "$label" opened \
         | jq -r --arg l "$label" '.[] | "\($l):\(.iid // .number):\(.updated_at // "")"' 2> /dev/null || true)
 "
     done
@@ -409,8 +435,7 @@ boucle_ci_doctor() {
   # answered the blocking questions. If the issue still has
   # boucle:needs-info, the triage pipeline was canceled/orphaned — re-trigger.
   # GitHub issues expose .number instead of .iid — extract either.
-  NEEDS_INFO_ISSUES=$(forge_issue_list_by_label "boucle:needs-info" opened \
-    | jq -r '.[] | .iid // .number')
+  NEEDS_INFO_ISSUES=$(doctor_issue_ids "boucle:needs-info" opened)
 
   for IID in $NEEDS_INFO_ISSUES; do
     echo "Checking #$IID (boucle:needs-info)..."
@@ -460,8 +485,7 @@ boucle_ci_doctor() {
   # re-triggers the worker (which relabels to boucle:working, clearing it);
   # a human reply re-triggers triage (amendment, NOT approval — see A2,
   # LESSONS.yml lesson #83). Triage re-posts the spec at boucle:spec-review.
-  SPEC_REVIEW_ISSUES=$(forge_issue_list_by_label "boucle:spec-review" opened \
-    | jq -r '.[] | .iid // .number')
+  SPEC_REVIEW_ISSUES=$(doctor_issue_ids "boucle:spec-review" opened)
 
   for IID in $SPEC_REVIEW_ISSUES; do
     echo "Checking #$IID (boucle:spec-review) for spec approval..."
@@ -620,8 +644,7 @@ boucle_ci_doctor() {
   # `first`) is older than 15 min AND the boucle:triage label itself was
   # applied more than 15 min ago (triage may still be in progress before
   # it has posted anything).
-  TRIAGE_ISSUES=$(forge_issue_list_by_label "boucle:triage" opened \
-    | jq -r '.[] | .iid // .number')
+  TRIAGE_ISSUES=$(doctor_issue_ids "boucle:triage" opened)
 
   for IID in $TRIAGE_ISSUES; do
     echo "Checking #$IID (boucle:triage) for stuck pipeline..."
@@ -687,7 +710,8 @@ boucle_ci_doctor() {
   # GitHub issue labels are objects (.name), GitLab labels are strings —
   # normalize in jq so the boucle:-prefix filter works on both backends.
   UNLABELED_ISSUES=$(forge_issue_list_all opened \
-    | jq -r '[.[] | select(.labels | map(if type == "string" then . else .name end) | map(startswith("boucle:")) | any | not)] | .[] | .iid // .number')
+    | jq -r '[.[] | select(.labels | map(if type == "string" then . else .name end) | map(startswith("boucle:")) | any | not)] | .[] | .iid // .number' \
+      2> /dev/null) || UNLABELED_ISSUES=""
 
   for IID in $UNLABELED_ISSUES; do
     echo "Checking #$IID (no boucle label) for orphaned triage..."
@@ -772,15 +796,12 @@ boucle_ci_doctor() {
   # BOUCLE_STALENESS_THRESHOLD, default 300s/5min) with no matching role
   # pipeline currently running.
   echo "Scanning for stuck boucle:working / boucle:review / boucle:blocked issues..."
-  STUCK_WORKING=$(forge_issue_list_by_label "boucle:working" opened \
-    | jq -r '.[] | .iid // .number')
-  STUCK_REVIEW=$(forge_issue_list_by_label "boucle:review" opened \
-    | jq -r '.[] | .iid // .number')
+  STUCK_WORKING=$(doctor_issue_ids "boucle:working" opened)
+  STUCK_REVIEW=$(doctor_issue_ids "boucle:review" opened)
 
   # Stuck blocked issues: a blocked issue whose parent is closed is
   # orphaned — its deps (siblings) will never close. Close it + boucle:done.
-  STUCK_BLOCKED=$(forge_issue_list_by_label "boucle:blocked" opened \
-    | jq -r '.[] | .iid // .number')
+  STUCK_BLOCKED=$(doctor_issue_ids "boucle:blocked" opened)
   for IID in $STUCK_BLOCKED; do
     BLOCK_PARENT_IID=$(forge_issue_get "$IID" \
       | jq -r '.description // empty' | awk '/^## Parent issue[[:space:]]*$/{f=1;next}/^## /{f=0}f' | grep -oE '#[0-9]+' | head -1 | tr -d '#')
@@ -802,7 +823,7 @@ boucle_ci_doctor() {
   if [ "$MAX_PARALLEL" -gt 0 ] 2> /dev/null; then
     WORKING_COUNT=$(forge_issue_count_by_label "boucle:working" opened)
     if [ "$WORKING_COUNT" -lt "$MAX_PARALLEL" ]; then
-      TODO_ISSUES=$(forge_issue_list_by_label "boucle:todo" opened | jq -r '.[] | .iid // .number')
+      TODO_ISSUES=$(doctor_issue_ids "boucle:todo" opened)
       for IID in $TODO_ISSUES; do
         # Re-check working count each iteration (a previous trigger may have flipped it).
         WORKING_COUNT=$(forge_issue_count_by_label "boucle:working" opened)
@@ -1035,8 +1056,7 @@ boucle_ci_doctor() {
   # longer than STALENESS, re-trigger the merger. The merger is idempotent
   # (rebase + push + merge or MWPS), so a re-trigger is always safe.
   echo "Scanning for stuck boucle:merging issues..."
-  STUCK_MERGING=$(forge_issue_list_by_label "boucle:merging" opened \
-    | jq -r '.[] | .iid // .number')
+  STUCK_MERGING=$(doctor_issue_ids "boucle:merging" opened)
   for IID in $STUCK_MERGING; do
     echo "Checking #$IID (boucle:merging) for stuck merger..."
     # Active-pipeline guard: skip if a merger pipeline for this issue is
@@ -1146,8 +1166,7 @@ boucle_ci_doctor() {
   for LABEL in boucle:triage boucle:needs-info boucle:spec-review \
     boucle:todo boucle:working boucle:review boucle:approval \
     boucle:merging boucle:split boucle:blocked; do
-    CLOSED_STUCK=$(forge_issue_list_by_label "$LABEL" closed \
-      | jq -r '.[] | .iid // .number')
+    CLOSED_STUCK=$(doctor_issue_ids "$LABEL" closed)
     for IID in $CLOSED_STUCK; do
       echo "  → #$IID: closed but stuck at $LABEL — recovery"
       # Check for a merged MR on the branch (GitHub auto-close race).
@@ -1227,8 +1246,7 @@ boucle_ci_doctor() {
   echo "Scanning boucle:human + boucle:approval issues for approved MRs..."
   RECOVERY_IIDS=""
   for RECOV_LABEL in boucle:human boucle:approval; do
-    RECOV_IIDS=$(forge_issue_list_by_label "$RECOV_LABEL" opened \
-      | jq -r '.[] | .iid // .number')
+    RECOV_IIDS=$(doctor_issue_ids "$RECOV_LABEL" opened)
     RECOVERY_IIDS="$RECOVERY_IIDS $RECOV_IIDS"
   done
 
@@ -1316,8 +1334,7 @@ boucle_ci_doctor() {
   # sub-issues are closed. This is the fallback cascade for sub-issues
   # closed via MR merge (Closes #N) where the deploy-triggered e2e
   # had no BOUCLE_ISSUE context and maybe_close_parent() never ran.
-  SPLIT_PARENTS=$(forge_issue_list_by_label "boucle:split" opened \
-    | jq -r '.[] | .iid // .number')
+  SPLIT_PARENTS=$(doctor_issue_ids "boucle:split" opened)
 
   for IID in $SPLIT_PARENTS; do
     echo "Checking #$IID (boucle:split) for parent-close cascade..."
@@ -1562,4 +1579,392 @@ boucle_ci_doctor_opportunistic() {
     echo "doctor-opportunistic: last sweep ${age}s ago (>= ${interval}s) — sweeping"
   fi
   boucle_ci_doctor
+}
+# ── Ops audit (#203) ─────────────────────────────────────────────────────────
+# The ops profile is fail-closed: doctor --audit and bin/setup share the SAME
+# findings here, so the wording cannot drift between the install and the
+# health check. Each finding is a TSV line: severity, title, remedy.
+# Environment-derived findings never touch the network; forge-derived
+# findings run only when a project is reachable and simply stay silent when
+# the forge cannot be read (a transport failure is not evidence of a defect).
+
+ops_audit_is_ops() {
+  [ "${BOUCLE_PROFILE:-}" = "ops" ]
+}
+
+# ops_audit_env_findings — read-only checks of the CI configuration.
+ops_audit_env_findings() {
+  ops_audit_is_ops || return 0
+  local pattern="${BOUCLE_RELEASE_TAG_PATTERN:-}"
+  if [ -z "$pattern" ]; then
+    printf '%s\t%s\t%s\n' \
+      "ADVISORY" \
+      "BOUCLE_RELEASE_TAG_PATTERN is unset — the ops lane falls back to 'v*'" \
+      "Set BOUCLE_RELEASE_TAG_PATTERN=v* (or a narrower disjoint glob) explicitly."
+  elif ! ops_release_pattern_is_safe "$pattern"; then
+    printf '%s\t%s\t%s\n' \
+      "BLOCKER" \
+      "BOUCLE_RELEASE_TAG_PATTERN='$pattern' would also match boucle/*/discarded-*" \
+      "Choose a release pattern disjoint from the worker's force-pushed tags; otherwise protected tags block discarded-tag cleanup."
+  fi
+  case "${BOUCLE_AUTOMERGE_ENABLED:-false}" in
+    true | TRUE | 1 | yes | on)
+      printf '%s\t%s\t%s\n' \
+        "BLOCKER" \
+        "BOUCLE_AUTOMERGE_ENABLED=true" \
+        "Set BOUCLE_AUTOMERGE_ENABLED=false; the ops profile never auto-merges."
+      ;;
+  esac
+  if [ "${BOUCLE_UPDATE_DISABLE:-false}" != "true" ]; then
+    printf '%s\t%s\t%s\n' \
+      "BLOCKER" \
+      "BOUCLE_UPDATE_DISABLE is not 'true'" \
+      "Set BOUCLE_UPDATE_DISABLE=true; engine self-update MUST stay off on an ops consumer."
+  fi
+  if [ -z "${BOUCLE_OPS_RUNS_ON:-}" ]; then
+    printf '%s\t%s\t%s\n' \
+      "BLOCKER" \
+      "BOUCLE_OPS_RUNS_ON is unset" \
+      "Pass --ops-runner-tag <tag> or set BOUCLE_OPS_RUNS_ON; ops jobs have no hosted fallback."
+  fi
+  if [ -z "${BOUCLE_OPS_RUNNER_IP:-}" ]; then
+    printf '%s\t%s\t%s\n' \
+      "BLOCKER" \
+      "BOUCLE_OPS_RUNNER_IP is unset" \
+      "Pass --ops-runner-ip <ip> or set BOUCLE_OPS_RUNNER_IP; authorized_keys from= needs it."
+  fi
+  return 0
+}
+
+# _ops_gitlab_default_branch — resolve the default branch from the project API.
+_ops_gitlab_default_branch() {
+  local project="${BOUCLE_PROJECT_ID:-}" host="${BOUCLE_FORGE_HOST:-gitlab.example.com}"
+  [ -n "$project" ] || return 1
+  glab api --hostname "$host" "/projects/$project" 2> /dev/null | jq -r '.default_branch // empty'
+}
+
+# _ops_github_api <path> [stderr-file] — read-only gh API call.
+_ops_github_api() {
+  local path="$1" err="${2:-/dev/null}" project="${BOUCLE_PROJECT_ID:-}"
+  [ -n "$project" ] || return 1
+  GH_TOKEN="${BOUCLE_TOKEN:-}" gh api "/repos/$project$path" 2> "$err"
+}
+
+# _ops_is_403 <stderr-file> — true when the API denied the feature.
+_ops_is_403() {
+  local err="${1:-}"
+  [ -n "$err" ] && grep -qE 'HTTP 403|403 Forbidden|Resource not accessible' "$err" 2> /dev/null
+}
+
+# _ops_github_login_is_valid <login> — GitHub login grammar: 1 to 39 letters,
+# digits and single hyphens, never starting or ending with a hyphen.
+_ops_github_login_is_valid() {
+  local login="${1:-}"
+  [ "${#login}" -ge 1 ] && [ "${#login}" -le 39 ] || return 1
+  case "$login" in
+    -* | *- | *--*) return 1 ;;
+  esac
+  printf '%s' "$login" | grep -qE '^[A-Za-z0-9-]+$'
+}
+
+# _ops_github_user_id <login> [stderr-file] — resolve a login to its numeric id
+# with GET /users/<login>; prints nothing when the login does not resolve.
+_ops_github_user_id() {
+  local login="${1:-}" err="${2:-/dev/null}" id
+  [ -n "$login" ] || return 0
+  id="$(GH_TOKEN="${BOUCLE_TOKEN:-}" gh api "/users/$login" 2> "$err" \
+    | jq -r '.id // empty' 2> /dev/null || true)"
+  case "$id" in
+    '' | *[!0-9]*) return 0 ;;
+  esac
+  printf '%s\n' "$id"
+}
+
+# _ops_github_authenticated_login — the identity behind the bot token, asked
+# of the forge; never inferred from a configured string.
+_ops_github_authenticated_login() {
+  GH_TOKEN="${BOUCLE_TOKEN:-}" gh api user --jq .login 2> /dev/null || true
+}
+
+# ops_audit_forge_findings — check protected tag, branch push level and
+# environment-scoped key. Silent when the forge cannot be read.
+ops_audit_forge_findings() {
+  ops_audit_is_ops || return 0
+  local project="${BOUCLE_PROJECT_ID:-}"
+  [ -n "$project" ] || return 0
+  local pattern
+  pattern="$(ops_release_tag_pattern 2> /dev/null || printf 'v*')"
+  if [ "${BOUCLE_FORGE:-gitlab}" = "github" ]; then
+    local err tmp rulesets id found=0 levels no_bypass=0 other_bypass=0
+    local actor="" actor_id="" var_out var_err auth_login
+    tmp="$(mktemp)" || return 0
+    if ! rulesets="$(_ops_github_api "/rulesets" "$tmp")"; then
+      if _ops_is_403 "$tmp"; then
+        printf '%s\t%s\t%s\n' \
+          "BLOCKER" \
+          "GitHub tag rulesets are unavailable on this plan" \
+          "Use GitHub Team, or make the repository public."
+      fi
+      rm -f "$tmp"
+      return 0
+    fi
+    rm -f "$tmp"
+
+    # The release actor is read from the repository variable, never from the
+    # environment of the audit: that variable is the value the workflow sees.
+    # A 404 is evidence that it is unset; any other read failure is a
+    # transport or permission problem, not evidence of a defect.
+    var_err="$(mktemp)" || return 0
+    if var_out="$(GH_TOKEN="${BOUCLE_TOKEN:-}" gh variable get BOUCLE_OPS_RELEASE_ACTOR --repo "$project" 2> "$var_err")"; then
+      actor="$(printf '%s' "$var_out" | tr -d '\r\n')"
+    elif ! grep -qiE 'HTTP 404|Not Found' "$var_err" 2> /dev/null; then
+      rm -f "$var_err"
+      return 0
+    fi
+    rm -f "$var_err"
+    if [ -z "$actor" ]; then
+      printf '%s\t%s\t%s\n' \
+        "BLOCKER" \
+        "BOUCLE_OPS_RELEASE_ACTOR is unset on this GitHub repository" \
+        "Pass --ops-release-actor <GitHub login>, the account allowed to create release tags: without a bypass actor nobody can create a release tag and ops-apply can never start."
+    elif ! _ops_github_login_is_valid "$actor"; then
+      printf '%s\t%s\t%s\n' \
+        "BLOCKER" \
+        "BOUCLE_OPS_RELEASE_ACTOR='$actor' is not a GitHub login" \
+        "Pass --ops-release-actor <login>: letters, digits and single hyphens, 1 to 39 characters, no leading or trailing hyphen."
+    else
+      actor_id="$(_ops_github_user_id "$actor" 2> /dev/null || true)"
+      if [ -z "$actor_id" ]; then
+        printf '%s\t%s\t%s\n' \
+          "BLOCKER" \
+          "BOUCLE_OPS_RELEASE_ACTOR='$actor' does not resolve to a GitHub user" \
+          "Pass --ops-release-actor <login> with the account allowed to create release tags; check the spelling with GET /users/$actor."
+      fi
+    fi
+
+    for id in $(printf '%s' "$rulesets" | jq -r '.[] | select(.target == "tag") | .id' 2> /dev/null); do
+      local one
+      one="$(_ops_github_api "/rulesets/$id" 2> /dev/null || true)"
+      [ -n "$one" ] || continue
+      if printf '%s' "$one" | jq -e --arg ref "refs/tags/$pattern" \
+        '.enforcement == "active"
+         and ((.conditions.ref_name.include // []) | index($ref) != null)
+         and ((.rules // []) | map(.type) | index("creation") != null)' > /dev/null 2>&1; then
+        levels=$(printf '%s' "$one" | jq -r '(.bypass_actors // []) | length' 2> /dev/null || echo 1)
+        if [ "${levels:-1}" = "0" ]; then
+          no_bypass=1
+        elif [ -z "$actor_id" ]; then
+          : # the unset/invalid actor above is the actionable blocker
+        elif printf '%s' "$one" | jq -e --argjson aid "$actor_id" \
+          '((.bypass_actors // []) | length == 1)
+           and (.bypass_actors[0].actor_id == $aid)
+           and (.bypass_actors[0].actor_type == "User")
+           and (.bypass_actors[0].bypass_mode == "always")' > /dev/null 2>&1; then
+          found=1
+        else
+          other_bypass=1
+        fi
+      fi
+    done
+    if [ "$no_bypass" -eq 1 ]; then
+      printf '%s\t%s\t%s\n' \
+        "BLOCKER" \
+        "release tags matching '$pattern' have a tag ruleset with no bypass actor: nobody can create a release tag" \
+        "Re-run bin/setup --profile ops --ops-release-actor '$actor' so the creation rule bypasses exactly that account."
+    fi
+    if [ "$other_bypass" -eq 1 ]; then
+      printf '%s\t%s\t%s\n' \
+        "BLOCKER" \
+        "release tags matching '$pattern' bypass to an identity other than the configured release actor '$actor'" \
+        "Re-run bin/setup --profile ops --ops-release-actor '$actor' to make exactly that account the only bypass actor."
+    fi
+    if [ -n "$actor_id" ] && [ "$found" -ne 1 ] && [ "$no_bypass" -eq 0 ] && [ "$other_bypass" -eq 0 ]; then
+      printf '%s\t%s\t%s\n' \
+        "BLOCKER" \
+        "release tags matching '$pattern' are not protected for release actor '$actor'" \
+        "Re-run bin/setup --profile ops --ops-release-actor '$actor' to create the tag ruleset with the creation rule and that User bypass actor."
+    fi
+
+    if [ -n "$actor_id" ]; then
+      auth_login="$(_ops_github_authenticated_login)"
+      if [ -n "$auth_login" ] && [ "$(printf '%s' "$auth_login" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$actor" | tr '[:upper:]' '[:lower:]')" ]; then
+        printf '%s\t%s\t%s\n' \
+          "ADVISORY" \
+          "BOUCLE_OPS_RELEASE_ACTOR '$actor' is also the loop's own account on this installation" \
+          "The tag rule does not hold the loop back: the loop can create release tags. On a single-account installation this is the design; otherwise name a dedicated releaser with --ops-release-actor."
+      fi
+    fi
+
+    local branch="${BOUCLE_DEFAULT_BRANCH:-}"
+    if [ -z "$branch" ]; then
+      branch="$(_ops_github_api "" 2> /dev/null | jq -r '.default_branch // "main"' 2> /dev/null || echo "main")"
+    fi
+    local protection
+    if ! protection="$(_ops_github_api "/branches/$branch/protection" 2> /dev/null)"; then
+      printf '%s\t%s\t%s\n' \
+        "BLOCKER" \
+        "default branch '$branch' allows Developer push" \
+        "Enable branch protection requiring a pull request review and forbidding direct pushes."
+    elif ! printf '%s' "$protection" | jq -e '.required_pull_request_reviews != null' > /dev/null 2>&1; then
+      printf '%s\t%s\t%s\n' \
+        "BLOCKER" \
+        "default branch '$branch' allows Developer push" \
+        "Enable branch protection requiring a pull request review and forbidding direct pushes."
+    fi
+
+    local env envs missing=""
+    envs="$(_ops_github_api "/environments" 2> /dev/null || true)"
+    if [ -n "$envs" ]; then
+      for env in ops-observe ops-apply-staging ops-apply-production; do
+        if ! printf '%s' "$envs" | jq -e --arg e "$env" '(.environments // []) | map(select(.name == $e)) | length > 0' > /dev/null 2>&1; then
+          missing="${missing:+$missing, }$env"
+        elif ! GH_TOKEN="${BOUCLE_TOKEN:-}" gh secret list --repo "$project" --env "$env" 2> /dev/null | awk '{print $1}' | grep -qx 'BOUCLE_OPS_SSH_KEY'; then
+          missing="${missing:+$missing, }$env"
+        fi
+      done
+      [ -z "$missing" ] || printf '%s\t%s\t%s\n' \
+        "BLOCKER" \
+        "BOUCLE_OPS_SSH_KEY is not scoped to every ops environment ($missing)" \
+        "Store it as an environment secret in ops-observe, ops-apply-staging and ops-apply-production."
+    fi
+    return 0
+  fi
+
+  # GitLab
+  local tags branch_json vars default_branch push_levels
+  tags="$(glab api --hostname "${BOUCLE_FORGE_HOST:-gitlab.example.com}" "/projects/$project/protected_tags?per_page=100" 2> /dev/null || true)"
+  if [ -n "$tags" ]; then
+    if ! printf '%s' "$tags" | jq -e --arg p "$pattern" \
+      '.[] | select(.name == $p) | (.create_access_levels // []) | length > 0
+       and all(.access_level >= 40)' > /dev/null 2>&1; then
+      printf '%s\t%s\t%s\n' \
+        "BLOCKER" \
+        "release tags matching '$pattern' are not protected against the bot" \
+        "Create a protected tag '$pattern' with create access Maintainer (40)."
+    fi
+  fi
+  default_branch="${BOUCLE_DEFAULT_BRANCH:-$(_ops_gitlab_default_branch 2> /dev/null || true)}"
+  [ -n "$default_branch" ] || default_branch="main"
+  branch_json="$(glab api --hostname "${BOUCLE_FORGE_HOST:-gitlab.example.com}" "/projects/$project/protected_branches/$default_branch" 2> /dev/null || true)"
+  if [ -z "$branch_json" ]; then
+    printf '%s\t%s\t%s\n' \
+      "BLOCKER" \
+      "default branch '$default_branch' allows Developer push" \
+      "Protect it with push access Maintainer (40) and merge access Developer (30)."
+  else
+    push_levels="$(printf '%s' "$branch_json" | jq -r '[.push_access_levels[]?.access_level] | min // 0' 2> /dev/null || echo 0)"
+    if [ "${push_levels:-0}" -lt 40 ]; then
+      printf '%s\t%s\t%s\n' \
+        "BLOCKER" \
+        "default branch '$default_branch' allows Developer push" \
+        "Protect it with push access Maintainer (40) and merge access Developer (30)."
+    fi
+  fi
+  vars="$(glab api --hostname "${BOUCLE_FORGE_HOST:-gitlab.example.com}" "/projects/$project/variables?per_page=100" 2> /dev/null || true)"
+  if [ -n "$vars" ]; then
+    local env missing=""
+    for env in ops-observe ops-apply-staging ops-apply-production; do
+      if ! printf '%s' "$vars" | jq -e --arg e "$env" \
+        '.[] | select(.key == "BOUCLE_OPS_SSH_KEY" and .environment_scope == $e)' > /dev/null 2>&1; then
+        missing="${missing:+$missing, }$env"
+      fi
+    done
+    if [ -z "$missing" ] && printf '%s' "$vars" | jq -e \
+      '.[] | select(.key == "BOUCLE_OPS_SSH_KEY" and (.environment_scope == "*" or .environment_scope == ""))' > /dev/null 2>&1; then
+      missing="an unscoped BOUCLE_OPS_SSH_KEY"
+    fi
+    [ -z "$missing" ] || printf '%s\t%s\t%s\n' \
+      "BLOCKER" \
+      "BOUCLE_OPS_SSH_KEY is not scoped to every ops environment ($missing)" \
+      "Store it as a masked variable scoped to ops-observe, ops-apply-staging and ops-apply-production only."
+  fi
+  return 0
+}
+
+# ops_preflight_reasons — the fail-closed gates of bin/setup --profile ops.
+# Prints one human-readable reason per line. Nothing is provisioned when the
+# list is non-empty. The gates are intentionally independent: two violations
+# MUST both be named. The release-actor gate is GitHub-only and skipped by a
+# dry run, which plans the run instead and lets the audit report the gap.
+ops_preflight_reasons() {
+  ops_audit_is_ops || return 0
+  local pattern
+  pattern="$(ops_release_tag_pattern 2> /dev/null || printf 'v*')"
+  if [ -z "${BOUCLE_OPS_RUNS_ON:-}" ]; then
+    printf '%s\n' "BOUCLE_OPS_RUNS_ON is unset — pass --ops-runner-tag <tag>; ops jobs never fall back to a hosted runner."
+  fi
+  case "${BOUCLE_AUTOMERGE_ENABLED:-false}" in
+    true | TRUE | 1 | yes | on)
+      printf '%s\n' "BOUCLE_AUTOMERGE_ENABLED=true — the ops profile refuses to auto-merge production changes; set it to false."
+      ;;
+  esac
+  if ! ops_release_pattern_is_safe "$pattern"; then
+    printf '%s\n' "BOUCLE_RELEASE_TAG_PATTERN='$pattern' would also match boucle/*/discarded-* — choose a pattern disjoint from the worker's force-pushed tags."
+  fi
+  if [ "${BOUCLE_FORGE:-gitlab}" = "github" ]; then
+    if [ "${DRY_RUN:-false}" != "true" ]; then
+      local actor="${BOUCLE_OPS_RELEASE_ACTOR:-}"
+      if [ -z "$actor" ]; then
+        printf '%s\n' "BOUCLE_OPS_RELEASE_ACTOR is unset — pass --ops-release-actor <GitHub login>, the only account allowed to create release tags. Without that User bypass actor nobody can create a release tag and ops-apply can never start. On a single-account installation name your own account; where the loop has its own account, name the person who releases, never the loop's account."
+      elif ! _ops_github_login_is_valid "$actor"; then
+        printf '%s\n' "BOUCLE_OPS_RELEASE_ACTOR='$actor' is not a GitHub login — pass --ops-release-actor <login>: letters, digits and single hyphens, 1 to 39 characters, no leading or trailing hyphen."
+      else
+        local actor_err actor_id
+        actor_err="$(mktemp 2> /dev/null || true)"
+        actor_id="$(_ops_github_user_id "$actor" "${actor_err:-/dev/null}")"
+        if [ -z "$actor_id" ]; then
+          printf '%s\n' "BOUCLE_OPS_RELEASE_ACTOR='$actor' does not resolve to a GitHub user — pass --ops-release-actor <login>, the only account allowed to create release tags (GET /users/$actor failed)."
+        fi
+        if [ -n "$actor_err" ]; then
+          rm -f "$actor_err"
+        fi
+      fi
+    fi
+    local err
+    err="$(mktemp)" || return 0
+    if ! _ops_github_api "/environments" "$err" > /dev/null; then
+      if _ops_is_403 "$err"; then
+        printf '%s\n' "GitHub environments are unavailable on this plan — use GitHub Team, or make the repository public."
+      fi
+    fi
+    if ! _ops_github_api "/rulesets" "$err" > /dev/null; then
+      if _ops_is_403 "$err"; then
+        printf '%s\n' "GitHub tag rulesets are unavailable on this plan — use GitHub Team, or make the repository public."
+      fi
+    fi
+    rm -f "$err"
+  fi
+  return 0
+}
+
+# ops_authorized_key_line <runner-ip> <type> <key> <comment>
+# Pure: the exact authorized_keys line required by the ops contract.
+ops_authorized_key_line() {
+  local ip="${1:?usage: ops_authorized_key_line <ip> <type> <key> <comment>}"
+  local type="${2:?}" key="${3:?}" comment="${4:-boucle}"
+  printf 'from="%s",no-agent-forwarding,no-port-forwarding,no-X11-forwarding %s %s %s\n' \
+    "$ip" "$type" "$key" "$comment"
+}
+
+# ops_sudoers_line <observe-user>
+# Pure: the ONE privileged command the observe identity may run.
+ops_sudoers_line() {
+  local user="${1:-boucle-observe}"
+  printf '%s ALL=(root) NOPASSWD: /usr/bin/docker ps --format {{json .}}\n' "$user"
+}
+
+# ops_inventory_template — the plain Ansible inventory written on a fresh ops
+# install when the operator did not provide one. No boucle-owned format.
+ops_inventory_template() {
+  cat << 'YAML'
+all:
+  children:
+    production:
+      hosts:
+        host1.example.org:
+          ansible_user: boucle-ops
+          ops_smoke: ["https://app.example.org/health", "systemctl is-active app"]
+    staging:
+      hosts: {}
+YAML
 }

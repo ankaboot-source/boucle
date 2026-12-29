@@ -19,14 +19,38 @@ PROJECT="${BOUCLE_PROJECT:-}"
 HOST="${BOUCLE_HOST:-}"
 BOT_ID="${BOUCLE_BOT_ID:-}"
 BOT_USERNAME="${BOUCLE_BOT_USERNAME:-up-bot}"
+# Whether the operator named the bot username (flag or env) rather than taking
+# the installer's 'up-bot' default: an operator value is always written, a
+# default only on a first install (#418).
+BOT_USERNAME_EXPLICIT=false
+if [ -n "${BOUCLE_BOT_USERNAME:-}" ]; then
+  BOT_USERNAME_EXPLICIT=true
+fi
 BOT_TOKEN="${BOUCLE_BOT_TOKEN:-}"
 MONO_USER="${BOUCLE_MONO_USER:-}"
+# Whether the operator chose mono-user (flag or env) rather than the
+# installer's auto-detection (no --bot-id): a choice is always written, a
+# detection only on a first install (#418).
+MONO_USER_EXPLICIT=false
+if [ -n "$MONO_USER" ]; then
+  MONO_USER_EXPLICIT=true
+fi
 CF_TOKEN="${BOUCLE_CF_TOKEN:-}"
 RUNNER_TAG="${BOUCLE_RUNNER_TAG:-}"
 ALLOWED_USERS="${BOUCLE_ALLOWED_USERS:-}"
 DOCTOR_CRON="${BOUCLE_DOCTOR_CRON:-*/10 * * * *}"
 LLM_MODE="${BOUCLE_LLM_MODE:-}"
 PROFILE="${BOUCLE_PROFILE:-}"
+OPS_RUNS_ON="${BOUCLE_OPS_RUNS_ON:-}"
+OPS_RELEASE_ACTOR="${BOUCLE_OPS_RELEASE_ACTOR:-}"
+OPS_RUNNER_IP="${BOUCLE_OPS_RUNNER_IP:-}"
+OPS_INVENTORY="${BOUCLE_OPS_INVENTORY:-ops/inventory.yml}"
+OPS_HOSTS="${BOUCLE_OPS_HOSTS:-}"
+OPS_ACCEPT_FINGERPRINTS="${BOUCLE_OPS_ACCEPT_FINGERPRINTS:-false}"
+OPS_OBSERVE_KEY_PATH="${BOUCLE_OPS_OBSERVE_KEY_PATH:-}"
+OPS_APPLY_KEY_PATH="${BOUCLE_OPS_APPLY_KEY_PATH:-}"
+OPS_DETECT_EGRESS=false
+VERIFY_MODE=false
 DRY_RUN=false
 NON_INTERACTIVE=false
 
@@ -81,6 +105,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --bot-username)
       BOT_USERNAME="$2"
+      BOT_USERNAME_EXPLICIT=true
       shift 2
       ;;
     --bot-token)
@@ -89,6 +114,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --mono-user)
       MONO_USER=true
+      MONO_USER_EXPLICIT=true
       shift
       ;;
     --cf-token)
@@ -121,13 +147,55 @@ while [[ $# -gt 0 ]]; do
     --profile)
       PROFILE="$2"
       case "$PROFILE" in
-        site | infra | auto) ;;
+        site | infra | auto | ops) ;;
         *)
+          # Keep the historical wording: test/setup-infra-profile.bats pins it
+          # as a substring, and the message stays true for the original trio.
           echo "Error: --profile must be 'site', 'infra' or 'auto' (got: $PROFILE)" >&2
           exit 1
           ;;
       esac
       shift 2
+      ;;
+    --ops-runner-tag)
+      OPS_RUNS_ON="$2"
+      shift 2
+      ;;
+    --ops-release-actor)
+      OPS_RELEASE_ACTOR="$2"
+      shift 2
+      ;;
+    --ops-runner-ip)
+      OPS_RUNNER_IP="$2"
+      shift 2
+      ;;
+    --ops-inventory)
+      OPS_INVENTORY="$2"
+      shift 2
+      ;;
+    --ops-hosts)
+      OPS_HOSTS="$2"
+      shift 2
+      ;;
+    --ops-accept-fingerprints)
+      OPS_ACCEPT_FINGERPRINTS=true
+      shift
+      ;;
+    --ops-observe-key-path)
+      OPS_OBSERVE_KEY_PATH="$2"
+      shift 2
+      ;;
+    --ops-apply-key-path)
+      OPS_APPLY_KEY_PATH="$2"
+      shift 2
+      ;;
+    --ops-detect-egress)
+      OPS_DETECT_EGRESS=true
+      shift
+      ;;
+    --verify)
+      VERIFY_MODE=true
+      shift
       ;;
     --dry-run)
       DRY_RUN=true
@@ -195,7 +263,26 @@ while [[ $# -gt 0 ]]; do
       echo "                           confirmation. Interactive installs are prompted;"
       echo "                           non-interactive defaults to 'site' (unchanged"
       echo "                           behaviour)."
+      echo "                           'ops' is the fail-closed fleet profile: the infra"
+      echo "                           preset plus protected release tags, Maintainer-only"
+      echo "                           branch push, three env-scoped ops environments and"
+      echo "                           pinned host keys (#203)."
       echo "                           Env fallback: BOUCLE_PROFILE."
+      echo "  --ops-runner-tag <tag>   Dedicated runner label for the credential-holding"
+      echo "                           ops jobs (BOUCLE_OPS_RUNS_ON). Required by --profile ops."
+      echo "  --ops-release-actor <login>  GitHub login of the only account allowed to create"
+      echo "                           release tags (BOUCLE_OPS_RELEASE_ACTOR). Required by"
+      echo "                           --profile ops on GitHub; ignored on GitLab."
+      echo "  --ops-runner-ip <ip>     Stable egress IP of that runner (BOUCLE_OPS_RUNNER_IP);"
+      echo "                           written into the authorized_keys from= restriction."
+      echo "  --ops-inventory <path>   Plain Ansible inventory (default: ops/inventory.yml)."
+      echo "  --ops-hosts <a,b,c>      Explicit host list for ssh-keyscan; wins over the inventory."
+      echo "  --ops-accept-fingerprints Accept the scanned host keys without prompting."
+      echo "  --ops-observe-key-path <path>  Reuse an existing observe private key."
+      echo "  --ops-apply-key-path <path>    Reuse an existing apply private key."
+      echo "  --ops-detect-egress      Print the egress IP an IP-echo endpoint sees, then exit."
+      echo "  --verify                 Re-check the ops invariants and prove release-tag"
+      echo "                           protection with a throwaway tag pushed as the bot."
       echo "  --dry-run                 Print what would be done, don't execute"
       echo "  --non-interactive        No prompts: read config from BOUCLE_* env vars only."
       echo "                           If BOUCLE_LLM_API_KEY is unset, it is skipped and must be"
@@ -208,6 +295,10 @@ while [[ $# -gt 0 ]]; do
       echo "               BOUCLE_BOT_TOKEN BOUCLE_CF_TOKEN BOUCLE_RUNNER_TAG BOUCLE_ALLOWED_USERS"
       echo "               BOUCLE_LLM_MODE BOUCLE_LLM_API_KEY BOUCLE_LLM_BASE_URL BOUCLE_E2E_COMMAND"
       echo "               BOUCLE_PROFILE BOUCLE_UPDATE_DISABLE BOUCLE_DOCTOR_CRON"
+      echo "               BOUCLE_OPS_RUNS_ON BOUCLE_OPS_RELEASE_ACTOR BOUCLE_OPS_RUNNER_IP"
+      echo "               BOUCLE_OPS_INVENTORY BOUCLE_OPS_HOSTS BOUCLE_OPS_ACCEPT_FINGERPRINTS"
+      echo "               BOUCLE_OPS_OBSERVE_KEY_PATH BOUCLE_OPS_APPLY_KEY_PATH"
+      echo "               BOUCLE_RELEASE_TAG_PATTERN BOUCLE_OPS_EGRESS_URL"
       exit 0
       ;;
     *)
@@ -223,6 +314,34 @@ done
 # accepted for explicitness but is no longer required when args are present.
 if [ "$CLI_ARGS_PASSED" -gt 0 ]; then
   NON_INTERACTIVE=true
+fi
+
+# --ops-detect-egress is a pure helper: print what an IP-echo endpoint sees,
+# set nothing, provision nothing. The operator pastes the value into
+# --ops-runner-ip after confirming the runner actually egresses through it.
+# The engine names no third-party endpoint of its own (the engine carries no
+# consumer-side or vendor infrastructure: test/no-consumer-traces.bats): the
+# operator supplies the endpoint in BOUCLE_OPS_EGRESS_URL, an HTTPS URL of a
+# service they chose. Run it ON the dedicated ops runner — only there does the
+# detected address say what `from=` must allow.
+if [ "$OPS_DETECT_EGRESS" = "true" ]; then
+  egress_url="${BOUCLE_OPS_EGRESS_URL:-}"
+  case "$egress_url" in
+    https://*) ;;
+    *)
+      echo "Error: --ops-detect-egress needs the IP-echo endpoint to ask: set BOUCLE_OPS_EGRESS_URL to an HTTPS URL you trust (the engine picks no third party for you)." >&2
+      echo "Hint: any plain-text HTTPS IP-echo service works, for example one you host yourself." >&2
+      exit 1
+      ;;
+  esac
+  detected_ip="$(curl -fsS --max-time 10 "$egress_url" 2> /dev/null || true)"
+  detected_ip="${detected_ip//[[:space:]]/}"
+  if ! [[ "$detected_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "Error: $egress_url did not return an IPv4 address" >&2
+    exit 1
+  fi
+  echo "$detected_ip"
+  exit 0
 fi
 
 # ── Mono-user auto-detection ──────────────────────────────────────────
@@ -394,6 +513,15 @@ else
   exit 1
 fi
 
+# Shared engine helpers for the ops profile (#203). Both files are
+# function-only: sourcing them performs no work. They are engine-owned and
+# never edited by a consumer.
+SETUP_ENGINE_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=/dev/null
+. "$SETUP_ENGINE_ROOT/lib/boucle-ci/ops-common.sh" 2> /dev/null || true
+# shellcheck source=/dev/null
+. "$SETUP_ENGINE_ROOT/lib/boucle-ci/doctor.sh" 2> /dev/null || true
+
 # ── Helpers ───────────────────────────────────────────────────────────
 PASS=0
 FAIL=0
@@ -456,15 +584,141 @@ export BOUCLE_PROJECT_ID="$PROJECT_ID"
 # Export BOUCLE_TOKEN so the forge helpers (_gh_api, _gl_api) can authenticate.
 # The --bot-token arg seeds BOT_TOKEN; the forge helpers read BOUCLE_TOKEN.
 export BOUCLE_TOKEN="$BOT_TOKEN"
+export BOUCLE_FORGE="$FORGE"
+export BOUCLE_FORGE_HOST="$HOST"
+
+# redact_secrets STRING — print STRING with the value of every secret this
+# script holds replaced by a placeholder that names the secret.
+#
+# run() echoes the command string in dry-run mode, and the command strings
+# carry their credentials inline (`GH_TOKEN="$BOT_TOKEN" gh …`, `echo "$CF_TOKEN"
+# | gh secret set …`). A dry-run log is kept, pasted and scraped like any other
+# log, so the echo must never carry a credential: it names the secret instead.
+# A secret variable newly embedded in a command string MUST be added here.
+redact_secrets() {
+  local out="$1" name value
+  for name in BOT_TOKEN NEW_TOKEN CF_TOKEN LLM_API_KEY BOUCLE_LLM_API_KEY BOUCLE_FALLBACK_API_KEY; do
+    value="${!name:-}"
+    [ -n "$value" ] || continue
+    out="${out//"$value"/<${name}>}"
+  done
+  printf '%s\n' "$out"
+}
 
 # Dry-run wrapper
 run() {
   if [ "$DRY_RUN" = "true" ]; then
-    echo "  [dry-run] $*"
+    echo "  [dry-run] $(redact_secrets "$*")"
   else
     # shellcheck disable=SC2294 # intentional: re-exec the caller's command string
     eval "$@"
   fi
+}
+
+# ops_verify_invariants — print the same BLOCKER lines the doctor audit uses.
+# Returns 1 when any blocker is present. Forge findings stay silent when the
+# forge is not reachable, so --verify does not invent a defect.
+ops_verify_invariants() {
+  local blockers=0 severity title remedy
+  while IFS=$'\t' read -r severity title remedy; do
+    [ -n "${title:-}" ] || continue
+    case "$severity" in
+      BLOCKER)
+        echo "  ✗ BLOCKER  $title" >&2
+        echo "             → $remedy" >&2
+        blockers=$((blockers + 1))
+        ;;
+      ADVISORY)
+        echo "  · ADVISORY $title"
+        echo "             → $remedy"
+        ;;
+    esac
+    # The forge-side tag check is proven by the real push below, not by a
+    # read-only API probe that can be stale. Only the environment-derived
+    # invariants are blocking here.
+  done < <(ops_audit_env_findings)
+  [ "$blockers" -eq 0 ]
+}
+
+# ops_verify_tag_protection — prove the release-tag guard with the bot token:
+# push a throwaway tag matching the pattern. A rejection by the forge is the
+# pass; any other failure is a FAIL. If the tag slips through, delete it at
+# once and fail: a pass-through forge has no protection.
+#
+# On GitHub the probe MUST NOT push when the bot token belongs to the
+# configured release actor: the ruleset is designed to let that identity
+# through, so a push would prove nothing and would start ops-apply. The
+# identity is asked of the forge (GET /user), never inferred from a string.
+ops_verify_tag_protection() {
+  local pattern tag tmpdir askpass out rc url actor auth_login
+  if [ "$FORGE" = "github" ]; then
+    actor="${BOUCLE_OPS_RELEASE_ACTOR:-}"
+    if [ -z "$actor" ]; then
+      echo "Error: --verify on GitHub needs the release actor: pass --ops-release-actor <GitHub login> (BOUCLE_OPS_RELEASE_ACTOR), the account allowed to create release tags." >&2
+      return 1
+    fi
+    auth_login="$(GH_TOKEN="${BOT_TOKEN:-}" gh api user --jq .login 2> /dev/null || true)"
+    if [ -z "$auth_login" ]; then
+      echo "Error: --verify could not resolve the bot token's GitHub identity (GET /user); refusing to push a tag it cannot attribute." >&2
+      return 1
+    fi
+    if [ "$(printf '%s' "$auth_login" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$actor" | tr '[:upper:]' '[:lower:]')" ]; then
+      echo "  · release tags may be created by $actor, which is also the loop's own account here: the refusal probe cannot prove anything and pushed nothing."
+      return 0
+    fi
+  fi
+  pattern="$(ops_release_tag_pattern)"
+  tag="$(printf '%s' "$pattern" | sed "s/\*/verify-$$/")"
+  [ "$tag" != "$pattern" ] || tag="${pattern}-verify-$$"
+  if ! ops_is_release_tag "$tag"; then
+    echo "Error: --verify could not build a tag matching '$pattern'" >&2
+    return 1
+  fi
+  tmpdir="$(mktemp -d)" || return 1
+  askpass="$tmpdir/askpass"
+  out="$tmpdir/push.err"
+  {
+    # shellcheck disable=SC2016 # the askpass script is expanded by sh, not now
+    printf '#!/bin/sh\n'
+    # shellcheck disable=SC2016 # the askpass script is expanded by sh, not now
+    printf 'case "$1" in\n'
+    printf '  *Username*) printf "%%s\\n" "x-access-token" ;;\n'
+    printf '  *) printf "%%s\\n" "%s" ;;\n' "${BOT_TOKEN:-}"
+    # shellcheck disable=SC2016 # the askpass script is expanded by sh, not now
+    printf 'esac\n'
+  } > "$askpass"
+  chmod 700 "$askpass"
+  if [ "$FORGE" = "github" ]; then
+    url="https://github.com/$PROJECT.git"
+  else
+    url="https://$HOST/$PROJECT.git"
+  fi
+  git tag -d "$tag" > /dev/null 2>&1 || true
+  if ! git tag "$tag" > /dev/null 2>&1; then
+    echo "  ✗ could not create the local verification tag '$tag'" >&2
+    rm -rf "$tmpdir"
+    return 1
+  fi
+  rc=0
+  GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git push "$url" "refs/tags/$tag" > "$out" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git push "$url" ":refs/tags/$tag" > /dev/null 2>&1 || true
+    git tag -d "$tag" > /dev/null 2>&1 || true
+    echo "  ✗ FAIL: the bot pushed tag '$tag' — release tags are NOT protected" >&2
+    rm -rf "$tmpdir"
+    return 1
+  fi
+  if grep -qiE 'protected|not allowed|GH013|pre-receive|hook declined|forbidden|cannot create|permission denied' "$out"; then
+    echo "  ✓ the forge rejected the bot's tag '$tag' (protected)"
+    git tag -d "$tag" > /dev/null 2>&1 || true
+    rm -rf "$tmpdir"
+    return 0
+  fi
+  echo "  ✗ FAIL: the tag push failed for another reason (not protection)" >&2
+  tail -20 "$out" | sed 's/^/    /' >&2 || true
+  git tag -d "$tag" > /dev/null 2>&1 || true
+  rm -rf "$tmpdir"
+  return 1
 }
 
 # ensure_doctor_schedule [cron] — GitLab only (#373).
@@ -522,6 +776,134 @@ detect_iana_tz() {
   echo "${tz:-UTC}"
 }
 
+# ── Repository variables: presets, operator values, derived defaults (#418) ──
+# Every repository-variable write belongs to exactly one class:
+#
+#   1. PROFILE PRESET — the preset of the profile the operator chose
+#      (BOUCLE_PROFILE, BOUCLE_DEPLOY_MODE, the BOUCLE_OPS_* set, ...). ALWAYS
+#      written: the profile is the operator's explicit choice.
+#   2. OPERATOR-PROVIDED VALUE — a value given in this run through a flag or a
+#      BOUCLE_* environment variable (a token, a key path, a URL, a model, an
+#      explicit e2e command, ...). ALWAYS written: the operator just said it.
+#   3. DERIVED DEFAULT — the installer's own default, or a value detected on the
+#      machine running it (timezone, fallback models, runner, ...). Written ONLY
+#      when the variable does not exist yet: a re-run MUST keep the value the
+#      consumer configured, and MUST print one line saying so. Overwriting it
+#      silently replaced values consumers had configured for months.
+#
+#   setup_var_set <key> <value>              classes 1 and 2 — always writes.
+#   setup_var_derived <key> <value>          class 3 — writes only when absent,
+#                                            else prints the kept line.
+#   setup_var_env_or_default <key> <provided> <default>
+#                                            class 2 when <provided> is
+#                                            non-empty, class 3 otherwise. A
+#                                            call site passes "${BOUCLE_X:-}":
+#                                            comparing the value with the
+#                                            default would tie the class to the
+#                                            default's spelling.
+#
+# The existence test reads a name list fetched ONCE per run
+# (setup_var_names_load). A failed listing is fatal (setup_var_names_fail): the
+# installer MUST NOT guess between "replace a configured value" and "skip a
+# first-install default".
+SETUP_VAR_NAMES=""
+SETUP_VAR_NAMES_READY=false
+
+# setup_var_names_fail — a failed variable listing stops the run, before any
+# variable is written.
+setup_var_names_fail() {
+  {
+    echo "Error: could not list the repository's CI variables ($FORGE: $PROJECT_ID)."
+    echo "  bin/setup writes a derived default only when the variable does not"
+    echo "  exist yet, so it must know which variables already exist before it"
+    echo "  writes any. Refusing to guess between replacing a configured value and"
+    echo "  skipping a first-install default. Check the token's access to CI"
+    echo "  variables and the forge's reachability, then re-run."
+  } >&2
+  exit 1
+}
+
+# setup_var_names_load — fetch every repository-variable name, once per run.
+setup_var_names_load() {
+  if [ "$SETUP_VAR_NAMES_READY" = "true" ]; then
+    return 0
+  fi
+  local listing
+  if [ "$FORGE" = "gitlab" ]; then
+    # --paginate: the variables endpoint pages at 20 by default, and a
+    # truncated list would re-write a default over a configured value past the
+    # cut. jq reads one array per page.
+    listing=$(glab api --hostname "$HOST" --paginate \
+      "/projects/$PROJECT_ID/variables?per_page=100" 2> /dev/null) \
+      || setup_var_names_fail
+    SETUP_VAR_NAMES=$(printf '%s' "$listing" | jq -r '.[].key' 2> /dev/null) \
+      || setup_var_names_fail
+  else
+    listing=$(GH_TOKEN="${BOT_TOKEN:-}" gh variable list --repo "$PROJECT_ID" \
+      --json name --jq '.[].name' 2> /dev/null) \
+      || setup_var_names_fail
+    SETUP_VAR_NAMES="$listing"
+  fi
+  SETUP_VAR_NAMES_READY=true
+}
+
+# setup_var_exists <key> — 0 when the repository already carries KEY.
+setup_var_exists() {
+  setup_var_names_load
+  printf '%s\n' "$SETUP_VAR_NAMES" | grep -qx -- "$1"
+}
+
+# setup_var_report <key> <value> — the single pass line for a written variable.
+setup_var_report() {
+  if [ -z "$2" ]; then
+    log_pass "$1 set (empty)"
+  elif [ "$FORGE" = "gitlab" ]; then
+    log_pass "$1 set ($2)"
+  else
+    log_pass "$1 set to $2 (vars)"
+  fi
+}
+
+# setup_var_set <key> <value> — write a repository variable, always (classes 1
+# and 2). Upsert: GitLab needs POST to create and PUT to replace, while
+# `gh variable set` already replaces.
+setup_var_set() {
+  local key="$1" value="$2"
+  if [ "$FORGE" = "gitlab" ]; then
+    if setup_var_exists "$key"; then
+      run "glab api --hostname $HOST -X PUT /projects/$PROJECT_ID/variables/$key -f value='$value' >/dev/null"
+    else
+      run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/variables -f key=$key -f value='$value' -f masked=false -f protected=false >/dev/null"
+    fi
+  else
+    run "GH_TOKEN=\"$BOT_TOKEN\" gh variable set $key --repo \"$PROJECT_ID\" --body \"$value\" 2>/dev/null"
+  fi
+}
+
+# setup_var_derived <key> <value> — write a DERIVED DEFAULT (class 3) only when
+# the variable is absent; an existing value belongs to the consumer, so it is
+# kept and the run says so.
+setup_var_derived() {
+  local key="$1" value="$2"
+  if setup_var_exists "$key"; then
+    echo "  = $key kept (existing value)"
+    return 0
+  fi
+  setup_var_set "$key" "$value"
+  setup_var_report "$key" "$value"
+}
+
+# setup_var_env_or_default <key> <provided> <default> — classes 2 and 3.
+setup_var_env_or_default() {
+  local key="$1" provided="$2" default="$3"
+  if [ -n "$provided" ]; then
+    setup_var_set "$key" "$provided"
+    setup_var_report "$key" "$provided"
+  else
+    setup_var_derived "$key" "$default"
+  fi
+}
+
 # configure_webhook <hook_id> <url> — GitLab only
 configure_webhook() {
   local hook_id="$1"
@@ -556,8 +938,15 @@ print_webhook_recommendations() {
 # test/setup-infra-profile.bats can extract it with awk and assert the YAML.
 render_root_shim() {
   local engine_include="$1" host="$2" profile="$3" tags_block="$4" e2e_cmd="$5" update_disable="$6"
+  local ops_runs_on="${7:-${BOUCLE_OPS_RUNS_ON:-}}"
+  local ops_runner_ip="${8:-${BOUCLE_OPS_RUNNER_IP:-}}"
+  local ops_inventory="${9:-${BOUCLE_OPS_INVENTORY:-ops/inventory.yml}}"
+  local ops_known_hosts="${10:-${BOUCLE_OPS_KNOWN_HOSTS:-ops/known_hosts}}"
+  local ops_observe_user="${11:-${BOUCLE_OPS_OBSERVE_USER:-boucle-observe}}"
+  local ops_apply_user="${12:-${BOUCLE_OPS_APPLY_USER:-boucle-ops}}"
+  local release_pattern="${13:-${BOUCLE_RELEASE_TAG_PATTERN:-v*}}"
   local e2e_yaml="${e2e_cmd//\'/\'\'}"
-  if [ "$profile" = "infra" ]; then
+  if [ "$profile" = "infra" ] || [ "$profile" = "ops" ]; then
     cat << 'HDR'
 # boucle engine shim — non-site/infra profile (generated by bin/setup — safe to re-run).
 # Includes the boucle engine pipeline from the .boucle/ submodule.
@@ -599,12 +988,23 @@ HDR
   [ -n "$tags_block" ] && printf '%s' "$tags_block"
   printf 'variables:\n  BOUCLE_FORGE_HOST: "%s"\n' "$host"
   printf '  BOUCLE_PROFILE: "%s"\n' "$profile"
-  if [ "$profile" = "infra" ]; then
+  if [ "$profile" = "infra" ] || [ "$profile" = "ops" ]; then
     printf '  BOUCLE_DEPLOY_MODE: "external"\n'
     printf '  BOUCLE_REVIEW_MODE: "diff"\n'
     printf "  BOUCLE_E2E_COMMAND: '%s'\n" "$e2e_yaml"
     printf '  BOUCLE_BUILD_CMD: "true"\n'
     printf '  BOUCLE_UPDATE_DISABLE: "%s"\n' "$update_disable"
+  fi
+  if [ "$profile" = "ops" ]; then
+    printf '  BOUCLE_AUTOMERGE_ENABLED: "false"\n'
+    printf '  BOUCLE_OPS_RUNS_ON: "%s"\n' "$ops_runs_on"
+    printf '  BOUCLE_OPS_RUNNER_IP: "%s"\n' "$ops_runner_ip"
+    printf '  BOUCLE_OPS_INVENTORY: "%s"\n' "$ops_inventory"
+    printf '  BOUCLE_OPS_KNOWN_HOSTS: "%s"\n' "$ops_known_hosts"
+    printf '  BOUCLE_OPS_OBSERVE_USER: "%s"\n' "$ops_observe_user"
+    printf '  BOUCLE_OPS_APPLY_USER: "%s"\n' "$ops_apply_user"
+    printf '  BOUCLE_RELEASE_TAG_PATTERN: "%s"\n' "$release_pattern"
+    printf '  BOUCLE_DEPLOY_TRIGGER: "release"\n'
   fi
 }
 
@@ -622,7 +1022,7 @@ HDR
 PROFILE_ACTIVE=""
 if [ -n "$PROFILE" ]; then
   case "$PROFILE" in
-    site | infra | auto) PROFILE_ACTIVE="$PROFILE" ;;
+    site | infra | auto | ops) PROFILE_ACTIVE="$PROFILE" ;;
     *)
       echo "Error: BOUCLE_PROFILE must be 'site', 'infra' or 'auto' (got: $PROFILE)" >&2
       exit 1
@@ -634,10 +1034,12 @@ else
   echo "  What kind of repository is this?"
   echo "    site  — a static website boucle builds and deploys (default)"
   echo "    infra — a non-site repo (Ansible/Terraform/Docker/CLI): review only"
+  echo "    ops   — a fleet over SSH: infra plus protected tags and scoped keys"
   echo "    auto  — detect at the first triaged issue (proposed, then confirmed)"
-  read -r -p "  Profile [site/infra/auto] (site): " _profile_ans || true
+  read -r -p "  Profile [site/infra/ops/auto] (site): " _profile_ans || true
   case "$_profile_ans" in
     infra | i | I) PROFILE_ACTIVE="infra" ;;
+    ops | o | O) PROFILE_ACTIVE="ops" ;;
     auto | a | A) PROFILE_ACTIVE="auto" ;;
     *) PROFILE_ACTIVE="site" ;;
   esac
@@ -650,12 +1052,33 @@ echo "  Active profile: $PROFILE_ACTIVE"
 # the recommended doctor-schedule cadence (default */10, the current cadence) —
 # printed for the operator to create the GitLab schedule with.
 E2E_CMD="${BOUCLE_E2E_COMMAND:-}"
+# Whether the operator gave the e2e command in this run (environment/flag or a
+# typed interactive answer). Every other source — the ops preset default, the
+# documented `true`, an accepted prompt — is a class-3 derived default (#418):
+# the ops preset writes it only when the variable is absent, so a re-run MUST
+# NOT replace the consumer's own command with the installer's default. Captured
+# here because the ops block below exports BOUCLE_E2E_COMMAND for the preflight.
+E2E_CMD_PROVIDED="$E2E_CMD"
 UPDATE_DISABLE="${BOUCLE_UPDATE_DISABLE:-}"
-if [ "$PROFILE_ACTIVE" = "infra" ]; then
+if [ "$PROFILE_ACTIVE" = "infra" ] || [ "$PROFILE_ACTIVE" = "ops" ]; then
+  if [ "$PROFILE_ACTIVE" = "ops" ]; then
+    E2E_CMD="${E2E_CMD:-bash bin/boucle-ci ops-observe --e2e}"
+    # The ops profile is fail-closed: self-update is always off, automerge is
+    # always off, and the runner has no hosted fallback. Keep the REQUESTED
+    # automerge value for the gate below; an operator who asks for true must
+    # be refused, not silently overridden.
+    OPS_AUTOMERGE_REQUESTED="${BOUCLE_AUTOMERGE_ENABLED:-false}"
+    UPDATE_DISABLE="true"
+  fi
   if [ -z "$E2E_CMD" ]; then
     if [ "$NON_INTERACTIVE" = "false" ]; then
       read -r -p "  e2e verify command (command-mode, no live URL needed) [true]: " _e2e_ans || true
-      E2E_CMD="${_e2e_ans:-true}"
+      if [ -n "${_e2e_ans:-}" ]; then
+        E2E_CMD="$_e2e_ans"
+        E2E_CMD_PROVIDED="$E2E_CMD"
+      else
+        E2E_CMD="true"
+      fi
     else
       E2E_CMD="true"
     fi
@@ -673,6 +1096,61 @@ if [ "$PROFILE_ACTIVE" = "infra" ]; then
   fi
   echo "  Infra preset: BOUCLE_DEPLOY_MODE=external BOUCLE_REVIEW_MODE=diff BOUCLE_E2E_COMMAND=$E2E_CMD BOUCLE_BUILD_CMD=true BOUCLE_UPDATE_DISABLE=$UPDATE_DISABLE"
   echo "  Doctor schedule cron (BOUCLE_DOCTOR_CRON): ${BOUCLE_DOCTOR_CRON:-*/10 * * * *}"
+fi
+
+# Ops profile (#203): normalize the contract names, then run every fail-closed
+# gate BEFORE any file or forge write. A refusal leaves an existing install
+# exactly as it was — no partial cleanup, no degraded fallback.
+if [ "$PROFILE_ACTIVE" = "ops" ]; then
+  export BOUCLE_PROFILE=ops
+  export BOUCLE_UPDATE_DISABLE="$UPDATE_DISABLE"
+  export BOUCLE_OPS_RUNS_ON="$OPS_RUNS_ON"
+  export BOUCLE_OPS_RELEASE_ACTOR="$OPS_RELEASE_ACTOR"
+  export BOUCLE_OPS_RUNNER_IP="$OPS_RUNNER_IP"
+  export BOUCLE_OPS_INVENTORY="$OPS_INVENTORY"
+  export BOUCLE_OPS_OBSERVE_USER="${BOUCLE_OPS_OBSERVE_USER:-boucle-observe}"
+  export BOUCLE_OPS_APPLY_USER="${BOUCLE_OPS_APPLY_USER:-boucle-ops}"
+  export BOUCLE_RELEASE_TAG_PATTERN="${BOUCLE_RELEASE_TAG_PATTERN:-v*}"
+  export BOUCLE_DEPLOY_TRIGGER=release
+  export BOUCLE_E2E_COMMAND="$E2E_CMD"
+  export BOUCLE_OPS_KNOWN_HOSTS="${BOUCLE_OPS_KNOWN_HOSTS:-ops/known_hosts}"
+  export BOUCLE_AUTOMERGE_ENABLED="$OPS_AUTOMERGE_REQUESTED"
+
+  OPS_REFUSALS="$(ops_preflight_reasons || true)"
+  if [ -n "$OPS_REFUSALS" ]; then
+    echo "" >&2
+    echo "Error: --profile ops refused before provisioning. Nothing was changed." >&2
+    while IFS= read -r _reason; do
+      [ -n "$_reason" ] && echo "  ✗ $_reason" >&2
+    done <<< "$OPS_REFUSALS"
+    exit 1
+  fi
+  export BOUCLE_AUTOMERGE_ENABLED=false
+fi
+
+if [ "$VERIFY_MODE" = "true" ]; then
+  if [ "$PROFILE_ACTIVE" != "ops" ]; then
+    echo "Error: --verify is the ops integration check; pass --profile ops (or set BOUCLE_PROFILE=ops)." >&2
+    exit 1
+  fi
+  if [ "$DRY_RUN" = "true" ]; then
+    echo "Error: --verify pushes a real throwaway tag; it cannot run with --dry-run." >&2
+    exit 1
+  fi
+  echo "boucle setup --verify — ops forge protection"
+  ops_verify_invariants || {
+    echo "The ops invariants are not satisfied; --verify cannot prove tag protection." >&2
+    exit 1
+  }
+  ops_verify_tag_protection
+  VERIFY_RC=$?
+  echo ""
+  if [ "$VERIFY_RC" -eq 0 ]; then
+    echo "Ops verification passed."
+  else
+    echo "Ops verification FAILED." >&2
+  fi
+  exit "$VERIFY_RC"
 fi
 
 # ── 0. Root CI shim ───────────────────────────────────────────────────
@@ -707,7 +1185,10 @@ if [ "$FORGE" = "gitlab" ]; then
   fi
   # The shim is rendered by render_root_shim (pure) so the profile decides
   # whether the non-site preset + inherit: default: false contract is emitted.
-  SHIM_CONTENT="$(render_root_shim "$ENGINE_INCLUDE" "$HOST" "$PROFILE_ACTIVE" "$TAGS_BLOCK" "$E2E_CMD" "$UPDATE_DISABLE")"
+  SHIM_CONTENT="$(render_root_shim "$ENGINE_INCLUDE" "$HOST" "$PROFILE_ACTIVE" "$TAGS_BLOCK" "$E2E_CMD" "$UPDATE_DISABLE" \
+    "$OPS_RUNS_ON" "$OPS_RUNNER_IP" "$OPS_INVENTORY" "${BOUCLE_OPS_KNOWN_HOSTS:-ops/known_hosts}" \
+    "${BOUCLE_OPS_OBSERVE_USER:-boucle-observe}" "${BOUCLE_OPS_APPLY_USER:-boucle-ops}" \
+    "${BOUCLE_RELEASE_TAG_PATTERN:-v*}")"
   if [ -f "$GITLAB_CI" ]; then
     if grep -q "boucle engine" "$GITLAB_CI"; then
       log_skip "root $GITLAB_CI already references the boucle engine"
@@ -993,7 +1474,13 @@ llm_ci_var_post() {
     return 0
   fi
   if [ "$FORGE" = "gitlab" ]; then
-    glab api --hostname "$HOST" -X POST "/projects/$PROJECT_ID/variables" -f key="$key" -f value="$value" -f masked="$masked" -f protected=true > /dev/null 2>&1 || true
+    # Upsert: POST creates, PUT replaces. A class-2 value (#418) is written on
+    # every run; call sites keep provider keys behind llm_ci_var_exists.
+    if setup_var_exists "$key"; then
+      glab api --hostname "$HOST" -X PUT "/projects/$PROJECT_ID/variables/$key" -f value="$value" -f masked="$masked" -f protected=true > /dev/null 2>&1 || true
+    else
+      glab api --hostname "$HOST" -X POST "/projects/$PROJECT_ID/variables" -f key="$key" -f value="$value" -f masked="$masked" -f protected=true > /dev/null 2>&1 || true
+    fi
   elif [ "$masked" = "true" ]; then
     echo "$value" | GH_TOKEN="$BOT_TOKEN" gh secret set "$key" --repo "$PROJECT_ID" 2> /dev/null || true
   else
@@ -1071,12 +1558,16 @@ if [ "$LLM_MODE_ACTIVE" = "freeride" ]; then
   while IFS='|' read -r _fr_name _fr_url _fr_key _fr_code _fr_reason _fr_think; do
     [ -n "$_fr_name" ] || continue
     # cloudflare needs its account id (non-masked) to resolve its base_url.
+    # An operator value is class 2 (#418) and written on every run.
     if [ "$_fr_name" = "cloudflare" ]; then
-      if llm_ci_var_exists BOUCLE_CLOUDFLARE_ACCOUNT_ID; then
+      CF_ACCT="${BOUCLE_CLOUDFLARE_ACCOUNT_ID:-}"
+      if [ -n "$CF_ACCT" ]; then
+        llm_ci_var_post BOUCLE_CLOUDFLARE_ACCOUNT_ID "$CF_ACCT" false
+        log_pass "BOUCLE_CLOUDFLARE_ACCOUNT_ID set"
+      elif llm_ci_var_exists BOUCLE_CLOUDFLARE_ACCOUNT_ID; then
         log_skip "BOUCLE_CLOUDFLARE_ACCOUNT_ID already exists"
       else
-        CF_ACCT="${BOUCLE_CLOUDFLARE_ACCOUNT_ID:-}"
-        if [ -z "$CF_ACCT" ] && [ "$NON_INTERACTIVE" = "false" ]; then
+        if [ "$NON_INTERACTIVE" = "false" ]; then
           read -r -p "BOUCLE_CLOUDFLARE_ACCOUNT_ID (cloudflare provider): " CF_ACCT || true
         fi
         if [ -n "$CF_ACCT" ]; then
@@ -1101,10 +1592,11 @@ if [ "$LLM_MODE_ACTIVE" = "freeride" ]; then
         log_skip "$_fr_key (no key provided — provider $_fr_name stays disabled)"
       fi
     fi
-    # Optional per-provider model override, taken from the local env.
+    # Optional per-provider model override, taken from the local env: an
+    # operator value (class 2, #418), written on every run.
     _fr_override="BOUCLE_$(printf '%s' "$_fr_name" | tr '[:lower:]' '[:upper:]')_MODEL"
     eval "_fr_override_val=\${${_fr_override}:-}"
-    if [ -n "$_fr_override_val" ] && ! llm_ci_var_exists "$_fr_override"; then
+    if [ -n "$_fr_override_val" ]; then
       llm_ci_var_post "$_fr_override" "$_fr_override_val" false
       log_pass "$_fr_override set ($_fr_override_val)"
     fi
@@ -1136,10 +1628,27 @@ fi
 
 echo ""
 
+# gh_scopes_has SCOPE SCOPES — succeed when the comma-separated SCOPES list
+# carries SCOPE as one of its scopes.
+#
+# GitHub separates the scopes of a classic token with a comma AND a space
+# ("gist, read:org, repo, workflow"): the scope is preceded by a space, not
+# by a comma, so a match over the raw list must compare one trimmed scope at
+# a time. An empty list carries no scope (fine-grained tokens emit no
+# X-OAuth-Scopes header).
+gh_scopes_has() {
+  printf '%s\n' "$2" | tr ',' '\n' \
+    | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+    | grep -qx -- "$1"
+}
+
 # ── 1. CI Variables / Secrets ────────────────────────────────────────
 echo "=== CI Variables ==="
 
 if [ "$FORGE" = "gitlab" ]; then
+  # Repository-variable names are needed before the first write (#418).
+  setup_var_names_load
+
   # BOUCLE_TOKEN (from --bot-token)
   if [ -n "$BOT_TOKEN" ]; then
     EXISTING=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/BOUCLE_TOKEN" 2> /dev/null | jq -r '.key // empty' || true)
@@ -1166,85 +1675,63 @@ if [ "$FORGE" = "gitlab" ]; then
     log_skip "CLOUDFLARE_API_TOKEN (no --cf-token provided)"
   fi
 
-  # BOUCLE_ENABLED
-  EXISTING=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/BOUCLE_ENABLED" 2> /dev/null | jq -r '.key // empty' || true)
-  if [ -n "$EXISTING" ]; then
-    log_skip "BOUCLE_ENABLED already exists"
-  else
-    run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/variables -f key=BOUCLE_ENABLED -f value=true -f masked=false -f protected=false >/dev/null"
-    log_pass "BOUCLE_ENABLED set"
-  fi
+  # BOUCLE_ENABLED — the install switch: our default (class 3), kept on a re-run.
+  setup_var_derived BOUCLE_ENABLED true
 
-  # BOUCLE_SPEC_PROFILE
-  EXISTING=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/BOUCLE_SPEC_PROFILE" 2> /dev/null | jq -r '.key // empty' 2> /dev/null || true)
-  if [ -n "$EXISTING" ]; then
-    log_skip "BOUCLE_SPEC_PROFILE already exists"
-  else
-    run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/variables -f key=BOUCLE_SPEC_PROFILE -f value=strict -f masked=false -f protected=false >/dev/null"
-    log_pass "BOUCLE_SPEC_PROFILE set"
-  fi
+  # BOUCLE_SPEC_PROFILE — the spec gate's default (class 3).
+  setup_var_derived BOUCLE_SPEC_PROFILE strict
 
-  # BOUCLE_DND_TZ
-  EXISTING=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/BOUCLE_DND_TZ" 2> /dev/null | jq -r '.key // empty' 2> /dev/null || true)
-  if [ -n "$EXISTING" ]; then
-    log_skip "BOUCLE_DND_TZ already exists"
+  # BOUCLE_DND_TZ — operator-provided (env or the interactive answer, class 2)
+  # or the timezone detected on this machine (class 3). A re-run keeps the
+  # consumer's timezone instead of replacing it with the installer's (#418).
+  DND_TZ_VALUE="${BOUCLE_DND_TZ:-}"
+  DND_TZ_PROVIDED=false
+  if [ -n "$DND_TZ_VALUE" ]; then
+    DND_TZ_PROVIDED=true
   else
-    DND_TZ_VALUE="${BOUCLE_DND_TZ:-$(detect_iana_tz)}"
-    if [ "$NON_INTERACTIVE" = "false" ]; then
-      read -r -p "BOUCLE_DND_TZ (IANA timezone, e.g. Europe/Paris) [$DND_TZ_VALUE]: " DND_TZ_INPUT || true
-      [ -n "$DND_TZ_INPUT" ] && DND_TZ_VALUE="$DND_TZ_INPUT"
+    DND_TZ_VALUE="$(detect_iana_tz)"
+  fi
+  if [ "$DND_TZ_PROVIDED" = "false" ] && [ "$NON_INTERACTIVE" = "false" ] \
+    && ! setup_var_exists BOUCLE_DND_TZ; then
+    read -r -p "BOUCLE_DND_TZ (IANA timezone, e.g. Europe/Paris) [$DND_TZ_VALUE]: " DND_TZ_INPUT || true
+    if [ -n "${DND_TZ_INPUT:-}" ]; then
+      DND_TZ_VALUE="$DND_TZ_INPUT"
+      DND_TZ_PROVIDED=true
     fi
-    run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/variables -f key=BOUCLE_DND_TZ -f value=$DND_TZ_VALUE -f masked=false -f protected=false >/dev/null"
-    log_pass "BOUCLE_DND_TZ set ($DND_TZ_VALUE)"
+  fi
+  if [ "$DND_TZ_PROVIDED" = "true" ]; then
+    setup_var_set BOUCLE_DND_TZ "$DND_TZ_VALUE"
+    setup_var_report BOUCLE_DND_TZ "$DND_TZ_VALUE"
+  else
+    setup_var_derived BOUCLE_DND_TZ "$DND_TZ_VALUE"
   fi
 
-  # BOUCLE_DND_START
+  # BOUCLE_DND_START — operator-provided only (class 2): written on every run.
   if [ -n "${BOUCLE_DND_START:-}" ]; then
-    EXISTING=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/BOUCLE_DND_START" 2> /dev/null | jq -r '.key // empty' 2> /dev/null || true)
-    if [ -n "$EXISTING" ]; then
-      log_skip "BOUCLE_DND_START already exists"
-    else
-      run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/variables -f key=BOUCLE_DND_START -f value=$BOUCLE_DND_START -f masked=false -f protected=false >/dev/null"
-      log_pass "BOUCLE_DND_START set ($BOUCLE_DND_START)"
-    fi
+    setup_var_set BOUCLE_DND_START "$BOUCLE_DND_START"
+    setup_var_report BOUCLE_DND_START "$BOUCLE_DND_START"
   else
     log_skip "BOUCLE_DND_START (not provided — default 22:00 applies)"
   fi
 
-  # BOUCLE_DND_END
+  # BOUCLE_DND_END — operator-provided only (class 2).
   if [ -n "${BOUCLE_DND_END:-}" ]; then
-    EXISTING=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/BOUCLE_DND_END" 2> /dev/null | jq -r '.key // empty' 2> /dev/null || true)
-    if [ -n "$EXISTING" ]; then
-      log_skip "BOUCLE_DND_END already exists"
-    else
-      run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/variables -f key=BOUCLE_DND_END -f value=$BOUCLE_DND_END -f masked=false -f protected=false >/dev/null"
-      log_pass "BOUCLE_DND_END set ($BOUCLE_DND_END)"
-    fi
+    setup_var_set BOUCLE_DND_END "$BOUCLE_DND_END"
+    setup_var_report BOUCLE_DND_END "$BOUCLE_DND_END"
   else
     log_skip "BOUCLE_DND_END (not provided — default 07:00 applies)"
   fi
 
-  # BOUCLE_DND_EXCLUDE_DAYS
+  # BOUCLE_DND_EXCLUDE_DAYS — operator-provided only (class 2).
   if [ -n "${BOUCLE_DND_EXCLUDE_DAYS:-}" ]; then
-    EXISTING=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/BOUCLE_DND_EXCLUDE_DAYS" 2> /dev/null | jq -r '.key // empty' 2> /dev/null || true)
-    if [ -n "$EXISTING" ]; then
-      log_skip "BOUCLE_DND_EXCLUDE_DAYS already exists"
-    else
-      run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/variables -f key=BOUCLE_DND_EXCLUDE_DAYS -f value=$BOUCLE_DND_EXCLUDE_DAYS -f masked=false -f protected=false >/dev/null"
-      log_pass "BOUCLE_DND_EXCLUDE_DAYS set ($BOUCLE_DND_EXCLUDE_DAYS)"
-    fi
+    setup_var_set BOUCLE_DND_EXCLUDE_DAYS "$BOUCLE_DND_EXCLUDE_DAYS"
+    setup_var_report BOUCLE_DND_EXCLUDE_DAYS "$BOUCLE_DND_EXCLUDE_DAYS"
   else
     log_skip "BOUCLE_DND_EXCLUDE_DAYS (not provided — no excluded days)"
   fi
 
-  # BOUCLE_UPDATE_MODE
-  EXISTING=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/BOUCLE_UPDATE_MODE" 2> /dev/null | jq -r '.key // empty' 2> /dev/null || true)
-  if [ -n "$EXISTING" ]; then
-    log_skip "BOUCLE_UPDATE_MODE already exists"
-  else
-    run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/variables -f key=BOUCLE_UPDATE_MODE -f value=release -f masked=false -f protected=false >/dev/null"
-    log_pass "BOUCLE_UPDATE_MODE set to release"
-  fi
+  # BOUCLE_UPDATE_MODE — the release-train default (class 3).
+  setup_var_derived BOUCLE_UPDATE_MODE release
 
   # ── Legacy LLM pair (only when legacy mode is active) ────────────────
   # The LLM-mode step above chose the mode. In freeride mode the legacy pair
@@ -1274,63 +1761,24 @@ if [ "$FORGE" = "gitlab" ]; then
       fi
     fi
 
-    # BOUCLE_LLM_BASE_URL
-    if llm_ci_var_exists BOUCLE_LLM_BASE_URL; then
-      log_skip "BOUCLE_LLM_BASE_URL already exists"
-    else
-      LLM_BASE_URL="${BOUCLE_LLM_BASE_URL:-https://ollama.com/v1}"
-      run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/variables --field key=BOUCLE_LLM_BASE_URL --field value=$LLM_BASE_URL >/dev/null"
-      log_pass "BOUCLE_LLM_BASE_URL set (${BOUCLE_LLM_BASE_URL:-default: https://ollama.com/v1})"
-    fi
+    # BOUCLE_LLM_BASE_URL — operator-provided (class 2) or the documented
+    # default (class 3, kept on a re-run).
+    setup_var_env_or_default BOUCLE_LLM_BASE_URL "${BOUCLE_LLM_BASE_URL:-}" "https://ollama.com/v1"
   else
     log_skip "BOUCLE_LLM_API_KEY (freeride mode active — legacy pair not seeded)"
     log_skip "BOUCLE_LLM_BASE_URL (freeride mode active — legacy pair not seeded)"
   fi
 
-  # BOUCLE_FALLBACK_PROVIDER
-  EXISTING=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/BOUCLE_FALLBACK_PROVIDER" 2> /dev/null | jq -r '.key // empty' 2> /dev/null || true)
-  if [ -n "$EXISTING" ]; then
-    log_skip "BOUCLE_FALLBACK_PROVIDER already exists"
-  else
-    run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/variables -f key=BOUCLE_FALLBACK_PROVIDER -f value='${BOUCLE_FALLBACK_PROVIDER:-}' -f masked=false -f protected=false >/dev/null"
-    log_pass "BOUCLE_FALLBACK_PROVIDER set (${BOUCLE_FALLBACK_PROVIDER:-empty — fallback disabled by default; set a provider + BOUCLE_FALLBACK_API_KEY to enable})"
-  fi
+  # BOUCLE_FALLBACK_PROVIDER — operator-provided (class 2) or empty (class 3,
+  # fallback disabled by default).
+  setup_var_env_or_default BOUCLE_FALLBACK_PROVIDER "${BOUCLE_FALLBACK_PROVIDER:-}" ""
 
-  # BOUCLE_FALLBACK_MODEL_TRIAGE
-  EXISTING=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/BOUCLE_FALLBACK_MODEL_TRIAGE" 2> /dev/null | jq -r '.key // empty' 2> /dev/null || true)
-  if [ -n "$EXISTING" ]; then
-    log_skip "BOUCLE_FALLBACK_MODEL_TRIAGE already exists"
-  else
-    run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/variables -f key=BOUCLE_FALLBACK_MODEL_TRIAGE -f value=${BOUCLE_FALLBACK_MODEL_TRIAGE:-glm-5.3-flash} -f masked=false -f protected=false >/dev/null"
-    log_pass "BOUCLE_FALLBACK_MODEL_TRIAGE set (${BOUCLE_FALLBACK_MODEL_TRIAGE:-glm-5.3-flash})"
-  fi
-
-  # BOUCLE_FALLBACK_MODEL_WORKER
-  EXISTING=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/BOUCLE_FALLBACK_MODEL_WORKER" 2> /dev/null | jq -r '.key // empty' 2> /dev/null || true)
-  if [ -n "$EXISTING" ]; then
-    log_skip "BOUCLE_FALLBACK_MODEL_WORKER already exists"
-  else
-    run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/variables -f key=BOUCLE_FALLBACK_MODEL_WORKER -f value=${BOUCLE_FALLBACK_MODEL_WORKER:-deepseek-v4.1-flash} -f masked=false -f protected=false >/dev/null"
-    log_pass "BOUCLE_FALLBACK_MODEL_WORKER set (${BOUCLE_FALLBACK_MODEL_WORKER:-deepseek-v4.1-flash})"
-  fi
-
-  # BOUCLE_FALLBACK_MODEL_REVIEWER
-  EXISTING=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/BOUCLE_FALLBACK_MODEL_REVIEWER" 2> /dev/null | jq -r '.key // empty' 2> /dev/null || true)
-  if [ -n "$EXISTING" ]; then
-    log_skip "BOUCLE_FALLBACK_MODEL_REVIEWER already exists"
-  else
-    run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/variables -f key=BOUCLE_FALLBACK_MODEL_REVIEWER -f value=${BOUCLE_FALLBACK_MODEL_REVIEWER:-glm-5.3-flash} -f masked=false -f protected=false >/dev/null"
-    log_pass "BOUCLE_FALLBACK_MODEL_REVIEWER set (${BOUCLE_FALLBACK_MODEL_REVIEWER:-glm-5.3-flash})"
-  fi
-
-  # BOUCLE_FALLBACK_MODEL_E2E
-  EXISTING=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/BOUCLE_FALLBACK_MODEL_E2E" 2> /dev/null | jq -r '.key // empty' 2> /dev/null || true)
-  if [ -n "$EXISTING" ]; then
-    log_skip "BOUCLE_FALLBACK_MODEL_E2E already exists"
-  else
-    run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/variables -f key=BOUCLE_FALLBACK_MODEL_E2E -f value=${BOUCLE_FALLBACK_MODEL_E2E:-deepseek-v4.1-flash} -f masked=false -f protected=false >/dev/null"
-    log_pass "BOUCLE_FALLBACK_MODEL_E2E set (${BOUCLE_FALLBACK_MODEL_E2E:-deepseek-v4.1-flash})"
-  fi
+  # Fallback models — operator-provided (class 2) or the installer's default
+  # (class 3). A re-run keeps the models the consumer configured (#418).
+  setup_var_env_or_default BOUCLE_FALLBACK_MODEL_TRIAGE "${BOUCLE_FALLBACK_MODEL_TRIAGE:-}" glm-5.4
+  setup_var_env_or_default BOUCLE_FALLBACK_MODEL_WORKER "${BOUCLE_FALLBACK_MODEL_WORKER:-}" deepseek-v4.1-flash
+  setup_var_env_or_default BOUCLE_FALLBACK_MODEL_REVIEWER "${BOUCLE_FALLBACK_MODEL_REVIEWER:-}" glm-5.4
+  setup_var_env_or_default BOUCLE_FALLBACK_MODEL_E2E "${BOUCLE_FALLBACK_MODEL_E2E:-}" deepseek-v4.1-flash
 
   # BOUCLE_FALLBACK_BASE_URL (masked — only when env var is set)
   if [ -n "${BOUCLE_FALLBACK_BASE_URL:-}" ]; then
@@ -1358,18 +1806,15 @@ if [ "$FORGE" = "gitlab" ]; then
     log_skip "BOUCLE_FALLBACK_API_KEY (not provided — must be set manually when fallback is enabled)"
   fi
 
-  # BOUCLE_ALLOWED_USERS (issue allow-list — safety net)
-  ALLOWED_USERS_VALUE="${BOUCLE_ALLOWED_USERS:-}"
+  # BOUCLE_ALLOWED_USERS (issue allow-list — safety net). Operator-provided
+  # when set via --allowed-users or BOUCLE_ALLOWED_USERS (class 2); otherwise
+  # the user who runs setup — a detected default (class 3) that a re-run keeps.
+  ALLOWED_USERS_VALUE="$ALLOWED_USERS"
   if [ -z "$ALLOWED_USERS_VALUE" ]; then
-    # Default: the user who runs setup (the installer).
     ALLOWED_USERS_VALUE=$(glab api --hostname "$HOST" user 2> /dev/null | jq -r '.username // empty' || true)
   fi
-  EXISTING=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/BOUCLE_ALLOWED_USERS" 2> /dev/null | jq -r '.key // empty' || true)
-  if [ -n "$EXISTING" ]; then
-    log_skip "BOUCLE_ALLOWED_USERS already exists"
-  elif [ -n "$ALLOWED_USERS_VALUE" ]; then
-    run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/variables -f key=BOUCLE_ALLOWED_USERS -f value=$ALLOWED_USERS_VALUE -f masked=false -f protected=false >/dev/null"
-    log_pass "BOUCLE_ALLOWED_USERS set ($ALLOWED_USERS_VALUE — only these users' issues are accepted)"
+  if [ -n "$ALLOWED_USERS_VALUE" ]; then
+    setup_var_env_or_default BOUCLE_ALLOWED_USERS "$ALLOWED_USERS" "$ALLOWED_USERS_VALUE"
   else
     log_skip "BOUCLE_ALLOWED_USERS (could not resolve the installer username — leave unset = no allow list, or set BOUCLE_ALLOWED_USERS)"
   fi
@@ -1400,21 +1845,18 @@ else
     # emit it (they carry permissions, not scopes) and are handled by the
     # fallback error below.
     _gh_scopes="$(gh api -i user 2> /dev/null | tr -d '\r' | sed -n 's/^x-oauth-scopes: *//Ip' | head -1)"
-    case ",${_gh_scopes}," in
-      *,workflow,*)
-        BOT_TOKEN="$_gh_tok"
-        log_pass "Adopted the authenticated gh CLI token as BOUCLE_TOKEN (scopes: ${_gh_scopes})"
-        ;;
-      *)
-        echo "Error: the authenticated gh CLI token lacks the 'workflow' scope." >&2
-        echo "  gh auth login grants repo, read:org, gist by default — NOT workflow." >&2
-        echo "  Run:  gh auth refresh -s workflow" >&2
-        echo "  then re-run setup. The loop's self-update pushes" >&2
-        echo "  .github/workflows/boucle.yml, and GitHub rejects any token" >&2
-        echo "  without the workflow scope. See README.md §The bot user." >&2
-        exit 1
-        ;;
-    esac
+    if gh_scopes_has workflow "$_gh_scopes"; then
+      BOT_TOKEN="$_gh_tok"
+      log_pass "Adopted the authenticated gh CLI token as BOUCLE_TOKEN (scopes: ${_gh_scopes})"
+    else
+      echo "Error: the authenticated gh CLI token lacks the 'workflow' scope." >&2
+      echo "  gh auth login grants repo, read:org, gist by default — NOT workflow." >&2
+      echo "  Run:  gh auth refresh -s workflow" >&2
+      echo "  then re-run setup. The loop's self-update pushes" >&2
+      echo "  .github/workflows/boucle.yml, and GitHub rejects any token" >&2
+      echo "  without the workflow scope. See README.md §The bot user." >&2
+      exit 1
+    fi
   else
     echo "Error: no auth token for GitHub. Either pass --bot-token <PAT with" >&2
     echo "  'repo' + 'workflow' scopes>, or authenticate the gh CLI first" >&2
@@ -1424,6 +1866,8 @@ else
     echo "  token (a GitHub App token) can never do. See README.md §The bot user." >&2
     exit 1
   fi
+  # Repository-variable names are needed before the first write (#418).
+  setup_var_names_load
   run "echo \"$BOT_TOKEN\" | GH_TOKEN=\"$BOT_TOKEN\" gh secret set BOUCLE_TOKEN --repo \"$PROJECT_ID\" 2>/dev/null"
   log_pass "BOUCLE_TOKEN set (secrets)"
 
@@ -1440,34 +1884,35 @@ else
   # Operators may delete the legacy secret from existing repositories.
 
   # ── GitHub: repo vars via gh variable set ───────────────────────────
-  # BOUCLE_ENABLED
-  run "GH_TOKEN=\"$BOT_TOKEN\" gh variable set BOUCLE_ENABLED --repo \"$PROJECT_ID\" --body true 2>/dev/null"
-  log_pass "BOUCLE_ENABLED set (vars)"
+  # BOUCLE_ENABLED — the install switch: our default (class 3), kept on a
+  # re-run so a paused consumer stays paused.
+  setup_var_derived BOUCLE_ENABLED true
 
-  # BOUCLE_SPEC_PROFILE
-  run "GH_TOKEN=\"$BOT_TOKEN\" gh variable set BOUCLE_SPEC_PROFILE --repo \"$PROJECT_ID\" --body strict 2>/dev/null"
-  log_pass "BOUCLE_SPEC_PROFILE set to strict (vars)"
+  # BOUCLE_SPEC_PROFILE — the spec gate's default (class 3).
+  setup_var_derived BOUCLE_SPEC_PROFILE strict
 
-  # BOUCLE_UPDATE_MODE
-  run "GH_TOKEN=\"$BOT_TOKEN\" gh variable set BOUCLE_UPDATE_MODE --repo \"$PROJECT_ID\" --body release 2>/dev/null"
-  log_pass "BOUCLE_UPDATE_MODE set to release (vars)"
+  # BOUCLE_UPDATE_MODE — the release-train default (class 3).
+  setup_var_derived BOUCLE_UPDATE_MODE release
 
-  # BOUCLE_FORGE
-  run "GH_TOKEN=\"$BOT_TOKEN\" gh variable set BOUCLE_FORGE --repo \"$PROJECT_ID\" --body github 2>/dev/null"
-  log_pass "BOUCLE_FORGE set to github (vars)"
+  # BOUCLE_FORGE — the forge this run targets (class 3: detected, not chosen).
+  setup_var_derived BOUCLE_FORGE github
 
   # BOUCLE_MONO_USER — one account owns both the issues and the loop.
+  # Operator-chosen (flag/env) is class 2 and always written; auto-detected
+  # (no --bot-id) is class 3, so a re-run keeps a dedicated-bot install.
   if [ "$MONO_USER" = "true" ]; then
-    run "GH_TOKEN=\"$BOT_TOKEN\" gh variable set BOUCLE_MONO_USER --repo \"$PROJECT_ID\" --body true 2>/dev/null"
-    log_pass "BOUCLE_MONO_USER set to true (vars)"
+    if [ "$MONO_USER_EXPLICIT" = "true" ]; then
+      setup_var_set BOUCLE_MONO_USER true
+      setup_var_report BOUCLE_MONO_USER true
+    else
+      setup_var_derived BOUCLE_MONO_USER true
+    fi
   fi
 
   # BOUCLE_RUNS_ON — forge-agnostic runner selection (default GitHub-hosted).
   # GitHub: 'ubuntu-latest' (hosted) or '["self-hosted", "<label>"]' (self-hosted).
   # GitLab: maps to tags: [$BOUCLE_RUNS_ON].
-  RUNS_ON="${BOUCLE_RUNS_ON:-ubuntu-latest}"
-  run "GH_TOKEN=\"$BOT_TOKEN\" gh variable set BOUCLE_RUNS_ON --repo \"$PROJECT_ID\" --body \"$RUNS_ON\" 2>/dev/null"
-  log_pass "BOUCLE_RUNS_ON set to $RUNS_ON (vars)"
+  setup_var_env_or_default BOUCLE_RUNS_ON "${BOUCLE_RUNS_ON:-}" ubuntu-latest
 
   # ── Legacy LLM pair (only when legacy mode is active) ────────────────
   # The LLM-mode step above chose the mode. In freeride mode the legacy pair
@@ -1496,14 +1941,9 @@ else
       fi
     fi
 
-    # BOUCLE_LLM_BASE_URL (var, not secret)
-    if llm_ci_var_exists BOUCLE_LLM_BASE_URL; then
-      log_skip "BOUCLE_LLM_BASE_URL already exists"
-    else
-      LLM_BASE_URL="${BOUCLE_LLM_BASE_URL:-https://ollama.com/v1}"
-      run "GH_TOKEN=\"$BOT_TOKEN\" gh variable set BOUCLE_LLM_BASE_URL --repo \"$PROJECT_ID\" --body \"$LLM_BASE_URL\" 2>/dev/null"
-      log_pass "BOUCLE_LLM_BASE_URL set to ${BOUCLE_LLM_BASE_URL:-default: https://ollama.com/v1} (vars)"
-    fi
+    # BOUCLE_LLM_BASE_URL (var, not secret) — operator-provided (class 2) or
+    # the documented default (class 3, kept on a re-run).
+    setup_var_env_or_default BOUCLE_LLM_BASE_URL "${BOUCLE_LLM_BASE_URL:-}" "https://ollama.com/v1"
   else
     log_skip "BOUCLE_LLM_API_KEY (freeride mode active — legacy pair not seeded)"
     log_skip "BOUCLE_LLM_BASE_URL (freeride mode active — legacy pair not seeded)"
@@ -1511,31 +1951,36 @@ else
 
   # ── GitHub: DND variables ────────────────────────────────────────────
 
-  # BOUCLE_DND_TZ
-  DND_TZ_VALUE="${BOUCLE_DND_TZ:-$(detect_iana_tz)}"
-  run "GH_TOKEN=\"$BOT_TOKEN\" gh variable set BOUCLE_DND_TZ --repo \"$PROJECT_ID\" --body \"$DND_TZ_VALUE\" 2>/dev/null"
-  log_pass "BOUCLE_DND_TZ set to $DND_TZ_VALUE (vars)"
+  # BOUCLE_DND_TZ — operator-provided (class 2) or the timezone detected on
+  # this machine (class 3). A re-run keeps the consumer's timezone instead of
+  # replacing it with the installer's (#418).
+  if [ -n "${BOUCLE_DND_TZ:-}" ]; then
+    setup_var_set BOUCLE_DND_TZ "$BOUCLE_DND_TZ"
+    setup_var_report BOUCLE_DND_TZ "$BOUCLE_DND_TZ"
+  else
+    setup_var_derived BOUCLE_DND_TZ "$(detect_iana_tz)"
+  fi
 
-  # BOUCLE_DND_START (only when provided via env)
+  # BOUCLE_DND_START (only when provided via env — class 2)
   if [ -n "${BOUCLE_DND_START:-}" ]; then
-    run "GH_TOKEN=\"$BOT_TOKEN\" gh variable set BOUCLE_DND_START --repo \"$PROJECT_ID\" --body \"$BOUCLE_DND_START\" 2>/dev/null"
-    log_pass "BOUCLE_DND_START set to $BOUCLE_DND_START (vars)"
+    setup_var_set BOUCLE_DND_START "$BOUCLE_DND_START"
+    setup_var_report BOUCLE_DND_START "$BOUCLE_DND_START"
   else
     log_skip "BOUCLE_DND_START (not provided — default 22:00 applies)"
   fi
 
-  # BOUCLE_DND_END (only when provided via env)
+  # BOUCLE_DND_END (only when provided via env — class 2)
   if [ -n "${BOUCLE_DND_END:-}" ]; then
-    run "GH_TOKEN=\"$BOT_TOKEN\" gh variable set BOUCLE_DND_END --repo \"$PROJECT_ID\" --body \"$BOUCLE_DND_END\" 2>/dev/null"
-    log_pass "BOUCLE_DND_END set to $BOUCLE_DND_END (vars)"
+    setup_var_set BOUCLE_DND_END "$BOUCLE_DND_END"
+    setup_var_report BOUCLE_DND_END "$BOUCLE_DND_END"
   else
     log_skip "BOUCLE_DND_END (not provided — default 07:00 applies)"
   fi
 
-  # BOUCLE_DND_EXCLUDE_DAYS (only when provided via env)
+  # BOUCLE_DND_EXCLUDE_DAYS (only when provided via env — class 2)
   if [ -n "${BOUCLE_DND_EXCLUDE_DAYS:-}" ]; then
-    run "GH_TOKEN=\"$BOT_TOKEN\" gh variable set BOUCLE_DND_EXCLUDE_DAYS --repo \"$PROJECT_ID\" --body \"$BOUCLE_DND_EXCLUDE_DAYS\" 2>/dev/null"
-    log_pass "BOUCLE_DND_EXCLUDE_DAYS set to $BOUCLE_DND_EXCLUDE_DAYS (vars)"
+    setup_var_set BOUCLE_DND_EXCLUDE_DAYS "$BOUCLE_DND_EXCLUDE_DAYS"
+    setup_var_report BOUCLE_DND_EXCLUDE_DAYS "$BOUCLE_DND_EXCLUDE_DAYS"
   else
     log_skip "BOUCLE_DND_EXCLUDE_DAYS (not provided — no excluded days)"
   fi
@@ -1544,39 +1989,32 @@ else
 
   # BOUCLE_FALLBACK_PROVIDER — GitHub rejects empty variable values (HTTP 422),
   # so skip the variable entirely when unset; the engine treats a missing
-  # variable the same as an empty one (fallback disabled by default).
+  # variable the same as an empty one (fallback disabled by default). When set
+  # it is operator-provided (class 2) and always written.
   if [ -n "${BOUCLE_FALLBACK_PROVIDER:-}" ]; then
-    run "GH_TOKEN=\"$BOT_TOKEN\" gh variable set BOUCLE_FALLBACK_PROVIDER --repo \"$PROJECT_ID\" --body \"$BOUCLE_FALLBACK_PROVIDER\" 2>/dev/null"
-    log_pass "BOUCLE_FALLBACK_PROVIDER set to '$BOUCLE_FALLBACK_PROVIDER' (vars)"
+    setup_var_set BOUCLE_FALLBACK_PROVIDER "$BOUCLE_FALLBACK_PROVIDER"
+    setup_var_report BOUCLE_FALLBACK_PROVIDER "$BOUCLE_FALLBACK_PROVIDER"
   else
     log_skip "BOUCLE_FALLBACK_PROVIDER (empty — fallback disabled by default; set a provider + BOUCLE_FALLBACK_API_KEY to enable)"
   fi
 
-  # BOUCLE_FALLBACK_MODEL_TRIAGE
-  run "GH_TOKEN=\"$BOT_TOKEN\" gh variable set BOUCLE_FALLBACK_MODEL_TRIAGE --repo \"$PROJECT_ID\" --body \"${BOUCLE_FALLBACK_MODEL_TRIAGE:-glm-5.3-flash}\" 2>/dev/null"
-  log_pass "BOUCLE_FALLBACK_MODEL_TRIAGE set to ${BOUCLE_FALLBACK_MODEL_TRIAGE:-glm-5.3-flash} (vars)"
+  # Fallback models — operator-provided (class 2) or the installer's default
+  # (class 3). A re-run keeps the models the consumer configured (#418).
+  setup_var_env_or_default BOUCLE_FALLBACK_MODEL_TRIAGE "${BOUCLE_FALLBACK_MODEL_TRIAGE:-}" glm-5.4
+  setup_var_env_or_default BOUCLE_FALLBACK_MODEL_WORKER "${BOUCLE_FALLBACK_MODEL_WORKER:-}" deepseek-v4.1-flash
+  setup_var_env_or_default BOUCLE_FALLBACK_MODEL_REVIEWER "${BOUCLE_FALLBACK_MODEL_REVIEWER:-}" glm-5.4
+  setup_var_env_or_default BOUCLE_FALLBACK_MODEL_E2E "${BOUCLE_FALLBACK_MODEL_E2E:-}" deepseek-v4.1-flash
 
-  # BOUCLE_FALLBACK_MODEL_WORKER
-  run "GH_TOKEN=\"$BOT_TOKEN\" gh variable set BOUCLE_FALLBACK_MODEL_WORKER --repo \"$PROJECT_ID\" --body \"${BOUCLE_FALLBACK_MODEL_WORKER:-deepseek-v4.1-flash}\" 2>/dev/null"
-  log_pass "BOUCLE_FALLBACK_MODEL_WORKER set to ${BOUCLE_FALLBACK_MODEL_WORKER:-deepseek-v4.1-flash} (vars)"
-
-  # BOUCLE_FALLBACK_MODEL_REVIEWER
-  run "GH_TOKEN=\"$BOT_TOKEN\" gh variable set BOUCLE_FALLBACK_MODEL_REVIEWER --repo \"$PROJECT_ID\" --body \"${BOUCLE_FALLBACK_MODEL_REVIEWER:-glm-5.3-flash}\" 2>/dev/null"
-  log_pass "BOUCLE_FALLBACK_MODEL_REVIEWER set to ${BOUCLE_FALLBACK_MODEL_REVIEWER:-glm-5.3-flash} (vars)"
-
-  # BOUCLE_FALLBACK_MODEL_E2E
-  run "GH_TOKEN=\"$BOT_TOKEN\" gh variable set BOUCLE_FALLBACK_MODEL_E2E --repo \"$PROJECT_ID\" --body \"${BOUCLE_FALLBACK_MODEL_E2E:-deepseek-v4.1-flash}\" 2>/dev/null"
-  log_pass "BOUCLE_FALLBACK_MODEL_E2E set to ${BOUCLE_FALLBACK_MODEL_E2E:-deepseek-v4.1-flash} (vars)"
-
-  # BOUCLE_ALLOWED_USERS (issue allow-list — safety net)
-  ALLOWED_USERS_VALUE="${BOUCLE_ALLOWED_USERS:-}"
+  # BOUCLE_ALLOWED_USERS (issue allow-list — safety net). Operator-provided
+  # when set via --allowed-users or BOUCLE_ALLOWED_USERS (class 2); otherwise
+  # the user who runs setup — a detected default (class 3) that a re-run keeps.
+  ALLOWED_USERS_VALUE="$ALLOWED_USERS"
   if [ -z "$ALLOWED_USERS_VALUE" ]; then
     # Default: the user who runs setup (the installer).
     ALLOWED_USERS_VALUE=$(gh api user --jq .login 2> /dev/null || true)
   fi
   if [ -n "$ALLOWED_USERS_VALUE" ]; then
-    run "GH_TOKEN=\"$BOT_TOKEN\" gh variable set BOUCLE_ALLOWED_USERS --repo \"$PROJECT_ID\" --body \"$ALLOWED_USERS_VALUE\" 2>/dev/null"
-    log_pass "BOUCLE_ALLOWED_USERS set to '$ALLOWED_USERS_VALUE' (vars) — only these users' issues are accepted"
+    setup_var_env_or_default BOUCLE_ALLOWED_USERS "$ALLOWED_USERS" "$ALLOWED_USERS_VALUE"
   else
     log_skip "BOUCLE_ALLOWED_USERS (could not resolve the installer username — leave unset = no allow list, or set BOUCLE_ALLOWED_USERS)"
   fi
@@ -1628,8 +2066,9 @@ else
         log_skip "BOUCLE_BOT_USERNAME stays '$BOT_USERNAME' (--bot-username) — resolved PAT login is '@$GH_LOGIN'"
       else
         BOT_USERNAME="$GH_LOGIN"
-        run "GH_TOKEN=\"$BOT_TOKEN\" gh variable set BOUCLE_BOT_USERNAME --repo \"$PROJECT_ID\" --body \"$BOT_USERNAME\" 2>/dev/null"
-        log_pass "BOUCLE_BOT_USERNAME set to '$BOT_USERNAME' (vars) — boucle acts as @$GH_LOGIN"
+        # Derived from the PAT identity (class 3): a re-run keeps the value a
+        # consumer configured, and writes it only when it is absent (#418).
+        setup_var_derived BOUCLE_BOT_USERNAME "$BOT_USERNAME"
       fi
       if GH_TOKEN="$BOT_TOKEN" gh api "/repos/$PROJECT_ID/collaborators/$GH_LOGIN" > /dev/null 2>&1; then
         log_pass "bot @$GH_LOGIN is a collaborator of $PROJECT_ID"
@@ -1768,8 +2207,28 @@ if [ "$FORGE" = "gitlab" ]; then
   echo ""
 fi
 
+# setup_protect_default_branch — protect the default branch on GitHub and
+# report what the forge answered. forge_branch_protect returns the status of
+# its API call: the pass line follows a call that succeeded, never the attempt.
+setup_protect_default_branch() {
+  if run "forge_branch_protect '$DEFAULT_BRANCH' $PROTECT_PUSH $PROTECT_MERGE"; then
+    log_pass "$DEFAULT_BRANCH protected (required PR reviews, no direct push)"
+  else
+    log_fail "$DEFAULT_BRANCH protection not applied: the forge rejected or failed the request"
+  fi
+}
+
 # ── 4. Branch Protection ─────────────────────────────────────────────
 echo "=== Branch Protection ==="
+
+PROTECT_MERGE=40
+PROTECT_PUSH=30
+if [ "$PROFILE_ACTIVE" = "ops" ]; then
+  # The bot still merges MRs (Developer), but it can no longer push to the
+  # default branch directly (Maintainer).
+  PROTECT_MERGE=30
+  PROTECT_PUSH=40
+fi
 
 if [ "$FORGE" = "gitlab" ]; then
   DEFAULT_BRANCH=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID" 2> /dev/null | jq -r '.default_branch' || true)
@@ -1783,35 +2242,550 @@ if [ "$FORGE" = "gitlab" ]; then
     MERGE_LEVEL=$(echo "$PROTECTION" | jq -r '.merge_access_levels[0].access_level // empty')
     PUSH_LEVEL=$(echo "$PROTECTION" | jq -r '.push_access_levels[0].access_level // empty')
     NEEDS_UPDATE=false
-    if [ "$MERGE_LEVEL" != "40" ]; then
-      echo "  ! $DEFAULT_BRANCH merge_access_level=$MERGE_LEVEL (expected 40)"
+    if [ "$MERGE_LEVEL" != "$PROTECT_MERGE" ]; then
+      echo "  ! $DEFAULT_BRANCH merge_access_level=$MERGE_LEVEL (expected $PROTECT_MERGE)"
       NEEDS_UPDATE=true
     fi
-    if [ "$PUSH_LEVEL" != "30" ]; then
-      echo "  ! $DEFAULT_BRANCH push_access_level=$PUSH_LEVEL (expected 30 for bot push)"
+    if [ "$PUSH_LEVEL" != "$PROTECT_PUSH" ]; then
+      echo "  ! $DEFAULT_BRANCH push_access_level=$PUSH_LEVEL (expected $PROTECT_PUSH)"
       NEEDS_UPDATE=true
     fi
     if [ "$NEEDS_UPDATE" = "true" ]; then
       run "glab api --hostname $HOST -X DELETE /projects/$PROJECT_ID/protected_branches/$DEFAULT_BRANCH >/dev/null"
-      run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/protected_branches -f name=$DEFAULT_BRANCH -f merge_access_level=40 -f push_access_level=30 >/dev/null"
-      log_pass "$DEFAULT_BRANCH access levels updated (merge=Maintainer, push=Developer)"
+      run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/protected_branches -f name=$DEFAULT_BRANCH -f merge_access_level=$PROTECT_MERGE -f push_access_level=$PROTECT_PUSH >/dev/null"
+      log_pass "$DEFAULT_BRANCH access levels updated (merge=$PROTECT_MERGE, push=$PROTECT_PUSH)"
     else
-      log_skip "$DEFAULT_BRANCH protected (merge=Maintainer, push=Developer)"
+      log_skip "$DEFAULT_BRANCH protected (merge=$PROTECT_MERGE, push=$PROTECT_PUSH)"
     fi
   else
-    run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/protected_branches -f name=$DEFAULT_BRANCH -f merge_access_level=40 -f push_access_level=30 >/dev/null"
-    log_pass "$DEFAULT_BRANCH protected (merge=Maintainer, push=Developer)"
+    run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/protected_branches -f name=$DEFAULT_BRANCH -f merge_access_level=$PROTECT_MERGE -f push_access_level=$PROTECT_PUSH >/dev/null"
+    log_pass "$DEFAULT_BRANCH protected (merge=$PROTECT_MERGE, push=$PROTECT_PUSH)"
   fi
 else
   # GitHub: use forge_branch_protect
   # Detect default branch
   GH_INFO=$(forge_project_get 2> /dev/null || echo '{"default_branch":"main"}')
   DEFAULT_BRANCH=$(echo "$GH_INFO" | jq -r '.default_branch // "main"' 2> /dev/null || echo "main")
-  run "forge_branch_protect '$DEFAULT_BRANCH' 30 40"
-  log_pass "$DEFAULT_BRANCH protected (required PR reviews, no direct push)"
+  setup_protect_default_branch
 fi
 
 echo ""
+
+# ── 4b. Ops forge protection (#203) ────────────────────────────────────
+# Only reached after the fail-closed gates above passed. Every step is
+# create-or-verify: a second run skips what already exists, never duplicates
+# it, and never regenerates a key unless the operator passed a key path.
+
+# ops_ci_var_set <key> <value> — create or refresh a non-secret CI variable.
+# Class 1 (#418): every BOUCLE_OPS_* and profile variable here is the profile
+# preset the operator chose, so it is ALWAYS written — a re-run applies the
+# preset even when the variable exists with another value.
+ops_ci_var_set() {
+  local key="$1" value="$2" existing
+  if [ "$DRY_RUN" = "true" ]; then
+    echo "  [dry-run] set $key=$value"
+    return 0
+  fi
+  if [ "$FORGE" = "gitlab" ]; then
+    existing=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/$key" 2> /dev/null | jq -r '.key // empty' || true)
+    if [ -n "$existing" ]; then
+      run "glab api --hostname $HOST -X PUT /projects/$PROJECT_ID/variables/$key -f value='$value' >/dev/null"
+      log_skip "$key refreshed"
+    else
+      run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/variables -f key=$key -f value='$value' -f masked=false -f protected=false >/dev/null"
+      log_pass "$key set"
+    fi
+  else
+    run "GH_TOKEN=\"$BOT_TOKEN\" gh variable set $key --repo \"$PROJECT_ID\" --body \"$value\" 2>/dev/null"
+    log_pass "$key set (vars)"
+  fi
+}
+
+# ops_ensure_gitlab_environment <name>
+ops_ensure_gitlab_environment() {
+  local env="$1" existing
+  existing=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/environments" 2> /dev/null | jq -r --arg e "$env" '.[] | select(.name == $e) | .name' || true)
+  if [ -n "$existing" ]; then
+    log_skip "environment $env already exists"
+    return 0
+  fi
+  run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/environments -f name=$env >/dev/null"
+  log_pass "environment $env created"
+}
+
+# ops_ensure_github_environment <name> <branch|tag> <pattern>
+ops_ensure_github_environment() {
+  local env="$1" kind="$2" pattern="$3" policies found
+  if [ "$DRY_RUN" = "true" ]; then
+    echo "  [dry-run] ensure GitHub environment $env (policy: $kind $pattern)"
+    return 0
+  fi
+  printf '%s' '{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}' \
+    | GH_TOKEN="$BOT_TOKEN" gh api -X PUT "/repos/$PROJECT_ID/environments/$env" --input - > /dev/null
+  log_pass "environment $env configured"
+  policies=$(GH_TOKEN="$BOT_TOKEN" gh api "/repos/$PROJECT_ID/environments/$env/deployment-branch-policies" 2> /dev/null || true)
+  found=$(printf '%s' "$policies" | jq -r --arg n "$pattern" --arg t "$kind" '(.branch_policies // []) | map(select(.name == $n and .type == $t)) | length' 2> /dev/null || echo 0)
+  if [ "${found:-0}" -gt 0 ]; then
+    log_skip "deployment policy $kind '$pattern' already exists on $env"
+    return 0
+  fi
+  printf '{"name":"%s","type":"%s"}' "$pattern" "$kind" \
+    | GH_TOKEN="$BOT_TOKEN" gh api -X POST "/repos/$PROJECT_ID/environments/$env/deployment-branch-policies" --input - > /dev/null
+  log_pass "deployment policy $kind '$pattern' created on $env"
+}
+
+# ops_ensure_gitlab_tag <pattern>
+ops_ensure_gitlab_tag() {
+  local pattern="$1" tags encoded_pattern
+  encoded_pattern="${pattern//\*/%2A}"
+  tags=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/protected_tags?per_page=100" 2> /dev/null || true)
+  if printf '%s' "$tags" | jq -e --arg p "$pattern" \
+    '.[] | select(.name == $p) | (.create_access_levels // []) | length > 0 and all(.access_level >= 40)' > /dev/null 2>&1; then
+    log_skip "protected tag '$pattern' already restricts creation to Maintainers"
+    return 0
+  fi
+  if printf '%s' "$tags" | jq -e --arg p "$pattern" '.[] | select(.name == $p)' > /dev/null 2>&1; then
+    run "glab api --hostname $HOST -X PATCH /projects/$PROJECT_ID/protected_tags/$encoded_pattern -f create_access_level=40 >/dev/null"
+    log_pass "protected tag '$pattern' creation restricted to Maintainers"
+  else
+    run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/protected_tags -f name='$pattern' -f create_access_level=40 >/dev/null"
+    log_pass "protected tag '$pattern' created (create=Maintainer)"
+  fi
+}
+
+# ops_ensure_github_tag <pattern>
+# The creation rule refuses every identity that is not a bypass actor, so the
+# ruleset bypasses the `creation` rule for exactly ONE actor: the configured
+# release actor (a User, mode always). Anything else — no bypass actor, or a
+# different actor — is rewritten to that exact shape.
+ops_ensure_github_tag() {
+  local pattern="$1" rulesets id one body actor actor_id
+  actor="${BOUCLE_OPS_RELEASE_ACTOR:-}"
+  if [ -z "$actor" ] && [ "$DRY_RUN" = "true" ]; then
+    echo "  [dry-run] BOUCLE_OPS_RELEASE_ACTOR unset — a real run refuses: pass --ops-release-actor <GitHub login>, the account allowed to create release tags."
+    return 0
+  fi
+  actor_id="$(_ops_github_user_id "$actor" 2> /dev/null || true)"
+  if [ -z "$actor" ] || [ -z "$actor_id" ]; then
+    log_fail "release actor '${actor:-<unset>}' does not resolve to a GitHub user — pass --ops-release-actor <GitHub login>"
+    return 1
+  fi
+  rulesets=$(GH_TOKEN="$BOT_TOKEN" gh api "/repos/$PROJECT_ID/rulesets" 2> /dev/null || true)
+  id=$(printf '%s' "$rulesets" | jq -r '.[] | select(.name == "boucle-release-tags" and .target == "tag") | .id' 2> /dev/null | head -1 || true)
+  body="$(printf '{"name":"boucle-release-tags","target":"tag","enforcement":"active","conditions":{"ref_name":{"include":["refs/tags/%s"],"exclude":[]}},"rules":[{"type":"creation"}],"bypass_actors":[{"actor_id":%s,"actor_type":"User","bypass_mode":"always"}]}' "$pattern" "$actor_id")"
+  if [ -n "$id" ] && [ "$id" != "null" ]; then
+    one=$(GH_TOKEN="$BOT_TOKEN" gh api "/repos/$PROJECT_ID/rulesets/$id" 2> /dev/null || true)
+    if printf '%s' "$one" | jq -e --arg ref "refs/tags/$pattern" --argjson aid "$actor_id" \
+      '.enforcement == "active"
+       and ((.conditions.ref_name.include // []) | index($ref) != null)
+       and ((.rules // []) | map(.type) | index("creation") != null)
+       and ((.bypass_actors // []) | length == 1)
+       and (.bypass_actors[0].actor_id == $aid)
+       and (.bypass_actors[0].actor_type == "User")
+       and (.bypass_actors[0].bypass_mode == "always")' > /dev/null 2>&1; then
+      log_skip "tag ruleset 'boucle-release-tags' already protects refs/tags/$pattern for release actor '$actor'"
+      return 0
+    fi
+    if [ "$DRY_RUN" = "true" ]; then
+      echo "  [dry-run] update tag ruleset $id for refs/tags/$pattern (creation, User bypass actor '$actor')"
+      return 0
+    fi
+    printf '%s' "$body" | GH_TOKEN="$BOT_TOKEN" gh api -X PUT "/repos/$PROJECT_ID/rulesets/$id" --input - > /dev/null
+    log_pass "tag ruleset updated for refs/tags/$pattern (creation, User bypass actor '$actor')"
+    return 0
+  fi
+  if [ "$DRY_RUN" = "true" ]; then
+    echo "  [dry-run] create tag ruleset for refs/tags/$pattern (creation, User bypass actor '$actor')"
+    return 0
+  fi
+  printf '%s' "$body" | GH_TOKEN="$BOT_TOKEN" gh api -X POST "/repos/$PROJECT_ID/rulesets" --input - > /dev/null
+  log_pass "tag ruleset created for refs/tags/$pattern (creation, User bypass actor '$actor')"
+}
+
+# ops_setup_key_cleanup — defined before the trap that calls it.
+ops_setup_key_cleanup() {
+  # shellcheck disable=SC2317 # called indirectly by the EXIT trap armed below
+  [ -n "${OPS_KEY_TMP:-}" ] && rm -rf "$OPS_KEY_TMP"
+  # shellcheck disable=SC2317 # called indirectly by the EXIT trap armed below
+  OPS_KEY_TMP=""
+}
+
+# ops_public_key_parts <private-key> — print "<type> <key>" from the public key.
+ops_public_key_parts() {
+  local key="$1" pub="${1}.pub" line
+  if [ -f "$pub" ]; then
+    line=$(awk '{print $1" "$2; exit}' "$pub")
+  else
+    line=$(ssh-keygen -y -f "$key" 2> /dev/null | awk '{print $1" "$2; exit}')
+  fi
+  printf '%s\n' "$line"
+}
+
+# ops_generate_key <comment> <path> — create one ed25519 keypair.
+ops_generate_key() {
+  local comment="$1" path="$2"
+  if ! ssh-keygen -q -t ed25519 -N '' -C "$comment" -f "$path" > /dev/null; then
+    echo "Error: could not generate the $comment key" >&2
+    return 1
+  fi
+}
+
+# ops_scope_gitlab_secret <env> <keyfile>
+ops_scope_gitlab_secret() {
+  local env="$1" keyfile="$2" existing
+  existing=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables?per_page=100" 2> /dev/null | jq -r --arg e "$env" '.[] | select(.key == "BOUCLE_OPS_SSH_KEY" and .environment_scope == $e) | .key' || true)
+  if [ -n "$existing" ]; then
+    log_skip "BOUCLE_OPS_SSH_KEY already scoped to $env"
+    return 0
+  fi
+  if [ "$DRY_RUN" = "true" ]; then
+    echo "  [dry-run] store BOUCLE_OPS_SSH_KEY (masked, environment_scope=$env) — value omitted"
+    return 0
+  fi
+  glab api --hostname "$HOST" -X POST "/projects/$PROJECT_ID/variables" \
+    --field key=BOUCLE_OPS_SSH_KEY --field value="$(cat "$keyfile")" \
+    --field masked=true --field protected=true --field environment_scope="$env" > /dev/null
+  log_pass "BOUCLE_OPS_SSH_KEY scoped to $env"
+}
+
+# ops_scope_github_secret <env> <keyfile>
+ops_scope_github_secret() {
+  local env="$1" keyfile="$2"
+  if [ "$DRY_RUN" = "true" ]; then
+    echo "  [dry-run] store BOUCLE_OPS_SSH_KEY in environment $env — value omitted"
+    return 0
+  fi
+  GH_TOKEN="$BOT_TOKEN" gh secret set BOUCLE_OPS_SSH_KEY --repo "$PROJECT_ID" --env "$env" < "$keyfile" > /dev/null
+  log_pass "BOUCLE_OPS_SSH_KEY stored in environment $env"
+}
+
+# ops_ci_public_var_get <key> — read a public CI/CD variable (read-only).
+ops_ci_public_var_get() {
+  local key="$1"
+  if [ "$FORGE" = "gitlab" ]; then
+    glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/$key" 2> /dev/null | jq -r '.value // empty' || true
+  else
+    GH_TOKEN="$BOT_TOKEN" gh variable get "$key" --repo "$PROJECT_ID" 2> /dev/null || true
+  fi
+}
+
+# ops_ci_public_var_set <key> <value> — create or refresh a PUBLIC value.
+# Class 2 (#418): the authorized_keys line is derived from the key files the
+# operator passed, so it is refreshed on every run.
+# The value is an authorized_keys line containing double quotes, so it MUST
+# NOT travel through the `run` eval wrapper: call the forge CLI with an
+# argument vector instead.
+ops_ci_public_var_set() {
+  local key="$1" value="$2" existing
+  if [ "$DRY_RUN" = "true" ]; then
+    echo "  [dry-run] set $key=$value"
+    return 0
+  fi
+  if [ "$FORGE" = "gitlab" ]; then
+    existing=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/$key" 2> /dev/null | jq -r '.key // empty' || true)
+    if [ -n "$existing" ]; then
+      glab api --hostname "$HOST" -X PUT "/projects/$PROJECT_ID/variables/$key" \
+        --field value="$value" > /dev/null
+      log_skip "$key refreshed"
+    else
+      glab api --hostname "$HOST" -X POST "/projects/$PROJECT_ID/variables" \
+        --field key="$key" --field value="$value" \
+        --field masked=false --field protected=false > /dev/null
+      log_pass "$key set (public key line)"
+    fi
+  else
+    GH_TOKEN="$BOT_TOKEN" gh variable set "$key" --repo "$PROJECT_ID" --body "$value" > /dev/null
+    log_pass "$key set (public key line, vars)"
+  fi
+}
+
+# ops_scan_hosts — collect the explicit host list, else both inventory groups.
+ops_scan_hosts() {
+  local hosts=""
+  if [ -n "$OPS_HOSTS" ]; then
+    hosts="$(printf '%s' "$OPS_HOSTS" | tr ',' ' ')"
+  elif [ -f "$OPS_INVENTORY" ]; then
+    hosts="$(BOUCLE_OPS_INVENTORY="$OPS_INVENTORY" ops_inventory_hosts production 2> /dev/null || true)"
+    hosts="$hosts $(BOUCLE_OPS_INVENTORY="$OPS_INVENTORY" ops_inventory_hosts staging 2> /dev/null || true)"
+  fi
+  printf '%s\n' "$hosts" | tr ' ' '\n' | awk 'NF && !seen[$0]++'
+}
+
+# ops_pin_host_keys — scan with ssh-keyscan, show fingerprints, write the pin.
+ops_pin_host_keys() {
+  local hosts scan fingerprints answer
+  hosts="$(ops_scan_hosts)"
+  if [ -z "$hosts" ]; then
+    if [ ! -f "$OPS_INVENTORY" ]; then
+      if [ "$DRY_RUN" = "true" ]; then
+        echo "  [dry-run] write $OPS_INVENTORY (plain Ansible inventory template)"
+      else
+        mkdir -p "$(dirname "$OPS_INVENTORY")"
+        ops_inventory_template > "$OPS_INVENTORY"
+        log_pass "$OPS_INVENTORY written from the plain Ansible template — add hosts and re-run --profile ops"
+      fi
+    else
+      log_skip "host-key scan (inventory has no production/staging hosts)"
+    fi
+    return 0
+  fi
+  scan="$(mktemp)" || return 1
+  if [ "$DRY_RUN" = "true" ]; then
+    echo "  [dry-run] ssh-keyscan -T 5 -t ed25519,ecdsa,rsa $hosts > $BOUCLE_OPS_KNOWN_HOSTS"
+    rm -f "$scan"
+    return 0
+  fi
+  # shellcheck disable=SC2086 # the host list is intentionally word-split
+  if ! ssh-keyscan -T 5 -t ed25519,ecdsa,rsa $hosts > "$scan" 2> /dev/null; then
+    echo "  ✗ ssh-keyscan failed for: $hosts" >&2
+    rm -f "$scan"
+    FAIL=$((FAIL + 1))
+    return 1
+  fi
+  if [ ! -s "$scan" ]; then
+    echo "  ✗ ssh-keyscan returned no host keys for: $hosts" >&2
+    rm -f "$scan"
+    FAIL=$((FAIL + 1))
+    return 1
+  fi
+  fingerprints="$(ssh-keygen -E sha256 -lf "$scan" 2> /dev/null || true)"
+  if [ -n "$fingerprints" ]; then
+    echo "  Host key fingerprints:"
+    printf '%s\n' "$fingerprints" | sed 's/^/    /'
+  fi
+  if [ "$OPS_ACCEPT_FINGERPRINTS" != "true" ]; then
+    if [ "$NON_INTERACTIVE" = "true" ]; then
+      echo "  ✗ refusing to write $BOUCLE_OPS_KNOWN_HOSTS without --ops-accept-fingerprints (non-interactive)" >&2
+      rm -f "$scan"
+      FAIL=$((FAIL + 1))
+      return 1
+    fi
+    read -r -p "  Accept these host keys? [y/N] " answer || true
+    case "$answer" in
+      y | Y | yes | YES) ;;
+      *)
+        log_skip "host-key pin (operator did not accept the fingerprints)"
+        rm -f "$scan"
+        return 0
+        ;;
+    esac
+  fi
+  mkdir -p "$(dirname "$BOUCLE_OPS_KNOWN_HOSTS")"
+  cp "$scan" "$BOUCLE_OPS_KNOWN_HOSTS"
+  chmod 644 "$BOUCLE_OPS_KNOWN_HOSTS"
+  rm -f "$scan"
+  log_pass "$BOUCLE_OPS_KNOWN_HOSTS written (${hosts// /, })"
+}
+
+# ops_commit_pins — commit the inventory and pinned host keys with the
+# OPERATOR's git credential. The bot token is never exported here.
+ops_commit_pins() {
+  local branch default_branch
+  if [ "$DRY_RUN" = "true" ]; then
+    echo "  [dry-run] git add $OPS_INVENTORY $BOUCLE_OPS_KNOWN_HOSTS && git commit (operator credential)"
+    return 0
+  fi
+  if ! git rev-parse --is-inside-work-tree > /dev/null 2>&1; then
+    log_skip "pin commit (not inside a git worktree)"
+    return 0
+  fi
+  git add "$OPS_INVENTORY" "$BOUCLE_OPS_KNOWN_HOSTS" 2> /dev/null || true
+  if git diff --cached --quiet; then
+    log_skip "pin commit (inventory and known_hosts already committed)"
+    return 0
+  fi
+  if ! git commit -m "chore(ops): pin fleet host keys and inventory (#203)" > /dev/null; then
+    log_fail "pin commit failed"
+    return 1
+  fi
+  log_pass "inventory and known_hosts committed"
+  branch="$(git rev-parse --abbrev-ref HEAD 2> /dev/null || echo "")"
+  default_branch="${DEFAULT_BRANCH:-main}"
+  if [ "$branch" = "$default_branch" ]; then
+    if ! git push origin "HEAD:$default_branch" > /dev/null 2>&1; then
+      log_fail "pin commit push failed — push $branch with your own git credential"
+    else
+      log_pass "pin commit pushed to $default_branch"
+    fi
+  else
+    log_skip "pin commit push (on '$branch', not '$default_branch') — merge/push it with your own git credential"
+  fi
+}
+
+# ops_provision — the idempotent create-or-verify block.
+ops_provision() {
+  local pattern="$BOUCLE_RELEASE_TAG_PATTERN"
+  local observe_key apply_key observe_parts apply_parts env
+  local observe_pubkey_line apply_pubkey_line
+  local observe_count=0 apply_count=0
+
+  echo "=== Ops profile: release tags, environments, keys ==="
+  ops_ci_var_set BOUCLE_PROFILE ops
+  ops_ci_var_set BOUCLE_DEPLOY_MODE external
+  ops_ci_var_set BOUCLE_REVIEW_MODE diff
+  ops_ci_var_set BOUCLE_BUILD_CMD true
+  ops_ci_var_set BOUCLE_UPDATE_DISABLE true
+  ops_ci_var_set BOUCLE_AUTOMERGE_ENABLED false
+  ops_ci_var_set BOUCLE_OPS_RUNS_ON "$OPS_RUNS_ON"
+  ops_ci_var_set BOUCLE_OPS_RUNNER_IP "$OPS_RUNNER_IP"
+  ops_ci_var_set BOUCLE_OPS_INVENTORY "$OPS_INVENTORY"
+  ops_ci_var_set BOUCLE_OPS_KNOWN_HOSTS "$BOUCLE_OPS_KNOWN_HOSTS"
+  ops_ci_var_set BOUCLE_OPS_OBSERVE_USER "$BOUCLE_OPS_OBSERVE_USER"
+  ops_ci_var_set BOUCLE_OPS_APPLY_USER "$BOUCLE_OPS_APPLY_USER"
+  if [ "$FORGE" = "github" ] && [ -n "$OPS_RELEASE_ACTOR" ]; then
+    ops_ci_var_set BOUCLE_OPS_RELEASE_ACTOR "$OPS_RELEASE_ACTOR"
+  fi
+  ops_ci_var_set BOUCLE_RELEASE_TAG_PATTERN "$pattern"
+  ops_ci_var_set BOUCLE_DEPLOY_TRIGGER release
+  # BOUCLE_E2E_COMMAND — operator-provided (class 2) or the ops preset default
+  # (class 3, #418). A re-run without a command keeps the consumer's own e2e
+  # command instead of replacing it with the installer's default.
+  setup_var_env_or_default BOUCLE_E2E_COMMAND "${E2E_CMD_PROVIDED:-}" "$E2E_CMD"
+  echo ""
+
+  if [ "$FORGE" = "gitlab" ]; then
+    ops_ensure_gitlab_tag "$pattern"
+    ops_ensure_gitlab_environment ops-observe
+    ops_ensure_gitlab_environment ops-apply-staging
+    ops_ensure_gitlab_environment ops-apply-production
+    local vars
+    vars=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables?per_page=100" 2> /dev/null || true)
+    observe_count=$(printf '%s' "$vars" | jq -r '[.[] | select(.key == "BOUCLE_OPS_SSH_KEY" and .environment_scope == "ops-observe")] | length' 2> /dev/null || echo 0)
+    apply_count=$(printf '%s' "$vars" | jq -r '[.[] | select(.key == "BOUCLE_OPS_SSH_KEY" and (.environment_scope == "ops-apply-staging" or .environment_scope == "ops-apply-production"))] | length' 2> /dev/null || echo 0)
+  else
+    ops_ensure_github_tag "$pattern"
+    ops_ensure_github_environment ops-observe branch "$DEFAULT_BRANCH"
+    ops_ensure_github_environment ops-apply-staging branch "$DEFAULT_BRANCH"
+    ops_ensure_github_environment ops-apply-production tag "$pattern"
+    if GH_TOKEN="$BOT_TOKEN" gh secret list --repo "$PROJECT_ID" --env ops-observe 2> /dev/null | awk '{print $1}' | grep -qx 'BOUCLE_OPS_SSH_KEY'; then
+      observe_count=1
+    fi
+    for env in ops-apply-staging ops-apply-production; do
+      if GH_TOKEN="$BOT_TOKEN" gh secret list --repo "$PROJECT_ID" --env "$env" 2> /dev/null | awk '{print $1}' | grep -qx 'BOUCLE_OPS_SSH_KEY'; then
+        apply_count=$((apply_count + 1))
+      fi
+    done
+  fi
+
+  if [ "$DRY_RUN" = "true" ]; then
+    echo "  [dry-run] generate/reuse two ed25519 keypairs; private keys are written only to environment secrets"
+    echo "  [dry-run] print authorized_keys lines and the observe sudoers rule"
+    echo ""
+    return 0
+  fi
+
+  OPS_KEY_TMP="$(mktemp -d)" || {
+    log_fail "could not create a private key directory"
+    return 1
+  }
+  chmod 700 "$OPS_KEY_TMP"
+  trap 'ops_setup_key_cleanup' EXIT
+
+  if [ -n "$OPS_OBSERVE_KEY_PATH" ]; then
+    observe_key="$OPS_OBSERVE_KEY_PATH"
+    [ -f "$observe_key" ] || {
+      log_fail "observe key not found: $observe_key"
+      return 1
+    }
+  elif [ "$observe_count" -eq 1 ]; then
+    observe_key=""
+    log_skip "observe key already present in the forge — not regenerating"
+  else
+    observe_key="$OPS_KEY_TMP/observe"
+    ops_generate_key boucle-observe "$observe_key" || {
+      log_fail "observe key generation failed"
+      return 1
+    }
+    log_pass "observe ed25519 keypair generated (private key never printed)"
+  fi
+
+  if [ -n "$OPS_APPLY_KEY_PATH" ]; then
+    apply_key="$OPS_APPLY_KEY_PATH"
+    [ -f "$apply_key" ] || {
+      log_fail "apply key not found: $apply_key"
+      return 1
+    }
+  elif [ "$apply_count" -eq 2 ]; then
+    apply_key=""
+    log_skip "apply key already present in every apply environment — not regenerating"
+  elif [ "$apply_count" -eq 1 ]; then
+    # The secret is write-only: a missing scope cannot be filled without
+    # regenerating the pair, so an explicit key path is required.
+    log_fail "BOUCLE_OPS_SSH_KEY exists in only 1 of 2 apply environments — pass --ops-apply-key-path to republish the pair"
+    return 1
+  else
+    apply_key="$OPS_KEY_TMP/apply"
+    ops_generate_key boucle-apply "$apply_key" || {
+      log_fail "apply key generation failed"
+      return 1
+    }
+    log_pass "apply ed25519 keypair generated (private key never printed)"
+  fi
+
+  if [ -n "$observe_key" ]; then
+    if [ "$FORGE" = "gitlab" ]; then
+      ops_scope_gitlab_secret ops-observe "$observe_key"
+    else
+      ops_scope_github_secret ops-observe "$observe_key"
+    fi
+    observe_parts="$(ops_public_key_parts "$observe_key")"
+  fi
+  if [ -n "$apply_key" ]; then
+    if [ "$FORGE" = "gitlab" ]; then
+      for env in ops-apply-staging ops-apply-production; do
+        ops_scope_gitlab_secret "$env" "$apply_key"
+      done
+    else
+      for env in ops-apply-staging ops-apply-production; do
+        ops_scope_github_secret "$env" "$apply_key"
+      done
+    fi
+    apply_parts="$(ops_public_key_parts "$apply_key")"
+  fi
+
+  if [ -n "${observe_parts:-}" ]; then
+    # shellcheck disable=SC2086 # <type> <key> are two fields by contract
+    observe_pubkey_line="$(ops_authorized_key_line "$OPS_RUNNER_IP" $observe_parts boucle-observe)"
+  else
+    # A re-run must refresh the public variable in place, even though the
+    # private key is unreadable (write-only secret): read the public value
+    # back and write the same line again.
+    observe_pubkey_line="$(ops_ci_public_var_get BOUCLE_OPS_OBSERVE_PUBKEY)"
+  fi
+  if [ -n "${observe_pubkey_line:-}" ]; then
+    # Public material only: the readiness note of #204/#205 quotes this exact
+    # line. Refreshed in place on a re-run; the private key stays a secret.
+    ops_ci_public_var_set BOUCLE_OPS_OBSERVE_PUBKEY "$observe_pubkey_line"
+    echo ""
+    echo "  authorized_keys (observe):"
+    printf '%s\n' "$observe_pubkey_line" | sed 's/^/    /'
+    echo "  sudoers (observe):"
+    ops_sudoers_line "$BOUCLE_OPS_OBSERVE_USER" | sed 's/^/    /'
+  else
+    log_skip "BOUCLE_OPS_OBSERVE_PUBKEY (secret exists, public value unreadable — pass --ops-observe-key-path to republish)"
+  fi
+  if [ -n "${apply_parts:-}" ]; then
+    # shellcheck disable=SC2086 # <type> <key> are two fields by contract
+    apply_pubkey_line="$(ops_authorized_key_line "$OPS_RUNNER_IP" $apply_parts boucle-apply)"
+  else
+    apply_pubkey_line="$(ops_ci_public_var_get BOUCLE_OPS_APPLY_PUBKEY)"
+  fi
+  if [ -n "${apply_pubkey_line:-}" ]; then
+    ops_ci_public_var_set BOUCLE_OPS_APPLY_PUBKEY "$apply_pubkey_line"
+    echo "  authorized_keys (apply):"
+    printf '%s\n' "$apply_pubkey_line" | sed 's/^/    /'
+  else
+    log_skip "BOUCLE_OPS_APPLY_PUBKEY (secret exists, public value unreadable — pass --ops-apply-key-path to republish)"
+  fi
+  echo ""
+}
+
+if [ "$PROFILE_ACTIVE" = "ops" ]; then
+  ops_provision
+  ops_pin_host_keys || true
+  ops_commit_pins || true
+  echo ""
+fi
 
 # ── 5. Bot Member — GitLab only (GitHub uses the PAT directly) ───────
 if [ "$FORGE" = "gitlab" ]; then
@@ -1901,30 +2875,33 @@ if [ "$FORGE" = "gitlab" ]; then
   # ── 5b. Bot ID + Username CI variables ───────────────────────────────
   echo "=== Bot CI Variables ==="
 
+  # BOUCLE_BOT_ID — operator-provided (--bot-id, class 2): always written, and
+  # an upsert so a changed bot id replaces the old one instead of failing.
   if [ -n "$BOT_ID" ]; then
-    EXISTING_BOT_ID_VAR=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/BOUCLE_BOT_ID" 2> /dev/null | jq -r '.value // empty' || true)
-    if [ "$EXISTING_BOT_ID_VAR" = "$BOT_ID" ]; then
-      log_skip "BOUCLE_BOT_ID CI variable (already $BOT_ID)"
-    else
-      run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/variables -f key=BOUCLE_BOT_ID -f value=$BOT_ID -f masked=false -f protected=false >/dev/null"
-      log_pass "BOUCLE_BOT_ID CI variable set to $BOT_ID"
-    fi
+    setup_var_set BOUCLE_BOT_ID "$BOT_ID"
+    setup_var_report BOUCLE_BOT_ID "$BOT_ID"
   else
     log_skip "BOUCLE_BOT_ID CI variable (no --bot-id provided; before_script will resolve by username)"
   fi
 
-  EXISTING_BOT_USERNAME_VAR=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/BOUCLE_BOT_USERNAME" 2> /dev/null | jq -r '.value // empty' || true)
-  if [ "$EXISTING_BOT_USERNAME_VAR" = "$BOT_USERNAME" ]; then
-    log_skip "BOUCLE_BOT_USERNAME CI variable (already $BOT_USERNAME)"
+  # BOUCLE_BOT_USERNAME — operator-provided via --bot-username/env (class 2) or
+  # the installer's 'up-bot' default (class 3, kept on a re-run).
+  if [ "$BOT_USERNAME_EXPLICIT" = "true" ]; then
+    setup_var_set BOUCLE_BOT_USERNAME "$BOT_USERNAME"
+    setup_var_report BOUCLE_BOT_USERNAME "$BOT_USERNAME"
   else
-    run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/variables -f key=BOUCLE_BOT_USERNAME -f value=$BOT_USERNAME -f masked=false -f protected=false >/dev/null"
-    log_pass "BOUCLE_BOT_USERNAME CI variable set to $BOT_USERNAME"
+    setup_var_derived BOUCLE_BOT_USERNAME "$BOT_USERNAME"
   fi
 
   # BOUCLE_MONO_USER — one account owns both the issues and the loop.
+  # Operator-chosen is class 2; auto-detected (no --bot-id) is class 3.
   if [ "$MONO_USER" = "true" ]; then
-    run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/variables -f key=BOUCLE_MONO_USER -f value=true -f masked=false -f protected=false >/dev/null"
-    log_pass "BOUCLE_MONO_USER CI variable set to true"
+    if [ "$MONO_USER_EXPLICIT" = "true" ]; then
+      setup_var_set BOUCLE_MONO_USER true
+      setup_var_report BOUCLE_MONO_USER true
+    else
+      setup_var_derived BOUCLE_MONO_USER true
+    fi
   fi
 
   # BOUCLE_TOKEN — from --bot-token (section 1) or from the service-account
@@ -2046,6 +3023,7 @@ if [ -z "$CF_TOKEN" ]; then
   log_skip "CF Pages project (no --cf-token provided — Cloudflare is opt-in, not the default)"
 elif [ -n "$CF_TOKEN" ]; then
   export CLOUDFLARE_API_TOKEN="$CF_TOKEN"
+  CF_PROJECT_NAME_PROVIDED="${CF_PROJECT_NAME:-}"
   CF_PROJECT_NAME="${CF_PROJECT_NAME:-$(echo "$PROJECT" | sed 's|.*/||' | sed 's/\.[a-z]*$//')}"
   if npx wrangler pages project list 2> /dev/null | grep -q "$CF_PROJECT_NAME"; then
     log_skip "CF Pages project already exists"
@@ -2057,20 +3035,10 @@ elif [ -n "$CF_TOKEN" ]; then
       log_fail "CF Pages project creation failed"
     fi
   fi
-  # Store the CF Pages project name as BOUCLE_DEPLOY_PROJECT CI variable/secret
-  if [ "$FORGE" = "gitlab" ]; then
-    EXISTING=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/BOUCLE_DEPLOY_PROJECT" 2> /dev/null | jq -r '.key // empty' || true)
-    if [ -n "$EXISTING" ]; then
-      log_skip "BOUCLE_DEPLOY_PROJECT already exists"
-    else
-      run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/variables -f key=BOUCLE_DEPLOY_PROJECT -f value=$CF_PROJECT_NAME -f masked=false -f protected=false >/dev/null"
-      log_pass "BOUCLE_DEPLOY_PROJECT set to '$CF_PROJECT_NAME'"
-    fi
-  else
-    # GitHub: use variable
-    run "GH_TOKEN=\"$BOT_TOKEN\" gh variable set BOUCLE_DEPLOY_PROJECT --repo \"$PROJECT_ID\" --body \"$CF_PROJECT_NAME\" 2>/dev/null"
-    log_pass "BOUCLE_DEPLOY_PROJECT set to '$CF_PROJECT_NAME' (vars)"
-  fi
+  # Store the CF Pages project name as BOUCLE_DEPLOY_PROJECT CI variable/secret.
+  # An operator-supplied CF_PROJECT_NAME (class 2) always wins; the name derived
+  # from the repository is a first-install default (class 3) a re-run keeps.
+  setup_var_env_or_default BOUCLE_DEPLOY_PROJECT "$CF_PROJECT_NAME_PROVIDED" "$CF_PROJECT_NAME"
 else
   log_skip "CF Pages project (no --cf-token)"
 fi

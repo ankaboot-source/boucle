@@ -29,6 +29,7 @@ never touch the engine itself.
   - [Running without a bot account (mono-user)](#running-without-a-bot-account-mono-user)
   - [Advanced — dedicated runners](#advanced--dedicated-runners)
   - [Advanced — non-site installs](#advanced--non-site-installs)
+  - [Advanced — ops installs](#advanced--ops-installs)
 - [🗺️ Roadmap](#-roadmap)
 - [⚖️ License](#-license)
 - [📚 Docs](#-docs)
@@ -81,7 +82,8 @@ A harness made for humans, by an indie product builder for product builders.
   own pipeline (`external` mode).
 - **Three review modes** — `preview` (test the deployed preview), `diff`
   (review the MR diff + check suites), `screenshot` (grade screenshots via a
-  vision model).
+  vision model). A preview is published only when a deterministic rule over
+  the changed paths says the change may touch the front.
 - **Do-Not-Disturb** — opt-in quiet window: the spec gate is auto-validated,
   the loop runs autonomously up to the MR.
 - **Observability in the issue** — `/boucle status`, `/boucle log`,
@@ -168,7 +170,19 @@ curl -fsSL https://raw.githubusercontent.com/ankaboot-source/boucle/main/install
 ```
 
 `bin/setup` is idempotent — re-run it to change the bot, the runner tag
-(`--runner-tag`), or the allow list (`--allowed-users`).
+(`--runner-tag`), or the allow list (`--allowed-users`). A re-run MUST NOT
+replace a repository variable you configured: the installer writes its own
+defaults and its machine-detected values (timezone, fallback models, default
+runner) only when the variable does not exist yet, and prints one
+`  = <NAME> kept (existing value)` line per kept variable. A profile preset and
+any value passed in the run (`--flag` or `BOUCLE_*` environment variable) ARE
+written — that is what the re-run was asked to change. `BOUCLE_E2E_COMMAND` is
+the one preset value a re-run does not replace: the `ops` preset writes it only
+when the variable does not exist yet, so your own e2e command survives a re-run
+that passes no command. `bin/setup` reads the
+forge's variable names once per run and stops before writing anything when that
+listing fails, rather than guess between replacing a configured value and
+skipping a first-install default.
 
 ### Prerequisite
 
@@ -503,9 +517,18 @@ BOUCLE_RUNS_ON = ["self-hosted", "linux", "x64"]
 ```
 
 **GitLab.** Agent jobs run on the pre-baked
-`docker.io/ankabootops/boucle-agents` image (node 22, glab, jcode, chromium,
-agent-browser, mermaid/jsdom, python3, make/g++, codebase-memory-mcp), so
-docker executors skip the toolchain download. Every job pins `tags: []` to
+`docker.io/ankabootops/boucle-agents` image (node 22, glab, jcode, moli,
+mermaid/jsdom, python3, make/g++, codebase-memory-mcp), so
+docker executors skip the toolchain download. The image is rebuilt by the
+`agents-image` job of `.github/workflows/boucle.yml` whenever one of its
+inputs changes on the default branch — the Dockerfile, or a file whose pin
+it must match — and published as `:<commit>` and `:latest`. A human may also
+publish on demand by running the workflow with `BOUCLE_ROLE=agents-image`,
+which rebuilds unconditionally. Pushing needs the
+two repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`; without
+them the job builds and verifies the image, then fails naming the missing
+secret, so a stale image is never a quiet state (`bin/check-agents-image`
+compares a published image with the Dockerfile). Every job pins `tags: []` to
 stay on a docker runner: a shell executor ignores `image:` entirely, and the
 `before_script` reinstalls glab/jcode/node but *not* the browser and diagram
 toolchain, which exists only in the image.
@@ -553,10 +576,57 @@ evidence and the exact variables it will set), waits for a 👍/👎 reaction or
 run is burned while it waits. See [LOOP.md](LOOP.md) §First-issue profile
 determination (#186).
 
+### Advanced — ops installs
+
+An ops consumer runs boucle against a real fleet over SSH. The `ops` profile
+is the `infra` preset plus forge hardening: release tags that only the
+configured release actor can create on GitHub (Maintainers only on GitLab), a
+Maintainer-only default branch, three environment-scoped SSH identities and
+pinned host keys.
+
+```bash
+.boucle/bin/setup --profile ops \
+  --ops-runner-tag <dedicated-runner-label> \
+  --ops-release-actor <github-login> \
+  --ops-runner-ip <stable-egress-ip> \
+  --ops-hosts host1.example.org,host2.example.org \
+  --ops-accept-fingerprints
+```
+
+`--ops-release-actor` (or `BOUCLE_OPS_RELEASE_ACTOR`) names the only GitHub
+account allowed to create release tags. On a single-account installation
+name your own account; where the loop has its own account, name the person
+who releases, never the loop's account.
+
+The install refuses before provisioning when `BOUCLE_OPS_RUNS_ON` is unset,
+when `BOUCLE_AUTOMERGE_ENABLED=true`, when the release-tag pattern would also
+match the worker's `boucle/*/discarded-*` tags, when GitHub has no resolvable
+`BOUCLE_OPS_RELEASE_ACTOR`, or when the GitHub plan
+cannot scope a secret to an environment. It names every violated gate and
+changes nothing.
+
+Setup prints the two public keys as complete `authorized_keys` lines and
+publishes them as the ordinary variables `BOUCLE_OPS_OBSERVE_PUBKEY` and
+`BOUCLE_OPS_APPLY_PUBKEY`. Install those lines on the fleet hosts; the private
+keys exist only as environment-scoped secrets and are never printed. The
+collector and apply jobs use them to tell the human exactly what is missing.
+
+Re-run setup to refresh the public variables in place; the private keys are
+never regenerated unless you pass `--ops-observe-key-path` or
+`--ops-apply-key-path`. Verify the tag guard with
+`.boucle/bin/setup --profile ops --verify` and audit the whole contract with
+`.boucle/bin/doctor --audit`. See [LOOP.md](LOOP.md) §Ops setup and forge
+protection (`bin/setup --profile ops`, #203).
+
 ## 🗺️ Roadmap
 
-- [ ] **servo rendering** — migrate preview rendering from Puppeteer to
-      [servo](https://github.com/servo/servo) (Rust-native, no Chromium)
+- [x] **Rust-native rendering** — preview rendering and the functional
+      parcours run on [Moli](https://github.com/lexmount/moli) (V8 +
+      Servo/Stylo + Taffy + Parley in one binary). No Chromium, no Node on
+      the browser path: one `moli fetch` per viewport for a capture, and
+      WebDriver Classic over `curl` + `jq` for the parcours. Measured at
+      11.05 s / 89 MB / 2 processes against 20.35 s / 909 MB / 13 for the
+      Chromium + `agent-browser` path it replaced (#391).
 - [ ] **cost estimate** — per-issue token-cost estimate and tracking
 
 ## ⚖️ License
