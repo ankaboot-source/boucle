@@ -1281,6 +1281,13 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_PREVIEW_MARKER_PATH` | `__boucle_commit__.txt` | SHA marker probe path (relative to URL root). |
 | `BOUCLE_PREVIEW_PROPAGATION_WAIT` | `60` | Seconds to wait for preview CDN propagation. |
 | `BOUCLE_PREVIEW_DISABLE` | `false` | Skip the visual preview in triage entirely: `true` or `false`. |
+| `BOUCLE_DIAGRAM_SYNTAX_GATE` | `true` | Run the Mermaid parser over every `mermaid` fence in a spec comment and block spec-review on a parse error (`bin/check-mermaid`). Fail-open: the gate passes when the parser is unavailable. |
+| `BOUCLE_DIAGRAM_SYNTAX_MAX_RETRIES` | `2` | Failed diagram-syntax rounds after which the spec goes to the human as-is instead of re-triggering triage. |
+| `BOUCLE_MERMAID_BIN` | *(empty)* | Explicit `merman-cli` binary for the diagram gate (a path or a command name). Unset: `merman-cli` on PATH, then `$BOUCLE_MERMAID_CACHE`, then a download of the pinned release. |
+| `BOUCLE_MERMAID_COMPAT` | `mermaid-12` | Mermaid input semantics the parser applies. The forge renders mermaid.js 12.x; change it only when the forge's version changes. |
+| `BOUCLE_MERMAID_CACHE` | `/tmp/boucle-mermaid` | Directory holding the pinned release's `merman-cli` (as `merman-cli-<version>`), downloaded by an earlier run on this runner. Keyed by the release: a pin bump never reuses the previous binary. |
+| `BOUCLE_MERMAID_INSTALL` | `true` | Let the diagram gate download the pinned `merman-cli` release when the binary is neither overridden, on PATH nor cached. `false` forbids that network use. |
+| `BOUCLE_MERMAID_TIMEOUT_MS` | `20000` | Time limit for the parse of one fence. A parse over it is a WARN for that fence, never a FAIL. |
 | `BOUCLE_PREVIEW_VIEWPORTS` | `390x844,1440x900` | Viewports rendered for the triage mockup, comma-separated `WxH`. One screenshot per entry, labelled by device class in the triage comment. Total bytes respect `BOUCLE_IMAGE_TOTAL_MAX_BYTES`; a malformed entry is skipped, and one failing viewport never loses the others. |
 | `BOUCLE_PREVIEW_SETTLE_MS` | `1200` | Milliseconds to wait after `networkidle` before capturing a screenshot, so CSS/JS entrance animations (fade-in, slide-up) finish before the capture. Covers typical 300–800 ms entrance animations with headroom. Set `0` to disable the settle (capture immediately after network idle). |
 | `BOUCLE_PREVIEW_SWEEP_BUDGET_MS` | `10000` | Total milliseconds the pre-capture scroll sweep may take, per viewport. Moli evaluates the sweep under an internal deadline that `--timeout-ms` does NOT raise: a sweep that overruns it fails the whole viewport, so the renderer trades settle time, then step count, to stay inside this budget. |

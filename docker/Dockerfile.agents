@@ -20,14 +20,16 @@
 #   - moli 1.1.36                   — Rust browser: bin/render-preview (triage
 #                                     preview, worker screenshots) and
 #                                     bin/nav-assert (functional parcours)
-#   - mermaid + jsdom               — bin/check-mermaid (diagram syntax gate)
+#   - merman-cli 0.14.0             — bin/check-mermaid (diagram syntax gate)
 #
 # The glab and jcode pins MUST match JCODE_VER / GLAB_VER in .gitlab-ci.yml's
-# before_script, mermaid/jsdom MUST match bin/check-mermaid's defaults, and
-# MOLI_VERSION MUST match the BOUCLE_MOLI_VERSION default in bin/lib/moli.sh.
-# Those guards reinstall on a version mismatch, so a stale pin here does not
-# break the job — it silently re-downloads the binary on EVERY run and the
-# image stops paying for itself. test/runner-toolchain.bats fails on drift.
+# before_script, MOLI_VERSION MUST match the BOUCLE_MOLI_VERSION default in
+# bin/lib/moli.sh, and MERMAN_VERSION / MERMAN_SHA256 MUST match the pins in
+# bin/check-mermaid: that script downloads the same release when the binary is
+# not on PATH. Those guards reinstall on a version mismatch, so a stale pin
+# here does not break the job — it silently re-downloads the binary on EVERY
+# run and the image stops paying for itself. test/runner-toolchain.bats fails
+# on drift.
 #
 # NOTE: lib/boucle.sh is sourced from ${CI_PROJECT_DIR} at job runtime,
 # it is NOT baked into the image (it ships with each consumer repo).
@@ -146,32 +148,36 @@ RUN mkdir -p /tmp/moli \
     && rm -rf /tmp/moli \
     && moli --version
 
-# mermaid + jsdom — the parser bin/check-mermaid runs the spec's `## Diagram`
-# section through (the diagram syntax gate). Baked in for the same reason as
-# moli above: without it every triage job that carries a diagram would
-# npm-install ~180 MB before it could answer a yes/no question. jsdom is not
-# optional — mermaid.parse() sanitizes labels through DOMPurify, which throws
-# on every flowchart when there is no DOM, and the gate would then report
-# every valid diagram as broken.
-# Pinned: mermaid's grammar changes between minors, and an unpinned parser
-# means the gate's verdict drifts under the loop without a commit. Keep these
-# in sync with the defaults in bin/check-mermaid.
-ARG MERMAID_VERSION=12.0.0
-ARG JSDOM_VERSION=30.0.1
-RUN npm install -g "mermaid@${MERMAID_VERSION}" "jsdom@${JSDOM_VERSION}"
+# merman-cli — the Mermaid parser bin/check-mermaid runs the spec's `## Diagram`
+# section through (the diagram syntax gate). One static binary replaces the
+# mermaid + jsdom npm globals they used to be (226 MB across 104 packages): the
+# gate needs a parser, not a renderer, and it used to npm-install that whole
+# tree before it could answer a yes/no question. Baked in so a triage job that
+# carries a diagram downloads nothing at job time.
+# Pinned: the parser's verdicts must not drift under the loop without a commit.
+# The archive is checked against its published sha256 before anything in it is
+# extracted, and extracted into a dedicated empty directory.
+# `merman-cli --version` makes the build fail HERE, not at job time, if the
+# release layout or the binary's runtime dependencies are broken.
+ARG MERMAN_VERSION=0.14.0
+ARG MERMAN_SHA256=5f53c75e1db9dbccaf7ea539dd635ec4617119b2bf193c26b4b8b9c565d8991a
+RUN mkdir -p /tmp/merman \
+    && curl -fsSL "https://github.com/Latias94/merman/releases/download/v${MERMAN_VERSION}/merman-cli-x86_64-unknown-linux-gnu.tar.xz" -o /tmp/merman/merman-cli.tar.xz \
+    && echo "${MERMAN_SHA256}  /tmp/merman/merman-cli.tar.xz" | sha256sum -c - \
+    && tar -xJf /tmp/merman/merman-cli.tar.xz -C /tmp/merman \
+    && install -m 0755 /tmp/merman/merman-cli-x86_64-unknown-linux-gnu/merman-cli /usr/local/bin/merman-cli \
+    && rm -rf /tmp/merman \
+    && merman-cli --version
 
 # Every tool a job expects from this image, asserted once. The failure this
 # prevents is not a missing package — it is a job that runs for ten minutes
 # and dies on `make: not found` in a log that never names the image.
 RUN set -eu; \
     for t in node npm git jq curl python3 make g++ tar xz pgrep unzip \
-             moli glab gh jcode; do \
+             moli glab gh jcode merman-cli; do \
       command -v "$t" > /dev/null 2>&1 || { echo "MISSING: $t" >&2; exit 1; }; \
     done; \
     [ -x /usr/bin/time ] || { echo "MISSING: /usr/bin/time" >&2; exit 1; }; \
-    for m in mermaid jsdom; do \
-      [ -d "$(npm root -g)/$m" ] || { echo "MISSING: npm global $m" >&2; exit 1; }; \
-    done; \
     echo "toolchain ok"
 
 # default env for all boucle jobs
