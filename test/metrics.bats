@@ -1844,3 +1844,64 @@ digest_liveness_run() {
   assert_output --partial "1 issue(s)"
   refute_output --partial "2 issue(s)"
 }
+
+# ── A rejected push names its failure (#434) ──────────────────────────────
+#
+# The append discarded the stderr of `git fetch` and `git push`, so a job
+# token the forge refuses, a lost push race and an unreachable remote all
+# read the same: "not writable". The operator had nothing to act on and the
+# health row said `git_append_failed` and nothing more.
+
+@test "append: a refused credential is named, with git's reason and without the secret (#434)" {
+  lib
+  health_fixture
+  metrics_remote
+  run bash -c "cd '$TMP/work' && . '$REPO/lib/boucle.sh' 2>/dev/null;
+    git() {
+      [ \"\$1\" = push ] || { command git \"\$@\"; return; }
+      echo 'remote: HTTP Basic: Access denied' >&2
+      echo \"fatal: Authentication failed for 'https://up-bot:SECRET@gitlab.example.com/up/x.git'\" >&2
+      return 128
+    }
+    BOUCLE_WORKSPACE='$TMP' boucle_metrics_sync_health 7 2>&1"
+  assert_success
+  assert_output --partial "credential_rejected"
+  assert_output --partial "Authentication failed"
+  refute_output --partial "SECRET"
+}
+
+@test "publish: the failure event carries the class of the push error (#434)" {
+  lib
+  health_fixture
+  metrics_remote
+  run bash -c "cd '$TMP/work' && . '$REPO/lib/boucle.sh' 2>/dev/null;
+    git() {
+      [ \"\$1\" = push ] || { command git \"\$@\"; return; }
+      echo 'remote: GitLab: You are not allowed to push code to this project.' >&2
+      return 1
+    }
+    BOUCLE_WORKSPACE='$TMP' boucle_metrics_publish 7 done 2>&1"
+  assert_success
+  assert_output --partial "credential_rejected"
+  run grep '"event":"metrics_publish"' "$TMP/.boucle-state/7/health.jsonl"
+  assert_success
+  assert_output --partial '"reason":"git_append_failed"'
+  assert_output --partial '"push_error":"credential_rejected"'
+}
+
+@test "push class: a lost race, a hook and an unreachable remote are told apart" {
+  lib
+  err="$TMP/push.err"
+  printf '! [rejected] abc..def  boucle/metrics -> boucle/metrics (non-fast-forward)\n' > "$err"
+  run boucle_metrics_push_class "$err"
+  assert_output "push_rejected_non_fast_forward"
+  printf 'remote: error: GH006: Protected branch update failed for refs/heads/main\n' > "$err"
+  run boucle_metrics_push_class "$err"
+  assert_output "push_declined_by_hook"
+  printf "fatal: unable to access 'https://x.example/': Could not resolve host: x.example\n" > "$err"
+  run boucle_metrics_push_class "$err"
+  assert_output "remote_unreachable"
+  : > "$err"
+  run boucle_metrics_push_class "$err"
+  assert_output "push_rejected"
+}

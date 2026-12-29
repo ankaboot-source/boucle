@@ -780,3 +780,93 @@ SCRIPT
   done
   rm -rf "$tmp"
 }
+
+# ── Issue lists: a JSON array on EVERY exit path (#434) ───────────────────
+#
+# glab api prints the response body on stdout even when it exits non-zero.
+# The old `glab api … || echo "[]"` therefore appended "[]" AFTER an error
+# body, and GitLab's throttle page is plain text: the stream handed to the
+# caller was `Retry later[]`. jq died on it, and under `set -euo pipefail`
+# the doctor died with jq's exit code on every full sweep.
+
+@test "gitlab forge_issue_list_by_label: a throttled forge (plain-text body, non-zero exit) yields []" {
+  run bash -c '
+    set -euo pipefail
+    BOUCLE_PROJECT_ID="122739"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    glab() { printf "Retry later"; echo "glab: 429 Too Many Requests (HTTP 429)" >&2; return 1; }
+    source bin/forge/gitlab.sh
+    forge_issue_list_by_label "boucle:human" opened 2>/dev/null
+  '
+  assert_success
+  assert_output "[]"
+}
+
+@test "gitlab forge_issue_list_by_label: a degraded list says the forge reason on stderr" {
+  # "[]" without a word is an empty project to every caller; the operator
+  # must be able to tell a throttle from a project with no such issue.
+  run bash -c '
+    BOUCLE_PROJECT_ID="122739"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    glab() { printf "Retry later"; echo "glab: 429 Too Many Requests (HTTP 429)" >&2; return 1; }
+    source bin/forge/gitlab.sh
+    forge_issue_list_by_label "boucle:human" opened 2>&1 1>/dev/null
+  '
+  assert_output --partial "[boucle] skip:"
+  assert_output --partial "boucle%3Ahuman"
+  assert_output --partial "429"
+}
+
+@test "gitlab forge_issue_list_by_label: a JSON error object is not a list" {
+  run bash -c '
+    set -euo pipefail
+    BOUCLE_PROJECT_ID="122739"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    glab() { printf "{\"message\":\"403 Forbidden\"}"; echo "glab: forbidden (HTTP 403)" >&2; return 1; }
+    source bin/forge/gitlab.sh
+    forge_issue_list_by_label "boucle:human" opened 2>/dev/null
+  '
+  assert_success
+  assert_output "[]"
+}
+
+@test "gitlab forge_issue_list_by_label: a JSON error object with a zero glab exit is still not a list" {
+  # The body decides, not the exit code: a proxy can hand back an error
+  # document with a 2xx status.
+  run bash -c '
+    set -euo pipefail
+    BOUCLE_PROJECT_ID="122739"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    glab() { printf "{\"message\":\"403 Forbidden\"}"; return 0; }
+    source bin/forge/gitlab.sh
+    forge_issue_list_by_label "boucle:human" opened 2>/dev/null
+  '
+  assert_success
+  assert_output "[]"
+}
+
+@test "gitlab forge_issue_list_by_label: a valid list passes through untouched and silently" {
+  run bash -c '
+    set -euo pipefail
+    BOUCLE_PROJECT_ID="122739"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    glab() { printf "[{\"iid\":129,\"labels\":[\"boucle:human\"]}]"; return 0; }
+    source bin/forge/gitlab.sh
+    forge_issue_list_by_label "boucle:human" opened 2>&1
+  '
+  assert_success
+  assert_output '[{"iid":129,"labels":["boucle:human"]}]'
+}
+
+@test "gitlab forge_issue_list_all: a throttled forge yields [] without an error status" {
+  run bash -c '
+    set -euo pipefail
+    BOUCLE_PROJECT_ID="122739"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    glab() { printf "Retry later"; return 1; }
+    source bin/forge/gitlab.sh
+    forge_issue_list_all opened 2>/dev/null
+  '
+  assert_success
+  assert_output "[]"
+}

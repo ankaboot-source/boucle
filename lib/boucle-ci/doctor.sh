@@ -150,6 +150,30 @@ doctor_intake_summary() {
   echo "[boucle:intake] 24h: ${webhook:-?} webhook events, ${role:-?} role pipelines${bound}"
 }
 
+# doctor_issue_ids <label_csv> [state]
+#
+# The issue ids carrying <label_csv> (any forge), one per line, digits
+# only — and ALWAYS an answer. A forge backend degrades a list it could
+# not get to `[]` and says why on stderr ([boucle] skip: …); this helper
+# is the second lock, because the doctor runs under `set -euo pipefail`:
+# a caller piping the list into jq itself hands jq's exit status to
+# errexit, and one throttled call (GitLab answers 429 with the plain-text
+# "Retry later") aborted every full sweep of a GitLab consumer (#434) —
+# nothing after that scan was recovered again. Read every label list through
+# this helper: a scan skipped for one pass is recovered by the next one.
+doctor_issue_ids() {
+  local label_csv="${1:-}" state="${2:-opened}" ids
+  if ! ids=$(forge_issue_list_by_label "$label_csv" "$state" \
+    | jq -r 'if type == "array" then .[] | (.iid // .number // empty) else error("not a JSON array") end' \
+      2> /dev/null); then
+    echo "[boucle] skip: issue list (label=$label_csv, state=$state) — the forge did not deliver a JSON array; this scan is skipped this pass" >&2
+    ids=""
+  fi
+  # Only the ids survive the filter above: a forge handing anything but a
+  # non-negative integer yields nothing the scans below can iterate.
+  printf '%s\n' "$ids" | grep -xE '[0-9]+' || true
+}
+
 boucle_ci_doctor() {
   # Disable pipefail: grep in $(...) exits 1 on no-match, killing the script
   # under set -eo pipefail. Without pipefail, the var is just empty (which
@@ -238,7 +262,9 @@ boucle_ci_doctor() {
     for label in boucle:triage boucle:working boucle:review boucle:todo \
       boucle:blocked boucle:human boucle:approval boucle:spec-review \
       boucle:needs-info boucle:split; do
-      out="${out}$(forge_issue_list_by_label "$label" opened 2> /dev/null \
+      # The forge's own skip line stays visible: a throttled list narrows the
+      # fingerprint and is worth a word when it triggers a full sweep.
+      out="${out}$(forge_issue_list_by_label "$label" opened \
         | jq -r --arg l "$label" '.[] | "\($l):\(.iid // .number):\(.updated_at // "")"' 2> /dev/null || true)
 "
     done
@@ -409,8 +435,7 @@ boucle_ci_doctor() {
   # answered the blocking questions. If the issue still has
   # boucle:needs-info, the triage pipeline was canceled/orphaned — re-trigger.
   # GitHub issues expose .number instead of .iid — extract either.
-  NEEDS_INFO_ISSUES=$(forge_issue_list_by_label "boucle:needs-info" opened \
-    | jq -r '.[] | .iid // .number')
+  NEEDS_INFO_ISSUES=$(doctor_issue_ids "boucle:needs-info" opened)
 
   for IID in $NEEDS_INFO_ISSUES; do
     echo "Checking #$IID (boucle:needs-info)..."
@@ -460,8 +485,7 @@ boucle_ci_doctor() {
   # re-triggers the worker (which relabels to boucle:working, clearing it);
   # a human reply re-triggers triage (amendment, NOT approval — see A2,
   # LESSONS.yml lesson #83). Triage re-posts the spec at boucle:spec-review.
-  SPEC_REVIEW_ISSUES=$(forge_issue_list_by_label "boucle:spec-review" opened \
-    | jq -r '.[] | .iid // .number')
+  SPEC_REVIEW_ISSUES=$(doctor_issue_ids "boucle:spec-review" opened)
 
   for IID in $SPEC_REVIEW_ISSUES; do
     echo "Checking #$IID (boucle:spec-review) for spec approval..."
@@ -620,8 +644,7 @@ boucle_ci_doctor() {
   # `first`) is older than 15 min AND the boucle:triage label itself was
   # applied more than 15 min ago (triage may still be in progress before
   # it has posted anything).
-  TRIAGE_ISSUES=$(forge_issue_list_by_label "boucle:triage" opened \
-    | jq -r '.[] | .iid // .number')
+  TRIAGE_ISSUES=$(doctor_issue_ids "boucle:triage" opened)
 
   for IID in $TRIAGE_ISSUES; do
     echo "Checking #$IID (boucle:triage) for stuck pipeline..."
@@ -687,7 +710,8 @@ boucle_ci_doctor() {
   # GitHub issue labels are objects (.name), GitLab labels are strings —
   # normalize in jq so the boucle:-prefix filter works on both backends.
   UNLABELED_ISSUES=$(forge_issue_list_all opened \
-    | jq -r '[.[] | select(.labels | map(if type == "string" then . else .name end) | map(startswith("boucle:")) | any | not)] | .[] | .iid // .number')
+    | jq -r '[.[] | select(.labels | map(if type == "string" then . else .name end) | map(startswith("boucle:")) | any | not)] | .[] | .iid // .number' \
+      2> /dev/null) || UNLABELED_ISSUES=""
 
   for IID in $UNLABELED_ISSUES; do
     echo "Checking #$IID (no boucle label) for orphaned triage..."
@@ -772,15 +796,12 @@ boucle_ci_doctor() {
   # BOUCLE_STALENESS_THRESHOLD, default 300s/5min) with no matching role
   # pipeline currently running.
   echo "Scanning for stuck boucle:working / boucle:review / boucle:blocked issues..."
-  STUCK_WORKING=$(forge_issue_list_by_label "boucle:working" opened \
-    | jq -r '.[] | .iid // .number')
-  STUCK_REVIEW=$(forge_issue_list_by_label "boucle:review" opened \
-    | jq -r '.[] | .iid // .number')
+  STUCK_WORKING=$(doctor_issue_ids "boucle:working" opened)
+  STUCK_REVIEW=$(doctor_issue_ids "boucle:review" opened)
 
   # Stuck blocked issues: a blocked issue whose parent is closed is
   # orphaned — its deps (siblings) will never close. Close it + boucle:done.
-  STUCK_BLOCKED=$(forge_issue_list_by_label "boucle:blocked" opened \
-    | jq -r '.[] | .iid // .number')
+  STUCK_BLOCKED=$(doctor_issue_ids "boucle:blocked" opened)
   for IID in $STUCK_BLOCKED; do
     BLOCK_PARENT_IID=$(forge_issue_get "$IID" \
       | jq -r '.description // empty' | awk '/^## Parent issue[[:space:]]*$/{f=1;next}/^## /{f=0}f' | grep -oE '#[0-9]+' | head -1 | tr -d '#')
@@ -802,7 +823,7 @@ boucle_ci_doctor() {
   if [ "$MAX_PARALLEL" -gt 0 ] 2> /dev/null; then
     WORKING_COUNT=$(forge_issue_count_by_label "boucle:working" opened)
     if [ "$WORKING_COUNT" -lt "$MAX_PARALLEL" ]; then
-      TODO_ISSUES=$(forge_issue_list_by_label "boucle:todo" opened | jq -r '.[] | .iid // .number')
+      TODO_ISSUES=$(doctor_issue_ids "boucle:todo" opened)
       for IID in $TODO_ISSUES; do
         # Re-check working count each iteration (a previous trigger may have flipped it).
         WORKING_COUNT=$(forge_issue_count_by_label "boucle:working" opened)
@@ -1035,8 +1056,7 @@ boucle_ci_doctor() {
   # longer than STALENESS, re-trigger the merger. The merger is idempotent
   # (rebase + push + merge or MWPS), so a re-trigger is always safe.
   echo "Scanning for stuck boucle:merging issues..."
-  STUCK_MERGING=$(forge_issue_list_by_label "boucle:merging" opened \
-    | jq -r '.[] | .iid // .number')
+  STUCK_MERGING=$(doctor_issue_ids "boucle:merging" opened)
   for IID in $STUCK_MERGING; do
     echo "Checking #$IID (boucle:merging) for stuck merger..."
     # Active-pipeline guard: skip if a merger pipeline for this issue is
@@ -1146,8 +1166,7 @@ boucle_ci_doctor() {
   for LABEL in boucle:triage boucle:needs-info boucle:spec-review \
     boucle:todo boucle:working boucle:review boucle:approval \
     boucle:merging boucle:split boucle:blocked; do
-    CLOSED_STUCK=$(forge_issue_list_by_label "$LABEL" closed \
-      | jq -r '.[] | .iid // .number')
+    CLOSED_STUCK=$(doctor_issue_ids "$LABEL" closed)
     for IID in $CLOSED_STUCK; do
       echo "  → #$IID: closed but stuck at $LABEL — recovery"
       # Check for a merged MR on the branch (GitHub auto-close race).
@@ -1227,8 +1246,7 @@ boucle_ci_doctor() {
   echo "Scanning boucle:human + boucle:approval issues for approved MRs..."
   RECOVERY_IIDS=""
   for RECOV_LABEL in boucle:human boucle:approval; do
-    RECOV_IIDS=$(forge_issue_list_by_label "$RECOV_LABEL" opened \
-      | jq -r '.[] | .iid // .number')
+    RECOV_IIDS=$(doctor_issue_ids "$RECOV_LABEL" opened)
     RECOVERY_IIDS="$RECOVERY_IIDS $RECOV_IIDS"
   done
 
@@ -1316,8 +1334,7 @@ boucle_ci_doctor() {
   # sub-issues are closed. This is the fallback cascade for sub-issues
   # closed via MR merge (Closes #N) where the deploy-triggered e2e
   # had no BOUCLE_ISSUE context and maybe_close_parent() never ran.
-  SPLIT_PARENTS=$(forge_issue_list_by_label "boucle:split" opened \
-    | jq -r '.[] | .iid // .number')
+  SPLIT_PARENTS=$(doctor_issue_ids "boucle:split" opened)
 
   for IID in $SPLIT_PARENTS; do
     echo "Checking #$IID (boucle:split) for parent-close cascade..."
