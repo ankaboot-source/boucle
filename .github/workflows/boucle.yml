@@ -220,6 +220,11 @@ env:
   BOUCLE_ONBOARD_DOC: ${{ vars.BOUCLE_ONBOARD_DOC || 'README.md' }}
   BOUCLE_ONBOARD_EXCERPT_LINES: ${{ vars.BOUCLE_ONBOARD_EXCERPT_LINES || '40' }}
   BOUCLE_ONBOARD_USERS: ${{ vars.BOUCLE_ONBOARD_USERS || '' }}
+  # Charter bootstrap (#453) — same rule as the onboarding block above: this
+  # env map is the only path repo Variables reach the shell, so a missing line
+  # silently makes the opt-in a lie on GitHub. The doctor offers to generate a
+  # missing CONTEXT.md / DESIGN.md as one dispatched issue.
+  BOUCLE_CHARTER_BOOTSTRAP: ${{ vars.BOUCLE_CHARTER_BOOTSTRAP || 'false' }}
   # Opportunistic doctor sweep at the end of dispatch — recovery rides
   # the webhooks that arrive instead of a schedule that delivers 6.5% of
   # its firings here. "auto" (default) = on for GitHub. See

@@ -640,7 +640,12 @@ they can be lost if the working tree is reset, checked out, or if the session en
 
 ### Format
 
-- Mandatory format: `feat: <description> (#<iid>) [skip ci]`
+- Mandatory format: `feat: <description> (#<iid>)`
+  **NEVER** add `[skip ci]` (or any CI-skip marker) to a commit message: it was
+  removed deliberately because it silently disabled the `check` job — 37 of 40
+  consecutive commits reached the default branch unlinted and untested — and
+  the loop-safety it was thought to provide lives in `bin/update` and the job
+  rules instead. See [CONTEXT.md](CONTEXT.md) §7 "Technical constraints".
 - Conventional commits: `feat:`, `fix:`, `docs:`, `chore:`, `refactor:`, `test:`
 - **NEVER** rebase, merge, push or deploy from the worker — CI handles that.
 - **ALWAYS** verify `git log --oneline -1` and `git status` (clean working tree)
