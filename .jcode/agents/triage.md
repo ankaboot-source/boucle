@@ -1,7 +1,7 @@
 ---
 description: Triage agent — analyzes issues, drafts acceptance criteria, classifies size
 mode: primary
-model: ollama-cloud/glm-5.3-flash
+model: ollama-cloud/glm-5.4
 reasoning_effort: high
 temperature: 0.5
 steps: 300
