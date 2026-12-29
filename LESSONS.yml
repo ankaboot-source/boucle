@@ -1233,7 +1233,7 @@
 129:
   title: A test double must refuse what the real tool refuses
   ❌:
-  - 'DO NOT let a test double of a forge or CLI tool answer a request the real tool rejects. A catch-all arm that prints an empty success, or an arm for a URL route or a flag the real API does not serve, keeps every test green while the production call fails on every real project: `bin/setup` and `bin/doctor` read the doctor-schedule marker through a route GitLab answers 404, and the `glab` double in the suite answered that very route with a variable list.'
+  - 'DO NOT let a test double of a forge or CLI tool answer a request the real tool rejects. A catch-all arm that prints an empty success, or an arm for a URL route or a flag the real API does not serve, keeps every test green while the production call fails on every real project. Observed case: `bin/setup` and `bin/doctor` read the doctor-schedule marker through a route GitLab answered 404, and the `glab` double in the suite answered that very route with a variable list.'
   - 'DO NOT derive the double''s routes from the requests the code under test makes. The request is what may be wrong; a double built from it certifies the defect instead of exposing it.'
   ✅:
   - 'DO make the double fail closed: for a request it does not know, exit non-zero and print the real tool''s error body and message, exactly as observed against the real service.'
