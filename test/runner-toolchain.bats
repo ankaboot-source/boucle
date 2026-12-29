@@ -229,3 +229,63 @@ PY
   run grep -q 'moli glab gh jcode merman-cli' "$DOCKERFILE"
   assert_success
 }
+
+# ── node: installed only when a command needs it ────────────────────────
+
+@test "preview: enabling it no longer forces a Node install" {
+  # Rendering runs through Moli (a static binary) + curl + the forge APIs:
+  # nothing on the preview path executes node/npm/npx. The Node gate must
+  # therefore not look at BOUCLE_PREVIEW_DISABLE, or a consumer whose build
+  # and deploy need neither npm nor wrangler still downloads a toolchain.
+  need_yaml
+  local gate="$BATS_TEST_TMPDIR/gate.sh"
+  run python3 - "$gate" <<'PY'
+import sys, yaml
+script = yaml.safe_load(open(".gitlab-ci.yml"))["default"]["before_script"][0]
+gate = script.split("_NEED_NODE=0", 1)[1].split('if [ "$_NEED_NODE" = "1" ]', 1)[0]
+if "BOUCLE_PREVIEW_DISABLE" in gate:
+    print("the Node gate still triggers on BOUCLE_PREVIEW_DISABLE")
+    sys.exit(1)
+with open(sys.argv[1], "w") as fh:
+    fh.write("_NEED_NODE=0\n" + gate + '\nprintf "NEED_NODE=%s\\n" "$_NEED_NODE"\n')
+PY
+  assert_success
+  run env BOUCLE_BUILD_CMD="hugo --minify" \
+    BOUCLE_DEPLOY_CMD="rsync -a public/ host:/srv" \
+    BOUCLE_PREVIEW_DISABLE=false \
+    bash "$gate"
+  assert_success
+  assert_output "NEED_NODE=0"
+}
+
+# ── deploy: npx installs the target's tool on demand ────────────────────
+
+@test "deploy: the before_script does not pre-install wrangler" {
+  # wrangler is the tool of the DEFAULT deploy target (Cloudflare Pages),
+  # not a boucle dependency: `npx --yes` fetches it on demand and the .npm
+  # cache keeps the resolved version. The old global install ran on every
+  # job and, muted with `|| true`, failed silently wherever npm could not
+  # reach the registry.
+  run grep -c 'npm install -g wrangler' .gitlab-ci.yml
+  assert_output "0"
+  run grep -c 'Installing wrangler' .gitlab-ci.yml
+  assert_output "0"
+}
+
+@test "deploy: the default command lets npx install wrangler" {
+  need_yaml
+  run python3 - <<'PY'
+import re, sys, yaml
+cmd = str(yaml.safe_load(open(".gitlab-ci.yml"))["variables"]["BOUCLE_DEPLOY_CMD"])
+expr = yaml.safe_load(open(".github/workflows/boucle.yml"))["env"]["BOUCLE_DEPLOY_CMD"]
+m = re.search(r"vars\.BOUCLE_DEPLOY_CMD \|\| '([^']*)'", expr)
+if not m:
+    print("GitHub default is not a vars fallback: %r" % expr)
+    sys.exit(1)
+for name, value in (("GitLab", cmd), ("GitHub", m.group(1))):
+    if not value.startswith("npx --yes wrangler pages deploy"):
+        print("%s default is %r, not an npx --yes wrangler deploy" % (name, value))
+        sys.exit(1)
+PY
+  assert_success
+}

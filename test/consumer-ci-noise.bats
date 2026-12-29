@@ -295,6 +295,15 @@ PY2
   assert_output "ok"
 }
 
+@test "github: no job installs the unpublished npm glab package" {
+  # The npm package `glab` was unpublished (the registry answers 404) on
+  # 2026-05-30, so `npm install -g glab 2>/dev/null || true` was a masked
+  # failure in every job: it installed nothing and still burned a registry
+  # round-trip. GitHub runners carry `gh` natively and never use glab.
+  run grep -c 'npm install -g glab' .github/workflows/boucle.yml
+  assert_output "0"
+}
+
 @test "github: every subscribed pull_request type has a router arm" {
   # The other direction: this reads the arms out of dispatch.sh rather than
   # hardcoding them, so adding an arm and forgetting the trigger (or the
