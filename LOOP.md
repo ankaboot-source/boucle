@@ -641,6 +641,49 @@ flowchart TD
     J -- no --> L[boucle:human — gate-failure or gate-timeout]
 ```
 
+#### Recipes: what to put in the gate
+
+The gate is where a consumer's **security stage** lives. boucle ships no
+scanner and names none: a scanner is a command, and the gate already runs a
+command at the MR head before any paid agent work. Pick what the project
+needs:
+
+| Concern | Command |
+|---------|---------|
+| Dependency advisories | `npm audit --audit-level=high` · `pip-audit --strict` · `cargo audit --deny warnings` |
+| Secrets in the diff | `gitleaks detect --no-banner --redact` |
+| Filesystem / image CVEs | `trivy fs --exit-code 1 --severity HIGH,CRITICAL .` |
+| Tests + types + lint | `npm ci && npm test && npm run typecheck` |
+
+A gate is **one** command, so compose with `&&` (every part must pass) or
+point at a script the repository owns — `./ci/gate.sh` — and keep the
+composition under review like any other code. A script is the better default:
+the command string lives in a CI variable, a script lives in the diff.
+
+Two properties make a command a good gate: it is **deterministic** (the same
+head yields the same exit code) and it is **actionable** (its output tells the
+worker what to change). A command that is neither belongs in the reviewer's
+evidence (`BOUCLE_REVIEW_COMMAND`), not in the gate.
+
+**The advisory trap.** A dependency auditor exits non-zero on an advisory that
+has no fix available, and the gate is fail-closed: every MR then blocks until
+someone resolves an advisory nobody can resolve. Choose one mitigation up
+front — raise the severity threshold (`--audit-level`, `--severity`), carry an
+allow-list file the scanner reads (`.trivyignore`, `audit-ci` config,
+`gitleaks` `--baseline-path`), or split the command so the advisory-only part
+cannot block. NEVER mitigate by widening the gate to `|| true` as a whole: a
+gate that cannot fail is not a gate.
+
+**A scanner that is not installed never passes.** `exit 127` is treated as an
+environment problem and escalates immediately as `gate-unavailable` instead of
+burning worker iterations — so a new gate command's first failure mode is
+reported as a harness problem, not blamed on the work. Install the scanner in
+the command itself (`npm ci`, `pip install pip-audit &&  …`) or on the runner
+image.
+
+The gate command runs with the agent job's network access — see
+§[Agent job network posture](#agent-job-network-posture).
+
 ### Command-mode e2e (`BOUCLE_E2E_COMMAND`)
 
 By default e2e probes a live URL (URL-mode). A non-static-site repo has no
@@ -1093,6 +1136,53 @@ line.
 The gate is engine-owned. To change the engine list, edit `bin/jc` upstream;
 a consumer edit is overwritten by the next `bin/update`. See
 [ARCHITECTURE.md](ARCHITECTURE.md) §5 (agent runtime).
+
+### Agent job network posture
+
+Competing agent platforms sandbox the agent process and allow-list its egress.
+boucle does not, and a reader MUST be able to learn that here rather than by
+auditing `bin/jc`.
+
+**What boucle controls.**
+
+- *The process environment* — `env -i` plus an enumerated allowlist
+  (§[Agent environment allowlist](#agent-environment-allowlist-202)). No
+  wildcard passthrough, and runner secrets that are not on the list do not
+  cross the launch line.
+- *The transcript* — the log scrub in `bin/jc` is a second, independent layer.
+- *The forge credential* — the agent holds the bot token, scoped to the bot's
+  own project access, and nothing else.
+- *On an `ops` consumer* — host credentials live only in the `ops-observe` and
+  `ops-apply` jobs. Triage, worker, reviewer and the agent e2e hold **no** host
+  credential and never run SSH (§[Fleet snapshot](#fleet-snapshot-ops-observe-204),
+  [AGENTS.md](AGENTS.md) §"Ops consumers — no host credential reaches an
+  agent"). That is a credential boundary, not a network boundary: do not read
+  one as the other.
+
+**What boucle does NOT control.** Egress from the agent job. The agent — and
+the `BOUCLE_GATE_COMMAND`, `BOUCLE_BUILD_CMD` and `BOUCLE_E2E_COMMAND` that
+run beside it — reaches whatever the runner reaches. boucle does not confine
+the process, does not proxy its traffic and does not allow-list destinations.
+
+**What the consumer controls.** The isolation seam is the **runner**, and the
+consumer owns it. Pin the loop to a dedicated runner (`BOUCLE_RUNNER_TAG`, see
+§[CI/CD variables](#cicd-variables)) and apply the network policy there — the
+same seam `ops` already uses to pin a stable egress IP
+(`BOUCLE_OPS_RUNNER_IP`). An agent job legitimately needs three destination
+families, and nothing else:
+
+1. the LLM endpoint (the provider in `config.toml`, plus any configured
+   fallback or freeride provider);
+2. the forge API and the git remote;
+3. the package registry and asset hosts the build, gate and e2e commands pull
+   from.
+
+**This is a trade-off, stated once.** boucle ships no server and adds no
+infrastructure — that is the product. A bundled sandbox would mean a bundled
+runtime to install, maintain and keep running, which is the thing boucle
+exists to avoid. The consequence is that network confinement is delegated to
+the runner instead of being provided. A consumer who needs a confined agent
+runs a confined runner; boucle does not pretend to provide it.
 
 ### Fleet snapshot: `ops-observe` (#204)
 
