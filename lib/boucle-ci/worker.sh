@@ -12,38 +12,9 @@
 #
 # All forge API calls go through forge_* functions (bin/forge/*.sh).
 # No direct glab/gh/curl calls. No CI_* or GITHUB_* variable references.
-
-# Extract one block of the triage spec's `## Criteria` section.
-#   $1 = triage comment body
-#   $2 = `### <name>` sub-header inside `## Criteria` (Acceptance,
-#        Must-haves, Non-goals)
-#   $3 = the standalone `## <name>` section the spec used before the
-#        three were grouped under `## Criteria`
-# The acceptance criteria, must-haves and non-goals were three top-level
-# sections; they are now three sub-blocks of one `## Criteria` section, so
-# the human reads one contract instead of three headers. Specs posted
-# before that change are still in flight (an issue paused at needs-info,
-# a spec awaiting approval), so the legacy section is the fallback — and
-# state.md keeps its own three sections either way, because the reviewer
-# and e2e agents read them from there.
-spec_criteria_block() {
-  local body="$1" sub="$2" legacy="$3" out
-  # The spec folds its contract inside a `<details>` block, so the block
-  # that closes the fold (`</details>`) can follow a `###` block directly.
-  # It is chrome, not a criterion: never seed it into state.md.
-  out=$(printf '%s\n' "$body" | awk -v hdr="^### ${sub}[[:space:]]*$" '
-    $0 ~ hdr { f = 1; next }
-    /^#+ / { f = 0 }
-    $0 ~ /^<\/?details/ { next }
-    f')
-  if [ -z "$(printf '%s' "$out" | tr -d '[:space:]')" ]; then
-    out=$(printf '%s\n' "$body" | awk -v hdr="^## ${legacy}[[:space:]]*$" '
-      $0 ~ hdr { f = 1; next }
-      /^## / { f = 0 }
-      f')
-  fi
-  printf '%s\n' "$out"
-}
+#
+# The spec helpers (spec_criteria_block) live in lib/boucle-ci/spec.sh, shared
+# with the e2e FAIL arm (#454).
 
 # ── Front-impact gate (#386) ──────────────────────────────────────────────
 # A preview is published only when the change may touch the front. The
@@ -117,6 +88,12 @@ boucle_ci_worker() {
   export BOUCLE_ISSUE="${BOUCLE_ISSUE:?BOUCLE_ISSUE must be set}"
   ITERATION="${BOUCLE_ITERATION:-1}"
   export BOUCLE_ITERATION
+
+  # Shared spec helpers (spec_criteria_block) — single source of truth in
+  # lib/boucle-ci/spec.sh, shared with the e2e FAIL arm (#454). The
+  # `lib/boucle-ci/*.sh` glob in lib/boucle-ci.sh already sources it; this
+  # keeps the stage runnable when it is sourced on its own (unit tests).
+  source "$BOUCLE_HOME/lib/boucle-ci/spec.sh"
 
   # ── Persist .boucle-state/<issue>/ across iterations ─────────────
   # Per-issue state lives in .boucle-state/ (gitignored) — never in

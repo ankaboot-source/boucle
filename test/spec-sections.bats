@@ -315,12 +315,16 @@ Nothing structured here.'
 
 # ── The criteria contract: one ## Criteria section, three ### blocks ───
 
-# Extract spec_criteria_block from worker.sh (a top-level function there).
+# Extract spec_criteria_block from its shared location (#454). It moved out of
+# worker.sh into lib/boucle-ci/spec.sh so the e2e FAIL arm could carry the
+# validated criteria into the follow-up; worker.sh sources that file. The
+# extraction is unchanged apart from the path — the assertions below still
+# pin the parser's behaviour, which is what this section tests.
 criteria() {
   local fn
   fn="$(mktemp)"
   awk '/^spec_criteria_block\(\) \{/ { p = 1 } p { print } p && /^\}$/ { p = 0 }' \
-    lib/boucle-ci/worker.sh > "$fn"
+    lib/boucle-ci/spec.sh > "$fn"
   bash -c ". '$fn'; spec_criteria_block \"\$1\" \"\$2\" \"\$3\"" bash "$1" "$2" "$3"
   rm -f "$fn"
 }
