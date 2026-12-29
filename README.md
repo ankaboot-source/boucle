@@ -8,10 +8,10 @@
 > Mini purchase required.
 </div>
 
-boucle is zero-code **loop engineering**: you express a need in an issue,
-and boucle handles the rest — analysis, implementation, review, merge,
-deploy, verification. You stay in the forge you already use every day; you
-never touch the engine itself.
+boucle is an AI product factory that lives in the forge you already use: you
+express a need in an issue, and boucle handles the rest — analysis,
+implementation, review, merge, deploy, verification. No new tool, no server,
+no agent running on your machine. We call it **loop engineering**.
 
 ## 📑 Table of contents
 
@@ -36,31 +36,31 @@ never touch the engine itself.
 
 ## ✨ Why boucle?
 
-A harness made for humans, by an indie product builder for product builders.
+Made by an indie product builder, for product builders. Most AI coding agents
+stop at a pull request — boucle merges it, deploys it, and checks production.
 
-1. **End to end, amend anytime** — a ticket becomes a feature in production.
-   Comment on the issue and the loop picks it up, re-plans, adjusts. No
-   frozen specs.
-2. **Lives in your forge** — GitHub or GitLab. No external tool, no dashboard.
-   Everything happens where you already work.
-3. **Spec on mockups, result on a live preview** — you validate the spec on
-   mockups before code is written, and the result on a live preview with
-   screenshots — not prose.
-4. **Deterministic, therefore reliable** — a label-driven state machine with
-   no self-approval path. You intervene at the decision points, not in a
-   live chat.
+1. **End to end, amend anytime** — a ticket becomes a feature in production:
+   spec, code, review, merge (one at a time), deploy, post-deploy check.
+   Comment on the issue and the loop re-plans. No frozen specs.
+2. **Lives in your forge** — GitHub or GitLab. No external tool, no dashboard,
+   and every change stays traceable to the issue that asked for it.
+3. **Spec on mockups, result on a live preview** — you validate the spec before
+   any code is written, then review working software, not a diff.
+4. **Your checks have the last word** — point your own test command at the loop
+   (`BOUCLE_GATE_COMMAND`): its exit code *is* the verdict. When it fails, the
+   AI reviewer is never even asked. No self-approval path anywhere.
 5. **Works while you sleep** — runs on your forge's CI, not a daemon on your
-   laptop. Nothing to install, nothing to restart, nothing to babysit.
+   laptop. And waiting for your approval costs nothing — no meter running.
 6. **No UI, no CLI** — you interact through your forge: issues, comments,
    labels. Just a 👍 to approve.
-7. **Verifies behavior, not diffs** — a preview URL, screenshots, and a
-   SHA-anchored post-deploy e2e gate. Reviews that ship broken code are a
-   thing of the past.
+7. **Month six starts from month one** — each new spec is written against the
+   decisions already settled in past issues, and cites them.
 8. **Fast and cheap — BYOK** — purpose-built agents on your forge's CI, with
    your own LLM credentials. Step and iteration caps per role. 9.9× less
    per feature than Claude Code — see [Cost](#cost).
-9. **Self-healing, self-learning** — the loop captures lessons from each run,
-   self-updates, and adapts to your codebase as your project advances.
+9. **Learns without drifting** — the loop writes down what each run taught it,
+   caps how many rules it keeps, and fixes code before it adds a rule. It can
+   never rewrite its own instructions.
 10. **Batteries included, yours to keep** — [jcode](https://github.com/1jehuang/jcode)
     (Rust binary), a [codebase knowledge graph](https://github.com/DeusData/codebase-memory-mcp),
     and a curated [skill library](.jcode/skills/) (UI/UX, design, frontend).
