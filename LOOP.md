@@ -1860,6 +1860,14 @@ one (landed, or declined by a human) both mean the offer was made.
 `CONTEXT.md` and `DESIGN.md` carry different markers, so the two passes are
 independent — one failing creation never blocks the other.
 
+The lookup is forge-side (`forge_marker_issue_lookup`, contracted in
+`bin/forge/common.sh` beside the welcome-issue one): GitLab searches the
+descriptions with `state=all` and re-checks exactness, GitHub walks the newest
+issue page, filters PRs out and matches the body. Matching is exact and
+anchored to a whole line — a marker quoted inside prose, or one naming
+`CONTEXT.md.bak`, never matches `CONTEXT.md`. When the helper is unavailable
+the pass refuses to run: creating without a dedup is a duplicate issue.
+
 **Only a missing doc qualifies.** `bin/check-design-charter` is the detector
 and its exit codes are the contract:
 
@@ -1874,12 +1882,14 @@ that cannot be read (the design checker missing, or exiting with anything
 else) is a `[boucle] skip:` line and the pass creates nothing — an unreadable
 state is **never** read as "missing".
 
-**Fail closed on the lookup, fail open everywhere else.** A failed issue
-listing, creation, assignment or chained trigger logs a `WARN` and never fails
-the doctor pass; the next pass retries. A failed *marker lookup* is the one
-exception: it creates nothing, because a duplicate issue on the human's board
-is worse than a late one — the same trade the welcome issue makes (see
-§New-member onboarding).
+**Fail closed on the lookup, fail open everywhere else.** A failed creation,
+assignment or chained trigger logs a `WARN` and never fails the doctor pass;
+the next pass retries. A failed *marker lookup* is the one exception: it
+creates nothing, because a duplicate issue on the human's board is worse than
+a late one — the same trade the welcome issue makes (see §New-member
+onboarding). The helper's exit status carries that distinction: `0` with an
+empty answer means "no marker anywhere", and a non-zero exit means "could not
+answer", never "not found".
 
 **The dispatch needs the chain.** The issue carries `boucle:triage` and
 `boucle::status::bot` and is assigned to the bot, but dispatch's anti-loop
@@ -1890,9 +1900,10 @@ the pass refuses to run rather than leave an offer nobody works.
 
 Detection reads `BOUCLE_WORKSPACE`; the design checker comes from the engine
 (`BOUCLE_HOME/bin/check-design-charter`). On GitLab project CI/CD variables
-reach every job directly; on GitHub the workflow's `env:` map lists each switch
-explicitly, so a GitHub consumer MUST add `BOUCLE_CHARTER_BOOTSTRAP` beside the
-`BOUCLE_ONBOARD_*` block in `.github/workflows/boucle.yml` before enabling it.
+reach every job directly; on GitHub the workflow's `env:` map carries
+`BOUCLE_CHARTER_BOOTSTRAP` beside the `BOUCLE_ONBOARD_*` block in
+`.github/workflows/boucle.yml`, so a repo Variable of that name is all a GitHub
+consumer needs.
 
 ## Bot-PR auto-merge
 
