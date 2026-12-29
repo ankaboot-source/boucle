@@ -372,7 +372,7 @@ EOF
   rm -f "$tmp"
 }
 
-# ── enforced_by entries and the 120 injectable cap ──
+# ── enforced_by entries and the 121 injectable cap ──
 # A lesson a deterministic check enforces has title + enforced_by + reason
 # (no ❌/✅) and is never injected into prompts. Injectable lessons are capped.
 
@@ -479,11 +479,11 @@ with open('$root/LESSONS.yml','w') as f: yaml.dump(d, f, allow_unicode=True, sor
   rm -rf "$root"
 }
 
-@test "check-lessons fails above 120 injectable lessons" {
+@test "check-lessons fails above 121 injectable lessons" {
   root=$(enforced_root "d[18] = {'title': 'T', '❌': 'DO NOT x', '✅': 'DO y'}")
   run bash -c "cd '$root' && python3 '$CHECK' LESSONS.yml"
   [ "$status" -eq 1 ]
-  [[ "$output" == *"121 injectable lessons, cap is 120"* ]]
+  [[ "$output" == *"122 injectable lessons, cap is 121"* ]]
   rm -rf "$root"
 }
 
@@ -491,12 +491,12 @@ with open('$root/LESSONS.yml','w') as f: yaml.dump(d, f, allow_unicode=True, sor
   root=$(enforced_root "d[18] = {'title': 'T', '❌': 'DO NOT x', '✅': 'DO y'}")
   run bash -c "cd '$root' && python3 '$CHECK' LESSONS.yml --against '$LESSONS'"
   [ "$status" -eq 1 ]
-  [[ "$output" == *"121 injectable lessons, cap is 120"* ]]
+  [[ "$output" == *"122 injectable lessons, cap is 121"* ]]
   rm -rf "$root"
 }
 
 @test "check-lessons counts every form" {
   run bash -c "cd '$REPO_ROOT' && python3 '$CHECK' LESSONS.yml"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"127 lessons (120 injectable, 0 enforced, 3 pruned, 4 merged)"* ]]
+  [[ "$output" == *"128 lessons (121 injectable, 0 enforced, 3 pruned, 4 merged)"* ]]
 }

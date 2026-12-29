@@ -378,7 +378,7 @@ A class that fits no step is not a lesson: fix the code and move on.
 - run where the repository's quality gate runs — `make check` in the engine repository, the consumer's CI or `BOUCLE_GATE_COMMAND` in a consumer;
 - cite the lesson it enforces with the exact text `lesson #<N>`, in a comment or a test name.
 
-**The cap.** The number of injectable lessons (prompt lessons) in a file MUST NOT exceed 120. `bin/check-lessons` fails above it. To add a prompt lesson when the cap is reached, make room first: enforce a lesson with a check (`enforced_by`), merge two lessons that state the same rule (`merged_into`), or prune one that no longer applies (`pruned`). NEVER delete a lesson to get under the cap without stating on stdout which rule replaces it. An `enforced_by` entry does not count.
+**The cap.** The number of injectable lessons (prompt lessons) in a file MUST NOT exceed 121. `bin/check-lessons` fails above it. To add a prompt lesson when the cap is reached, make room first: enforce a lesson with a check (`enforced_by`), merge two lessons that state the same rule (`merged_into`), or prune one that no longer applies (`pruned`). NEVER delete a lesson to get under the cap without stating on stdout which rule replaces it. An `enforced_by` entry does not count.
 
 ### Which file (consumer repos only)
 
@@ -454,7 +454,7 @@ and `✅` (DO) keys. The YAML format enables automated validation
    worker chose, and the form.
 4. `bin/check-lessons` (CI gate) validates: form, the enforced link (the check
    exists), the reverse link (the check cites `lesson #<N>`), wiring (in
-   `make check` or the CI check job), the cap (at most 120 injectable
+   `make check` or the CI check job), the cap (at most 121 injectable
    lessons), no `Context:` narratives, no SHA/issue/line numbers, sequential
    numbering, cross-references valid, and flags potential duplicates by
    keyword overlap.

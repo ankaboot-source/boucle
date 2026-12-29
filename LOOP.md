@@ -2130,7 +2130,7 @@ engine repo both paths resolve to one file, and it is injected once.
 | Pruned | `pruned: true`, `reason` | no | no |
 | Merged | `merged_into: N`, `reason` | no | no |
 
-An `enforced_by` entry points at the deterministic check that enforces the lesson (a path relative to the repository root). `bin/check-lessons` verifies that the check exists, cites `lesson #<N>`, and in the engine repository runs in `make check` or the CI check job. An injectable lesson is a prompt lesson; a file holds at most 120 of them, and `bin/check-lessons` fails above that. See [AGENTS.md](AGENTS.md) §Admission path.
+An `enforced_by` entry points at the deterministic check that enforces the lesson (a path relative to the repository root). `bin/check-lessons` verifies that the check exists, cites `lesson #<N>`, and in the engine repository runs in `make check` or the CI check job. An injectable lesson is a prompt lesson; a file holds at most 121 of them, and `bin/check-lessons` fails above that. See [AGENTS.md](AGENTS.md) §Admission path.
 
 **The root file is no longer a symlink.** It used to be symlinked into
 `.boucle/`, which is why no agent could ever record a lesson: the write

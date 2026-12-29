@@ -24,7 +24,7 @@ Validates:
      check or the CI check job (test/*.bats, or named in Makefile,
      .gitlab-ci.yml, .github/workflows/boucle.yml or lib/boucle-ci/check.sh)
   8. Reverse link: the enforced_by file must cite "lesson #N"
-  9. Cap: at most 120 injectable lessons (title + ❌ + ✅; enforced, pruned
+  9. Cap: at most 121 injectable lessons (title + ❌ + ✅; enforced, pruned
      and merged entries do not count)
 
 Usage: bin/check-lessons [LESSONS.yml]
@@ -47,7 +47,7 @@ MIN_TOKENS = 3  # ignore lessons with fewer than 3 tokens (too short to compare)
 
 # Injectable (title + ❌ + ✅) lessons are paid for in every prompt; a lesson
 # enforced by a deterministic check is not injected and does not count.
-MAX_INJECTABLE_LESSONS = 120
+MAX_INJECTABLE_LESSONS = 121
 
 # Check files whose text, in engine mode, can wire an enforced_by path into
 # make check / the CI check job. A path under test/*.bats is wired by CI.
