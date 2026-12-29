@@ -296,6 +296,33 @@ forge_onboard_issue_lookup() {
   return 0
 }
 
+# forge_marker_issue_lookup <marker> — see the contract in bin/forge/common.sh.
+# Any state, exact whole-line match on the returned description, fail closed on
+# a failed search: a non-zero exit, an empty response and a non-array response
+# all mean "could not answer", never "the marker is absent".
+forge_marker_issue_lookup() {
+  local marker="${1:-}" term resp rc=0 iid b64 desc
+  [ -n "$marker" ] || return 1
+  [ -n "${BOUCLE_PROJECT_ID:-}" ] || return 1
+  term=$(printf '%s' "$marker" | jq -sRr @uri 2> /dev/null || printf '%s' "$marker")
+  resp=$(glab api --hostname "${BOUCLE_FORGE_HOST:-gitlab}" \
+    "/projects/$BOUCLE_PROJECT_ID/issues?search=$term&in=description&state=all&per_page=100" 2> /dev/null) || rc=$?
+  if [ "$rc" -ne 0 ] || [ -z "$resp" ]; then
+    return 1
+  fi
+  printf '%s' "$resp" | jq -e 'type == "array"' > /dev/null 2>&1 || return 1
+  while IFS=$'\t' read -r iid b64; do
+    [ -n "$iid" ] || continue
+    desc=$(printf '%s' "$b64" | base64 -d 2> /dev/null || true)
+    if forge_marker_matches "$desc" "$marker"; then
+      printf '%s' "$iid"
+      return 0
+    fi
+  done < <(printf '%s' "$resp" | jq -r \
+    '.[] | [(.iid // "" | tostring), ((.description // "") | @base64)] | @tsv' 2> /dev/null)
+  return 0
+}
+
 # ── Issue update ──────────────────────────────────────────────────────────
 
 forge_issue_update() {

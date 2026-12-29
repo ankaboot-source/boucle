@@ -39,8 +39,7 @@ EOF
 # base_stubs — an empty forge: no issue anywhere, creation succeeds and records
 # what it was given, assignment and chaining are recorded.
 BASE_STUBS='
-forge_issue_list_all() { printf "%s\n" "[]"; }
-forge_issue_list_closed_recent() { printf "%s\n" "[]"; }
+forge_marker_issue_lookup() { :; }
 forge_issue_create() {
   local n
   n=$(( $(cat "$TMP/n" 2> /dev/null || echo 0) + 1 ))
@@ -80,8 +79,7 @@ created_count() {
 @test "charter: disabled makes zero forge calls" {
   CHARTER_ENABLED=false
   run_charter '
-forge_issue_list_all() { echo "called" >> "$TMP/calls"; printf "%s\n" "[]"; }
-forge_issue_list_closed_recent() { echo "called" >> "$TMP/calls"; printf "%s\n" "[]"; }
+forge_marker_issue_lookup() { echo "called" >> "$TMP/calls"; }
 forge_issue_create() { echo "called" >> "$TMP/calls"; printf "1\n"; }
 forge_issue_assign() { echo "called" >> "$TMP/calls"; }
 chain_to_role() { echo "called" >> "$TMP/calls"; }
@@ -268,11 +266,13 @@ boucle_charter_bootstrap_run'
 
 # ── Dedup: the forge marker, in any state, fail-closed ─────────────────
 
-@test "charter: an open issue carrying the marker is never re-offered" {
+@test "charter: an existing marker issue is never re-offered, whatever its state" {
   write_design_checker 0
+  # The forge lookup answers a match in ANY state: open means the offer is in
+  # flight, closed means it was answered (landed, or declined by a human).
+  # Neither is re-offered — the state is the lookup's business, not the pass's.
   run_charter '
-forge_issue_list_all() { printf "%s\n" "[{\"iid\":11,\"description\":\"text\n\n<!-- boucle:charter v=1 doc=CONTEXT.md -->\"}]"; }
-forge_issue_list_closed_recent() { printf "%s\n" "[]"; }
+forge_marker_issue_lookup() { printf "%s" 11; }
 forge_issue_create() { echo "called" >> "$TMP/calls"; printf "1\n"; }
 forge_issue_assign() { :; }
 chain_to_role() { :; }
@@ -284,26 +284,25 @@ boucle_charter_bootstrap_run'
   assert_failure
 }
 
-@test "charter: a CLOSED issue carrying the marker is never re-offered" {
-  write_design_checker 0
+@test "charter: each doc hands the exact marker literal to the lookup" {
   run_charter '
-forge_issue_list_all() { printf "%s\n" "[]"; }
-forge_issue_list_closed_recent() { printf "%s\n" "[{\"iid\":12,\"description\":\"<!-- boucle:charter v=1 doc=CONTEXT.md -->\"}]"; }
-forge_issue_create() { echo "called" >> "$TMP/calls"; printf "1\n"; }
+forge_marker_issue_lookup() { printf "%s\n" "$1" >> "$TMP/markers"; }
+forge_issue_create() { printf "1\n"; }
 forge_issue_assign() { :; }
 chain_to_role() { :; }
 source lib/boucle-ci/charter.sh
 boucle_charter_bootstrap_run'
   assert_success
-  assert_output --partial "charter: CONTEXT.md already has bootstrap issue #12"
-  run test -e "$TEST_TMP/calls"
-  assert_failure
+  # One lookup per doc, each with its own marker: a drift between the body the
+  # pass writes and the marker the lookup searches for would defeat the dedup.
+  run cat "$TEST_TMP/markers"
+  assert_output "$(printf '%s\n%s' '<!-- boucle:charter v=1 doc=CONTEXT.md -->' '<!-- boucle:charter v=1 doc=DESIGN.md -->')"
 }
 
 @test "charter: ten further sweeps create no second issue" {
   seed_context
-  # A stateful forge: what was created is what the listings answer, so the
-  # dedup is exercised end to end against the body the pass actually wrote.
+  # A stateful forge: the lookup answers from what was created, so the dedup is
+  # exercised end to end against the body the pass actually wrote.
   run_charter '
 forge_issue_create() {
   local n body
@@ -313,18 +312,18 @@ forge_issue_create() {
   printf "%s\t%s\n" "$n" "$body" >> "$TMP/issues"
   printf "%s\n" "$n"
 }
-forge_issue_list_all() {
-  local out="[]" iid body
-  if [ -s "$TMP/issues" ]; then
-    while IFS=$(printf "\t") read -r iid body; do
-      [ -n "$iid" ] || continue
-      body=$(printf "%s" "$body" | base64 -d 2> /dev/null)
-      out=$(printf "%s" "$out" | jq -c --argjson iid "$iid" --arg body "$body" ". + [{iid: \$iid, description: \$body}]")
-    done < "$TMP/issues"
-  fi
-  printf "%s\n" "$out"
+forge_marker_issue_lookup() {
+  local marker="$1" iid body
+  [ -s "$TMP/issues" ] || return 0
+  while IFS=$(printf "\t") read -r iid body; do
+    [ -n "$iid" ] || continue
+    if printf "%s" "$body" | base64 -d 2> /dev/null | grep -qxF -- "$marker"; then
+      printf "%s" "$iid"
+      return 0
+    fi
+  done < "$TMP/issues"
+  return 0
 }
-forge_issue_list_closed_recent() { printf "%s\n" "[]"; }
 forge_issue_assign() { :; }
 chain_to_role() { :; }
 source lib/boucle-ci/charter.sh
@@ -338,8 +337,7 @@ for i in 1 2 3 4 5 6 7 8 9 10; do boucle_charter_bootstrap_run; done'
 @test "charter: a failed lookup creates nothing and warns (fail closed)" {
   write_design_checker 0
   run_charter '
-forge_issue_list_all() { printf "%s\n" "[]"; }
-forge_issue_list_closed_recent() { printf "%s\n" "[]"; return 1; }
+forge_marker_issue_lookup() { return 1; }
 forge_issue_create() { echo "called" >> "$TMP/calls"; printf "1\n"; }
 forge_issue_assign() { :; }
 chain_to_role() { :; }
@@ -349,71 +347,6 @@ boucle_charter_bootstrap_run'
   assert_output --partial "charter: WARN — could not look up an existing CONTEXT.md bootstrap issue"
   run test -e "$TEST_TMP/calls"
   assert_failure
-}
-
-@test "charter: a list helper that says why it could not answer fails the lookup closed" {
-  write_design_checker 0
-  run_charter '
-forge_issue_list_all() { echo "[boucle] skip: issue list — glab exited 1; this list is empty this pass" >&2; printf "%s\n" "[]"; }
-forge_issue_list_closed_recent() { printf "%s\n" "[]"; }
-forge_issue_create() { echo "called" >> "$TMP/calls"; printf "1\n"; }
-forge_issue_assign() { :; }
-chain_to_role() { :; }
-source lib/boucle-ci/charter.sh
-boucle_charter_bootstrap_run'
-  assert_success
-  assert_output --partial "charter: WARN — could not look up an existing CONTEXT.md bootstrap issue"
-  run test -e "$TEST_TMP/calls"
-  assert_failure
-}
-
-@test "charter: a listing that did not answer with an array fails the lookup closed" {
-  write_design_checker 0
-  run_charter '
-forge_issue_list_all() { printf "%s\n" "<html>rate limited</html>"; }
-forge_issue_list_closed_recent() { printf "%s\n" "[]"; }
-forge_issue_create() { echo "called" >> "$TMP/calls"; printf "1\n"; }
-forge_issue_assign() { :; }
-chain_to_role() { :; }
-source lib/boucle-ci/charter.sh
-boucle_charter_bootstrap_run'
-  assert_success
-  assert_output --partial "charter: WARN — could not look up an existing CONTEXT.md bootstrap issue"
-  run test -e "$TEST_TMP/calls"
-  assert_failure
-}
-
-@test "charter: a marker quoted inside prose, or for another doc, is not a match" {
-  write_design_checker 2
-  run_charter '
-forge_issue_list_all() { printf "%s\n" "[{\"iid\":13,\"description\":\"see <!-- boucle:charter v=1 doc=CONTEXT.md --> inline\"},{\"iid\":14,\"description\":\"<!-- boucle:charter v=1 doc=DESIGN.md -->\"}]"; }
-forge_issue_list_closed_recent() { printf "%s\n" "[]"; }
-forge_issue_create() { printf "%s" "$(( $(cat "$TMP/n" 2> /dev/null || echo 0) + 1 ))" > "$TMP/n"; printf "1\n"; }
-forge_issue_assign() { :; }
-chain_to_role() { :; }
-source lib/boucle-ci/charter.sh
-boucle_charter_bootstrap_run'
-  assert_success
-  # CONTEXT.md is offered (inline marker and the DESIGN.md marker do not
-  # count); DESIGN.md is not (its own marker exists on #14).
-  assert_output --partial "charter: CONTEXT.md bootstrap issue #1 created"
-  assert_output --partial "charter: DESIGN.md already has bootstrap issue #14"
-  run cat "$TEST_TMP/n"
-  assert_output "1"
-}
-
-@test "charter: a pull request carrying the marker is not an issue" {
-  write_design_checker 0
-  run_charter '
-forge_issue_list_all() { printf "%s\n" "[{\"number\":21,\"pull_request\":{},\"body\":\"<!-- boucle:charter v=1 doc=CONTEXT.md -->\"}]"; }
-forge_issue_list_closed_recent() { printf "%s\n" "[]"; }
-forge_issue_create() { printf "1\n"; }
-forge_issue_assign() { :; }
-chain_to_role() { :; }
-source lib/boucle-ci/charter.sh
-boucle_charter_bootstrap_run'
-  assert_success
-  assert_output --partial "charter: CONTEXT.md bootstrap issue #1 created"
 }
 
 # ── Independence and fail-open ─────────────────────────────────────────
@@ -434,8 +367,7 @@ boucle_charter_bootstrap_run'
 
 @test "charter: one failed creation does not block the other doc" {
   run_charter '
-forge_issue_list_all() { printf "%s\n" "[]"; }
-forge_issue_list_closed_recent() { printf "%s\n" "[]"; }
+forge_marker_issue_lookup() { :; }
 forge_issue_create() {
   case "$1" in
     *CONTEXT.md*) printf "" ;;
@@ -456,8 +388,7 @@ boucle_charter_bootstrap_run'
 @test "charter: the pass returns 0 under set -euo pipefail when everything fails" {
   run_charter '
 set -euo pipefail
-forge_issue_list_all() { printf "%s\n" "[]"; }
-forge_issue_list_closed_recent() { printf "%s\n" "[]"; return 1; }
+forge_marker_issue_lookup() { return 1; }
 forge_issue_create() { return 1; }
 forge_issue_assign() { return 1; }
 chain_to_role() { return 1; }
@@ -476,10 +407,22 @@ boucle_charter_bootstrap_run'
   assert_output --partial "charter: WARN — forge_issue_create is unavailable — skipping this pass"
 }
 
+@test "charter: no marker lookup skips the pass (creation would be blind)" {
+  run_charter '
+forge_issue_create() { echo "called" >> "$TMP/calls"; printf "1\n"; }
+forge_issue_assign() { :; }
+chain_to_role() { :; }
+source lib/boucle-ci/charter.sh
+boucle_charter_bootstrap_run'
+  assert_success
+  assert_output --partial "charter: WARN — forge_marker_issue_lookup is unavailable"
+  run test -e "$TEST_TMP/calls"
+  assert_failure
+}
+
 @test "charter: no chaining available skips the pass (an un-chained issue is never worked)" {
   run_charter '
-forge_issue_list_all() { printf "%s\n" "[]"; }
-forge_issue_list_closed_recent() { printf "%s\n" "[]"; }
+forge_marker_issue_lookup() { :; }
 forge_issue_create() { echo "called" >> "$TMP/calls"; printf "1\n"; }
 forge_issue_assign() { :; }
 source lib/boucle-ci/charter.sh

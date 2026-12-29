@@ -615,6 +615,76 @@ boucle_onboarding_run'
   assert_output "$(printf 'alice=9\nalice2=7\nnone=[]\nerror=1')"
 }
 
+# ── Forge helper: forge_marker_issue_lookup (#453) ─────────────────────
+
+@test "gitlab forge_marker_issue_lookup matches the exact marker line, any state" {
+  run bash -c '
+    BOUCLE_PROJECT_ID="123"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    glab() {
+      printf "%s\n" "[
+        {\"iid\":42,\"state\":\"closed\",\"description\":\"hello\n<!-- boucle:charter v=1 doc=CONTEXT.md -->\"},
+        {\"iid\":43,\"state\":\"opened\",\"description\":\"<!-- boucle:charter v=1 doc=DESIGN.md -->\"},
+        {\"iid\":44,\"state\":\"opened\",\"description\":\"see <!-- boucle:charter v=1 doc=CONTEXT.md --> inline\"},
+        {\"iid\":45,\"state\":\"opened\",\"description\":\"<!-- boucle:charter v=1 doc=CONTEXT.md.bak -->\"}
+      ]"
+    }
+    source bin/forge/gitlab.sh
+    printf "context=%s\n" "$(forge_marker_issue_lookup "<!-- boucle:charter v=1 doc=CONTEXT.md -->")"
+    printf "design=%s\n" "$(forge_marker_issue_lookup "<!-- boucle:charter v=1 doc=DESIGN.md -->")"
+    printf "none=[%s]\n" "$(forge_marker_issue_lookup "<!-- boucle:charter v=1 doc=OTHER.md -->")"
+    printf "empty=[%s] rc=%s\n" "$(forge_marker_issue_lookup "")" "$?"
+  '
+  assert_success
+  # An inline mention (#44) and a longer doc name (#45) are not markers: only
+  # a line of its own matches, so #42 answers CONTEXT.md even though it is
+  # closed.
+  assert_output "$(printf 'context=42\ndesign=43\nnone=[]\nempty=[] rc=1')"
+}
+
+@test "gitlab forge_marker_issue_lookup fails closed on an API error or garbage" {
+  run bash -c '
+    BOUCLE_PROJECT_ID="123"
+    BOUCLE_FORGE_HOST="gitlab.example.com"
+    glab() { return 1; }
+    source bin/forge/gitlab.sh
+    forge_marker_issue_lookup "<!-- boucle:charter v=1 doc=CONTEXT.md -->"; printf "error=%s\n" "$?"
+    glab() { printf "%s" "not json"; }
+    forge_marker_issue_lookup "<!-- boucle:charter v=1 doc=CONTEXT.md -->"; printf "garbage=%s\n" "$?"
+    glab() { printf "%s" ""; }
+    forge_marker_issue_lookup "<!-- boucle:charter v=1 doc=CONTEXT.md -->"; printf "empty=%s\n" "$?"
+    glab() { printf "%s" "{\"message\":\"throttled\"}"; }
+    forge_marker_issue_lookup "<!-- boucle:charter v=1 doc=CONTEXT.md -->"; printf "nonarray=%s\n" "$?"
+    BOUCLE_PROJECT_ID=""
+    forge_marker_issue_lookup "<!-- boucle:charter v=1 doc=CONTEXT.md -->"; printf "noproject=%s\n" "$?"
+  '
+  assert_success
+  assert_output "$(printf 'error=1\ngarbage=1\nempty=1\nnonarray=1\nnoproject=1')"
+}
+
+@test "github forge_marker_issue_lookup filters on the body and never matches a PR" {
+  run bash -c '
+    BOUCLE_PROJECT_ID="owner/repo"
+    BOUCLE_TOKEN="x"
+    gh() {
+      printf "%s\n" "[
+        {\"number\":7,\"body\":\"hi\n<!-- boucle:charter v=1 doc=CONTEXT.md -->\"},
+        {\"number\":10,\"pull_request\":{},\"body\":\"<!-- boucle:charter v=1 doc=DESIGN.md -->\"},
+        {\"number\":11,\"body\":\"see <!-- boucle:charter v=1 doc=DESIGN.md --> inline\"}
+      ]"
+    }
+    source bin/forge/github.sh
+    printf "context=%s\n" "$(forge_marker_issue_lookup "<!-- boucle:charter v=1 doc=CONTEXT.md -->")"
+    printf "design=[%s]\n" "$(forge_marker_issue_lookup "<!-- boucle:charter v=1 doc=DESIGN.md -->")"
+    gh() { return 1; }
+    forge_marker_issue_lookup "<!-- boucle:charter v=1 doc=CONTEXT.md -->"; printf "error=%s\n" "$?"
+  '
+  assert_success
+  # DESIGN.md is a PR (#10) and an inline mention (#11): neither is an issue
+  # carrying the marker.
+  assert_output "$(printf 'context=7\ndesign=[]\nerror=1')"
+}
+
 # ── Doctor hook ────────────────────────────────────────────────────────
 
 @test "doctor: onboarding is sourced and runs before the adaptive-cadence short-circuit" {

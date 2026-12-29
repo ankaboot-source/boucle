@@ -192,6 +192,21 @@ forge_onboard_marker_matches() {
   return 1
 }
 
+# forge_marker_matches <text> <marker>
+#   Return 0 when <text> carries <marker> as a line of its own. Matching is
+#   EXACT and anchored to the whole line (trailing whitespace ignored), never a
+#   substring: a marker quoted inside prose is not a marker, and one naming
+#   CONTEXT.md.bak MUST NOT match CONTEXT.md. Shared by every backend so both
+#   agree on what counts as a marker (#453).
+forge_marker_matches() {
+  local text="${1:-}" marker="${2:-}"
+  [ -n "$marker" ] || return 1
+  printf '%s\n' "$text" | awk -v m="$marker" '
+    { sub(/[[:space:]]+$/, "") }
+    $0 == m { found = 1 }
+    END { exit found ? 0 : 1 }'
+}
+
 # ── Contract: user-facing MR/PR terminology ──────────────────────────────
 #
 # GitHub calls them "Pull Requests" (#<n>); GitLab calls them "Merge Requests"
@@ -724,6 +739,36 @@ forge_reaction_canonical() {
 #    &state=all, exactness re-checked on the returned descriptions; GitHub:
 #    GET /repos/:owner/:repo/issues?state=all, newest page, filtered on the
 #    body — the search index lags a fresh issue and would report "none".)
+
+# ── Contract: generic marker lookup (doctor-time offers, #453) ────────────
+#
+# forge_marker_issue_lookup <marker>
+#   Print the IID of the issue whose body carries <marker> as a line of its
+#   own, in ANY state (open or closed), or nothing when the marker is
+#   definitively absent.
+#   This is the dedup SOURCE OF TRUTH for the one-off offers the loop makes
+#   itself (today the charter bootstrap's
+#   `<!-- boucle:charter v=1 doc=<name> -->`). An open issue means the offer
+#   is in flight; a closed one means it was answered — landed, or declined by
+#   a human. Neither is re-offered, so a project never gets a second copy of
+#   an offer it already has.
+#   The EXIT STATUS is the contract, like forge_onboard_issue_lookup: 0 means
+#   the search completed (empty stdout then means "none exists"), non-zero
+#   means the search itself FAILED (transport error, unparseable response). A
+#   caller MUST NOT read a failure as "none found": it creates nothing and
+#   retries on the next sweep, because a duplicate issue on the board is
+#   worse than a late one. A backend that prints empty on both outcomes is
+#   the bug.
+#   Matching is exact and anchored to a whole line (trailing whitespace
+#   ignored), never a substring — forge_marker_matches is the shared matcher,
+#   so both backends agree: a marker quoted inside prose, or one naming
+#   CONTEXT.md.bak, MUST NOT match CONTEXT.md. Pull requests are never issues
+#   and MUST NOT match.
+#   (GitLab: GET /projects/:id/issues?search=<encoded marker>&in=description
+#    &state=all, exactness re-checked on the returned descriptions; GitHub:
+#    GET /repos/:owner/:repo/issues?state=all, newest page, filtered on the
+#    body and on .pull_request == null — the search index lags a fresh issue
+#    and would report "none".)
 
 # ── Contract: attachment upload (triage visual preview) ──────────────────
 # ── Contract: trigger token health ───────────────────────────────────────
