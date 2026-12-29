@@ -8,7 +8,8 @@
 # run (docker runners persist nothing between runs).
 #
 # Toolchain mirror of the global before_script in .gitlab-ci.yml:
-#   - node 22 (base image)          — build/deploy/preview jobs
+#   - node 22 (base image)          — build/deploy jobs (the preview renders
+#                                     through Moli, which needs no node)
 #   - python3 (stdlib only)         — ui-ux-pro-max search.py (worker design skill)
 #   - curl, jq, git, ca-certificates
 #   - make + g++                    — node-gyp (npm ci), and `make check`

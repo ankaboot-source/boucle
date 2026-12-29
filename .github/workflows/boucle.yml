@@ -185,7 +185,7 @@ env:
   # on the same missing-node_modules failure.
   BOUCLE_BUILD_CMD: ${{ vars.BOUCLE_BUILD_CMD || 'npm ci && npm run build' }}
   BOUCLE_BUILD_OUTPUT: ${{ vars.BOUCLE_BUILD_OUTPUT || 'public' }}
-  BOUCLE_DEPLOY_CMD: ${{ vars.BOUCLE_DEPLOY_CMD || 'npx wrangler pages deploy public --project-name=$BOUCLE_DEPLOY_PROJECT' }}
+  BOUCLE_DEPLOY_CMD: ${{ vars.BOUCLE_DEPLOY_CMD || 'npx --yes wrangler pages deploy public --project-name=$BOUCLE_DEPLOY_PROJECT' }}
   BOUCLE_DEPLOY_PROJECT: ${{ vars.BOUCLE_DEPLOY_PROJECT || '' }}
   BOUCLE_DEPLOY_PROVIDER: ${{ vars.BOUCLE_DEPLOY_PROVIDER || '' }}
   BOUCLE_PREVIEW_PROPAGATION_WAIT: ${{ vars.BOUCLE_PREVIEW_PROPAGATION_WAIT || '60' }}
