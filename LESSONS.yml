@@ -1222,3 +1222,12 @@
   ✅:
   - 'DO run the evidence-gated close on the event that proves the work landed (the MR merge webhook), sharing one primitive with the harness command, and add a doctor backstop for missed webhooks. Keep it out of the loop chain: no reviewer, no catchup, no label change.'
   - 'DO scope every issue-numbered branch lookup and deletion with an explicit boundary (`^boucle/<iid>(-|$)`), and test that a longer-numbered issue''s branch/MR is untouched.'
+128:
+  title: An idempotence guard whose only state is a best-effort write must verify the artifact
+  ❌:
+  - 'DO NOT treat a missing forge state (CI variable, config entry) as proof that a repeated side effect never happened when the write recording it is fire-and-forget by contract — `forge_ci_var_set` returns 0 whether the request landed or not, and a role-restricted write (project CI variables need Maintainer on GitLab) fails silently.'
+  - 'DO NOT guard a recurring side effect (welcome issue, comment, notification) with "empty state ⇒ act" alone: a sweep every 15 minutes then repeats the side effect on every pass, and the read-back WARN fires only after the duplicate is already sent.'
+  ✅:
+  - 'DO verify the durable artifact the action itself leaves (a body marker, a label) on the forge before acting, in any state, and skip when it exists — the marker outlives a lost state write.'
+  - 'DO fail CLOSED on that verification: a failed lookup creates nothing for that item and leaves the state untouched so a later pass retries, because a duplicate side effect is worse than a delayed one. Give the lookup a distinct failure status (non-zero) so "found nothing" and "could not ask" never collapse.'
+  - 'DO read the state back after every write and name the likely cause (missing role or permission) in the WARN, so a cache that never persists is visible instead of silent.'

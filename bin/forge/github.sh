@@ -230,6 +230,48 @@ forge_issue_list_all() {
   _gh_api "/repos/$BOUCLE_PROJECT_ID/issues?state=$state&per_page=100" || echo "[]"
 }
 
+# forge_issue_list_closed_recent: up to 100 recently closed issues,
+# newest-created first, pull requests excluded (contract:
+# bin/forge/common.sh). Call gh api directly, one page at a time: _gh_api
+# passes --paginate, which would fetch every page and cannot stop at the
+# window. At most three pages; stop when 100 issues are gathered or a page
+# returns fewer than 100 raw entries. A failure on page 1 prints [] and
+# returns non-zero; a failure on page 2 or 3 keeps what was gathered and
+# returns 0.
+forge_issue_list_closed_recent() {
+  local page raw merged collected="[]"
+  for page in 1 2 3; do
+    raw=$(GH_TOKEN="${BOUCLE_TOKEN:-}" gh api \
+      "/repos/${BOUCLE_PROJECT_ID:-}/issues?state=closed&per_page=100&page=${page}&sort=created&direction=desc" 2> /dev/null) || raw=""
+    # An API failure, an empty answer and a non-array answer all end up here
+    # with an empty $merged.
+    merged=$(printf '%s\n%s\n' "$collected" "$raw" | jq -c -s '
+      if length == 2 and (.[1] | type) == "array" then
+        .[0] + [.[1][] | select(type == "object") | select(has("pull_request") | not) | {
+          iid: .number,
+          title: (.title // ""),
+          description: (.body // ""),
+          state: (.state // ""),
+          labels: (.labels // []),
+          closed_at: (.closed_at // null)
+        }] | .[0:100]
+      else empty end' 2> /dev/null) || merged=""
+    if [ -z "$merged" ]; then
+      if [ "$page" -eq 1 ]; then
+        echo "[]"
+        return 1
+      fi
+      break
+    fi
+    collected="$merged"
+    if printf '%s\n%s\n' "$collected" "$raw" \
+      | jq -e -s '(.[0] | length) >= 100 or (.[1] | length) < 100' > /dev/null 2>&1; then
+      break
+    fi
+  done
+  printf '%s\n' "$collected"
+}
+
 forge_issue_count_by_label() {
   local label_csv="$1" state="$2"
   local data
@@ -259,6 +301,42 @@ forge_member_list() {
         else 10 end)]
     | @tsv
   ' 2> /dev/null || true
+}
+
+# ── Welcome-issue lookup (onboarding dedup, #410) ─────────────────────────
+
+# forge_onboard_issue_lookup [login] — the IID of the welcome issue already
+# created for <login> (ANY state), or of any welcome issue when no login is
+# given; prints nothing when there is none. Exits non-zero when the search
+# itself failed, so the sweep can fail CLOSED instead of mailing a duplicate.
+# Contract in bin/forge/common.sh.
+#
+# Deliberately the ISSUE LIST, not the search API: the search index lags a
+# freshly created issue by up to a minute, so a sweep running right after the
+# previous one would read "none" and mail the member again — the exact
+# duplicate this lookup exists to prevent. The newest page (100, newest
+# first) always carries a welcome issue created by this feature; `gh api`
+# without --paginate keeps it to one bounded request.
+forge_onboard_issue_lookup() {
+  local login="${1:-}" resp rc=0 iid b64 desc
+  [ -n "${BOUCLE_PROJECT_ID:-}" ] || return 1
+  resp=$(GH_TOKEN="${BOUCLE_TOKEN:-}" gh api \
+    "/repos/$BOUCLE_PROJECT_ID/issues?state=all&sort=created&direction=desc&per_page=100" 2> /dev/null) || rc=$?
+  if [ "$rc" -ne 0 ] || [ -z "$resp" ]; then
+    return 1
+  fi
+  printf '%s' "$resp" | jq -e 'type == "array"' > /dev/null 2>&1 || return 1
+  while IFS=$'\t' read -r iid b64; do
+    [ -n "$iid" ] || continue
+    desc=$(printf '%s' "$b64" | base64 -d 2> /dev/null || true)
+    if forge_onboard_marker_matches "$desc" "$login"; then
+      printf '%s' "$iid"
+      return 0
+    fi
+  done < <(printf '%s' "$resp" | jq -r \
+    '.[] | select(.pull_request == null)
+     | [(.number // "" | tostring), ((.body // "") | @base64)] | @tsv' 2> /dev/null)
+  return 0
 }
 
 # ── Issue update ──────────────────────────────────────────────────────────
@@ -1005,16 +1083,19 @@ forge_ci_var_list() {
 
 forge_branch_protect() {
   local branch="$1" push_level="$2" merge_level="$3"
-  # GitHub branch protection via API is complex. Use gh CLI for simplicity.
-  # push_level/merge_level are GitLab-specific; on GitHub we map to:
-  # - require PR reviews (merge_level >= 30 → require at least 1 review)
-  # - restrict direct push (push_level >= 30 → no direct push)
+  # The body is JSON on standard input. gh's -f flags send strings: the API
+  # answered 422 to the string "null" on two optional fields and applied
+  # nothing. The call's status is this function's status; the caller reports it.
   GH_TOKEN="${BOUCLE_TOKEN:-}" gh api -X PUT "/repos/$BOUCLE_PROJECT_ID/branches/$branch/protection" \
-    -f required_pull_request_reviews='{"required_approving_review_count":1,"dismiss_stale_reviews":true}' \
-    -f allow_force_pushes=false \
-    -f required_status_checks=null \
-    -f enforce_admins=false \
-    -f restrictions=null > /dev/null 2>&1 || true
+    --input - > /dev/null << 'JSON'
+  {
+    "required_pull_request_reviews": {"required_approving_review_count": 1, "dismiss_stale_reviews": true},
+    "allow_force_pushes": false,
+    "required_status_checks": null,
+    "enforce_admins": false,
+    "restrictions": null
+  }
+JSON
 }
 
 # ── Runner check ─────────────────────────────────────────────────────────
