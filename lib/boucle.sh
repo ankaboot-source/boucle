@@ -681,6 +681,79 @@ boucle_board_intake_line() {
     "$at" "$bound" "$webhook" "$role"
 }
 
+# boucle_thousands <integer> — 1234567 → 1,234,567, nothing for a non-integer.
+# Pure bash: the board and the done note render on a human's machine and in a
+# CI job alike, and a digit grouping is not worth a coreutils dependency.
+boucle_thousands() {
+  local n="${1:-}" out=""
+  case "$n" in '' | *[!0-9]*) return 0 ;; esac
+  while [ "${#n}" -gt 3 ]; do
+    out=",${n: -3}${out}"
+    n="${n%???}"
+  done
+  printf '%s%s' "$n" "$out"
+}
+
+# boucle_board_cost_line <summary>
+#
+# The board's monthly cost line (#452), or nothing. <summary> is the value of
+# the forge variable BOUCLE_COST_SUMMARY, written by the doctor's
+# doctor_cost_summary:
+#
+#   "<YYYY-MM>|<issues>|<tokens>|<cost>|<unpriced>"
+#
+# where an empty <tokens> or <cost> means "not measured" and <unpriced> counts
+# the counted rows that carried no price.
+#
+# The renderer only PRINTS: it never sums and never fetches. The board body is
+# written by byte comparison (boucle_board_upsert) and the doctor's adaptive
+# cadence wakes on a body change, so a figure recomputed here would edit the
+# board — and re-wake the doctor — on every label transition.
+#
+# Nothing is printed for an absent or malformed summary, or for a month with
+# no issue counted: an absent figure is not a zero, and a month nobody
+# measured MUST NOT render as `$0.00`.
+boucle_board_cost_line() {
+  local summary="${1:-}" month issues tokens cost unpriced s=""
+  local token_txt="" cost_txt="" flag=""
+  [ -n "$summary" ] || return 0
+  month=$(printf '%s' "$summary" | cut -d'|' -f1)
+  issues=$(printf '%s' "$summary" | cut -d'|' -f2)
+  tokens=$(printf '%s' "$summary" | cut -d'|' -f3)
+  cost=$(printf '%s' "$summary" | cut -d'|' -f4)
+  unpriced=$(printf '%s' "$summary" | cut -d'|' -f5)
+  case "$month" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]) ;;
+    *) return 0 ;;
+  esac
+  case "$issues" in '' | *[!0-9]*) return 0 ;; esac
+  [ "$issues" -gt 0 ] || return 0
+  case "$unpriced" in '' | *[!0-9]*) unpriced=0 ;; esac
+  case "$tokens" in '' | *[!0-9]*) tokens="" ;; esac
+  case "$cost" in '' | *[!0-9.]* | *.*.*) cost="" ;; esac
+  if [ "$issues" -ne 1 ]; then
+    s="s"
+  fi
+  if [ -n "$tokens" ]; then
+    token_txt="$(boucle_thousands "$tokens") tokens"
+  else
+    token_txt="tokens not measured"
+  fi
+  if [ -n "$cost" ]; then
+    cost_txt="\$$cost"
+    if [ "$unpriced" -gt 0 ]; then
+      flag=" (lower bound: $unpriced of $issues issue$s unpriced)"
+    fi
+  else
+    cost_txt="cost not measured"
+    if [ "$unpriced" -gt 0 ]; then
+      flag=" ($unpriced of $issues issue$s unpriced)"
+    fi
+  fi
+  printf '💰 Cost (%s, %s issue%s): %s — %s%s\n' \
+    "$month" "$issues" "$s" "$token_txt" "$cost_txt" "$flag"
+}
+
 boucle_board_render() {
   local body=""
   body="<!-- boucle:board v=1 -->
@@ -713,6 +786,15 @@ _Maintained by boucle. Edited in place — do not reply here; act on the linked 
   intake_line=$(boucle_board_intake_line "$(forge_ci_var_get BOUCLE_INTAKE_SUMMARY 2> /dev/null || true)" "$(date +%s)")
   if [ -n "$intake_line" ]; then
     body+="${intake_line}
+"
+  fi
+  # Monthly cost (#452): the doctor sums the metrics branch into
+  # BOUCLE_COST_SUMMARY, and this only prints the stored value — see
+  # boucle_board_cost_line for why a figure is never recomputed on a render.
+  local cost_line
+  cost_line=$(boucle_board_cost_line "$(forge_ci_var_get BOUCLE_COST_SUMMARY 2> /dev/null || true)")
+  if [ -n "$cost_line" ]; then
+    body+="${cost_line}
 "
   fi
   local -a groups=(
@@ -1727,6 +1809,42 @@ boucle_metrics_publish_event() {
   fi
 }
 
+# boucle_metrics_fetch_to <dest>
+#
+# Materialise `<metrics branch>:<metrics file>` into <dest> for the READ-ONLY
+# surfaces (the `bin/boucle done` cost line, the doctor's monthly summary).
+# Returns 0 when the file was fetched.
+#
+# When it cannot be read it prints the human reason on STDOUT, a
+# `[boucle] skip: <reason>` line on stderr, and returns 1 — never exits, so a
+# caller under `set -euo pipefail` degrades (an unreachable branch costs a
+# line, never the run). Callers decide what the reason means: the `done` note
+# states it to the human, the doctor leaves the stored figure untouched.
+boucle_metrics_fetch_to() {
+  local dest="${1:?boucle_metrics_fetch_to <dest>}" reason=""
+  # `if` and not `cmd && …`: the bare short-circuit returns 1 on a disabled
+  # metrics branch, and every caller here runs under `set -e`.
+  if ! boucle_metrics_enabled; then
+    reason="metrics are disabled (BOUCLE_METRICS_ENABLED)"
+  elif ! git rev-parse --git-dir > /dev/null 2>&1; then
+    reason="this checkout is not a git repository"
+  elif ! git remote get-url origin > /dev/null 2>&1; then
+    reason="this checkout has no origin remote"
+  elif ! GIT_TERMINAL_PROMPT=0 git fetch -q --depth 1 origin "${BOUCLE_METRICS_BRANCH:-boucle/metrics}" 2> /dev/null; then
+    # GIT_TERMINAL_PROMPT=0: `bin/boucle done` runs on the human's machine, and
+    # a fetch that stops to ask for a username would hang the close instead of
+    # degrading. A missing credential MUST fail here, not prompt.
+    reason="${BOUCLE_METRICS_BRANCH:-boucle/metrics} is unreachable"
+  elif ! git cat-file -p "FETCH_HEAD:${BOUCLE_METRICS_FILE:-metrics.jsonl}" > "$dest" 2> /dev/null; then
+    reason="${BOUCLE_METRICS_FILE:-metrics.jsonl} is not on ${BOUCLE_METRICS_BRANCH:-boucle/metrics}"
+  else
+    return 0
+  fi
+  printf '%s' "$reason"
+  echo "[boucle] skip: cost telemetry — $reason" >&2
+  return 1
+}
+
 # boucle_metrics_issue_ids
 #
 # Print the issue ids already present in <metrics branch>:<metrics file>, one
@@ -1743,16 +1861,9 @@ boucle_metrics_publish_event() {
 # crash can leave one truncated line. `-s` aborts on it and would make every
 # issue look unpublished; `fromjson?` drops it and keeps the rows that parsed.
 boucle_metrics_issue_ids() {
-  boucle_metrics_enabled || return 1
-  git rev-parse --git-dir > /dev/null 2>&1 || return 1
-  git remote get-url origin > /dev/null 2>&1 || return 1
   local tmp
   tmp=$(mktemp 2> /dev/null) || return 1
-  if ! git fetch -q --depth 1 origin "$BOUCLE_METRICS_BRANCH" 2> /dev/null; then
-    rm -f "$tmp"
-    return 1
-  fi
-  if ! git cat-file -p "FETCH_HEAD:$BOUCLE_METRICS_FILE" > "$tmp" 2> /dev/null; then
+  if ! boucle_metrics_fetch_to "$tmp" > /dev/null 2>&1; then
     rm -f "$tmp"
     return 1
   fi
@@ -1777,6 +1888,87 @@ boucle_metrics_issue_has_row() {
   ids=$(boucle_metrics_issue_ids 2> /dev/null) || return 1
   [ -n "$ids" ] || return 1
   printf '%s\n' "$ids" | grep -qxF "$iid"
+}
+
+# boucle_cost_note_line <iid>
+#
+# The `Cost:` line of the `bin/boucle done` evidence note (#452), or nothing
+# when <iid> is empty.
+#
+# `done` runs in the HUMAN's checkout, not the worker's container, so
+# `.boucle-state/<iid>/cost.json` — the accumulator `record_cost` appends to —
+# is ABSENT there. The durable source is the issue's own row on the metrics
+# branch, so that is what this reads.
+#
+# NEVER returns non-zero: `bin/boucle` runs under `set -euo pipefail` and a
+# close must not fail because a figure is missing. A figure it cannot establish
+# is stated with its reason ("unknown — …"); an unpriced row reports the tokens
+# and calls the cost unmeasured. A null cost and a zero cost are different
+# facts, and this NEVER prints `$0.00` for "not measured" (boucle_metrics_row
+# sums with `tonumber? | add`, so an all-`n/a` set yields null, never 0).
+boucle_cost_note_line() {
+  local iid="${1:-}" tmp="" reason="" row="" row_fields="" coverage=""
+  local runs="" tokens="" cost=""
+  [ -n "$iid" ] || return 0
+  if ! command -v jq > /dev/null 2>&1; then
+    printf 'Cost: unknown — jq is unavailable, so the metrics branch could not be read.'
+    return 0
+  fi
+  tmp=$(mktemp 2> /dev/null) || tmp=""
+  if [ -z "$tmp" ]; then
+    printf 'Cost: unknown — no temporary file could be created to read the metrics branch.'
+    return 0
+  fi
+  if ! reason=$(boucle_metrics_fetch_to "$tmp"); then
+    rm -f "$tmp" 2> /dev/null || true
+    printf 'Cost: unknown — %s.' "${reason:-the metrics branch could not be read}"
+    return 0
+  fi
+  # fromjson? per line, never `jq -s`: a truncated line (a crash during an
+  # append) must cost that row, not the read.
+  row=$(jq -R -s -c --arg iid "$iid" '
+    split("\n")
+    | map(fromjson? // empty)
+    | map(select(type == "object"))
+    | map(select(((.issue // "") | tostring) == $iid))
+    | last // empty
+  ' "$tmp" 2> /dev/null || true)
+  rm -f "$tmp" 2> /dev/null || true
+  if [ -z "$row" ]; then
+    printf 'Cost: unknown — issue #%s has no row on `%s`. A row is published at the terminal transition only.' \
+      "$iid" "${BOUCLE_METRICS_BRANCH:-boucle/metrics}"
+    return 0
+  fi
+  # `|` and not @tsv: a tab is IFS WHITESPACE, so `read` collapses a run of
+  # them and an empty field (tokens not measured) shifts every later field one
+  # to the left — `2<TAB>5000<TAB><TAB>partial` read as cost="partial".
+  row_fields=$(printf '%s' "$row" | jq -r '
+    [ (if (.runs | type) == "number" then (.runs | tostring) else "" end),
+      (if (.tokens | type) == "number" then (.tokens | tostring) else "" end),
+      (if (.cost_usd | type) == "number" then (.cost_usd * 10000 | round / 10000 | tostring) else "" end),
+      (.coverage // "") ] | join("|")
+  ' 2> /dev/null || true)
+  IFS='|' read -r runs tokens cost coverage <<< "$row_fields" || true
+  local tok_txt="" runs_txt=""
+  if [ -n "$tokens" ]; then
+    tok_txt="$(boucle_thousands "$tokens") tokens"
+  else
+    tok_txt="tokens not measured"
+  fi
+  case "$runs" in
+    '') runs_txt="an unmeasured number of runs" ;;
+    1) runs_txt="1 agent run" ;;
+    *) runs_txt="$runs agent runs" ;;
+  esac
+  if [ "$coverage" = "no-data" ]; then
+    printf 'Cost: unknown — this issue closed with no collected run (`coverage: no-data`), so nothing was measured.'
+  elif [ -n "$cost" ]; then
+    printf 'Cost: %s across %s — $%s.' "$tok_txt" "$runs_txt" "$cost"
+  else
+    printf 'Cost: %s across %s — cost not measured (no price for the model that ran, or no usage reported).' \
+      "$tok_txt" "$runs_txt"
+  fi
+  return 0
 }
 
 # boucle_metrics_close_collectable <labels_csv>
@@ -3149,13 +3341,22 @@ boucle_interactive_done() {
   local notes=""
   notes=$(forge_issue_notes "$iid" 2> /dev/null || true)
   if ! printf '%s' "$notes" | grep -q 'boucle:interactive v=1'; then
-    local note line
+    local note line cost_line
     note=$(printf '%s\n' "<!-- boucle:interactive v=1 -->" "" \
       "Work landed — closed by boucle's interactive housekeeping (\`boucle done $iid\`)." "" \
       "Evidence on \`$default_branch\`:")
     for line in "${evidence[@]}"; do
       note+=$(printf '\n- %s' "$line")
     done
+    # #452: the one moment an operator reads a per-issue summary. The figure
+    # comes from the issue's row on the metrics branch: `.boucle-state/<iid>/
+    # cost.json` belongs to the worker's container and is absent here. Guarded
+    # (`|| true`, and the helper itself never fails) because a close must not
+    # fail on a missing figure; the line states what it could not measure.
+    cost_line=$(boucle_cost_note_line "$iid" || true)
+    if [ -n "$cost_line" ]; then
+      note+=$(printf '\n\n%s' "$cost_line")
+    fi
     if ! forge_issue_note "$iid" "$(stamp_agent_marker "$note")"; then
       echo "ERROR: the evidence note could not be posted on issue #$iid — not closing it (close it from the forge UI, or re-run)." >&2
       return 1
