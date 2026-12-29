@@ -240,7 +240,8 @@ The `types` attribute lists the Mermaid block types you used (comma-separated, f
 27-type catalogue, sorted, deduplicated). CI cross-checks this marker against the Impacts line.
 
 **Diagram SYNTAX is CI-gated — the parser decides, not you.** `bin/check-mermaid` runs
-every ```mermaid fence in your comment through the **real Mermaid parser**. A fence it
+every ```mermaid fence in your comment through a **Mermaid parser** (`merman-cli`) that
+gives the forge's own verdict. A fence it
 rejects renders on the forge as an error box, not as a diagram — the human then approves
 a spec with a hole in it. A parse error blocks spec-review and re-triggers you with the
 parser's own message. Read `templates/diagram-theme.md` § **Syntax rules** before you

@@ -4,7 +4,9 @@
 CI gate. Run by `make lint` and CI. Exits non-zero on any violation.
 
 Validates:
-  1. Format: every lesson has title + ❌ + ✅, OR pruned: true, OR merged_into: N
+  1. Format: every lesson has title + ❌ + ✅, OR pruned: true, OR merged_into: N,
+     OR title + enforced_by + reason (no ❌/✅) — an enforced lesson's rule
+     lives in the check, never in the prompt
   2. No forbidden content: issue numbers (#NN as "issue #NN"), MR numbers (!NN),
      SHAs (40+ hex chars), line numbers ("line NN"), Context: keys
   3. Sequential numbering: no duplicate mapping keys anywhere (a repeated
@@ -17,6 +19,13 @@ Validates:
      not grow — new lessons go in LESSONS.yml only. Prevents dual-maintenance
      drift and ensures consumers (who sync .boucle/ via bin/update) never
      hand-edit AGENTS.md with lessons that will be overwritten.
+  7. Enforced link: enforced_by is a relative path to a regular file under the
+     repository root; in engine mode (no --against) it must be wired into make
+     check or the CI check job (test/*.bats, or named in Makefile,
+     .gitlab-ci.yml, .github/workflows/boucle.yml or lib/boucle-ci/check.sh)
+  8. Reverse link: the enforced_by file must cite "lesson #N"
+  9. Cap: at most 121 injectable lessons (title + ❌ + ✅; enforced, pruned
+     and merged entries do not count)
 
 Usage: bin/check-lessons [LESSONS.yml]
        bin/check-lessons --strict   (treat warnings as errors)
@@ -36,7 +45,20 @@ from collections import defaultdict
 SIMILARITY_THRESHOLD = 0.6  # Jaccard overlap above this → potential duplicate
 MIN_TOKENS = 3  # ignore lessons with fewer than 3 tokens (too short to compare)
 
-# Forbidden patterns in lesson text (admission test: "no issue numbers, no
+# Injectable (title + ❌ + ✅) lessons are paid for in every prompt; a lesson
+# enforced by a deterministic check is not injected and does not count.
+MAX_INJECTABLE_LESSONS = 121
+
+# Check files whose text, in engine mode, can wire an enforced_by path into
+# make check / the CI check job. A path under test/*.bats is wired by CI.
+WIRED_CHECK_FILES = (
+    'Makefile',
+    '.gitlab-ci.yml',
+    '.github/workflows/boucle.yml',
+    'lib/boucle-ci/check.sh',
+)
+
+# Forbidden patterns in lesson text (admission path: "no issue numbers, no
 # incident SHAs, no line numbers — those live in git history")
 FORBIDDEN_PATTERNS = [
     (r'issue\s+#\d+', 'issue number (lives in git history, not the contract)'),
@@ -158,6 +180,19 @@ def check_format(lessons):
                 errors.append(f'#{num}: merged_into #{target} but #{target} does not exist')
             continue
 
+        if 'enforced_by' in entry:
+            if 'title' not in entry:
+                errors.append(f'#{num}: missing "title"')
+            if 'reason' not in entry:
+                errors.append(f'#{num}: enforced lesson missing "reason"')
+            if '❌' in entry or '✅' in entry:
+                errors.append(
+                    f'#{num}: enforced lesson must not carry "❌" or "✅" — '
+                    f'the rule\'s text lives in the check')
+            if 'Context' in entry or 'context' in entry:
+                errors.append(f'#{num}: has "Context:" key (narratives live in git history, not the contract)')
+            continue
+
         # Active lesson — must have title + ❌ + ✅
         if 'title' not in entry:
             errors.append(f'#{num}: missing "title"')
@@ -169,6 +204,85 @@ def check_format(lessons):
         # Forbidden: Context: key
         if 'Context' in entry or 'context' in entry:
             errors.append(f'#{num}: has "Context:" key (narratives live in git history, not the contract)')
+
+    return errors
+
+
+def is_injectable(entry):
+    """True when the entry is an injectable lesson (title + ❌ + ✅).
+
+    Pruned, merged and enforced entries are never injected into a prompt.
+    """
+    return (isinstance(entry, dict) and not entry.get('pruned')
+            and not entry.get('merged_into') and 'enforced_by' not in entry)
+
+
+def check_cap(lessons):
+    n = sum(1 for entry in lessons.values() if is_injectable(entry))
+    if n > MAX_INJECTABLE_LESSONS:
+        return [
+            f'{n} injectable lessons, cap is {MAX_INJECTABLE_LESSONS}. '
+            f'Make room before adding one: enforce a lesson with a check '
+            f'(enforced_by), merge two lessons that state the same rule '
+            f'(merged_into), or prune a lesson that no longer applies (pruned)'
+        ]
+    return []
+
+
+def check_enforced_links(lessons, root, engine_mode):
+    """Validate an enforced lesson's check: the link, its reverse link, wiring."""
+    errors = []
+    for num, entry in sorted(lessons.items()):
+        if not isinstance(entry, dict):
+            continue
+        if entry.get('pruned') or entry.get('merged_into'):
+            continue
+        if 'enforced_by' not in entry:
+            continue
+
+        path = entry['enforced_by']
+        if not isinstance(path, str) or not path.strip():
+            errors.append(f'#{num}: enforced_by must be a non-empty string')
+            continue
+
+        if os.path.isabs(path) or '..' in path.split('/'):
+            errors.append(
+                f'#{num}: enforced_by {path} must be relative to the '
+                f'repository root')
+            continue
+
+        full = os.path.join(root, path)
+        if not os.path.isfile(full):
+            errors.append(
+                f'#{num}: enforced_by path is missing or not a regular file: '
+                f'{path}')
+            continue
+
+        with open(full) as f:
+            text = f.read()
+        if f'lesson #{num}' not in text:
+            errors.append(
+                f'#{num}: enforced_by {path} does not cite "lesson #{num}"')
+
+        if not engine_mode:
+            continue
+        if path.startswith('test/') and path.endswith('.bats'):
+            continue
+        wired = False
+        for wired_file in WIRED_CHECK_FILES:
+            wired_path = os.path.join(root, wired_file)
+            if not os.path.isfile(wired_path):
+                continue
+            with open(wired_path) as f:
+                if path in f.read():
+                    wired = True
+                    break
+        if not wired:
+            errors.append(
+                f'#{num}: enforced_by {path} is not wired into make check or '
+                f'the CI check job (expected test/*.bats, or a path named in '
+                f'Makefile, .gitlab-ci.yml, .github/workflows/boucle.yml or '
+                f'lib/boucle-ci/check.sh)')
 
     return errors
 
@@ -394,6 +508,12 @@ def main():
     errors = check_cross_refs(lessons)
     all_errors.extend(errors)
 
+    errors = check_enforced_links(lessons, os.getcwd(), args.against is None)
+    all_errors.extend(errors)
+
+    errors = check_cap(lessons)
+    all_errors.extend(errors)
+
     # The AGENTS.md check is about the ENGINE's lessons section; a consumer
     # file has no such section to guard, and running it there would report on
     # a document the consumer does not own.
@@ -417,8 +537,10 @@ def main():
         all_warnings.extend(warnings)
 
     # Report
-    active = sum(1 for v in lessons.values()
-                 if isinstance(v, dict) and not v.get('pruned') and not v.get('merged_into'))
+    injectable = sum(1 for v in lessons.values() if is_injectable(v))
+    enforced = sum(1 for v in lessons.values()
+                   if isinstance(v, dict) and not v.get('pruned')
+                   and not v.get('merged_into') and 'enforced_by' in v)
     pruned = sum(1 for v in lessons.values()
                  if isinstance(v, dict) and v.get('pruned'))
     merged = sum(1 for v in lessons.values()
@@ -437,7 +559,8 @@ def main():
             print(f'  {label}: {w}', file=stream)
 
     if not all_errors and (not all_warnings or not args.strict):
-        print(f'doc-sync OK: {len(lessons)} lessons ({active} active, {pruned} pruned, {merged} merged)')
+        print(f'doc-sync OK: {len(lessons)} lessons ({injectable} injectable, '
+              f'{enforced} enforced, {pruned} pruned, {merged} merged)')
         sys.exit(0)
     else:
         sys.exit(1)

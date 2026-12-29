@@ -5,3 +5,4 @@
 {{verdict_body}}
 
 VERDICT: {{verdict}}
+Violated lessons: {{violated_lessons}}

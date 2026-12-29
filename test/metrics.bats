@@ -929,6 +929,43 @@ FIX
   assert_output '[0,1]'
 }
 
+@test "row: violations are the union of the declared reviewer rows" {
+  lib
+  cat > "$TMP/.boucle-state/7/health.jsonl" <<'FIX'
+{"timestamp":"2026-08-24T10:00:00Z","role":"worker","iteration":1,"exit_code":0,"prompt_chars":100,"skills":[],"arm":"full","setup_fail":"","lessons":["e12"],"lessons_source":"matched"}
+{"timestamp":"2026-08-24T10:05:00Z","role":"reviewer","outcome":"FAIL","detail":"iteration 1","violated":["e12","e3"],"violations_declared":true}
+{"timestamp":"2026-08-24T10:15:00Z","role":"reviewer","outcome":"UNCERTAIN","detail":"iteration 2","violated":[],"violations_declared":true}
+FIX
+  run bash -c "cd '$REPO' && . lib/boucle.sh 2>/dev/null;
+    forge_issue_notes() { echo '[]'; }; forge_mr_lookup_by_branch() { echo ''; }; forge_mr_notes() { echo '[]'; };
+    BOUCLE_WORKSPACE='$TMP' boucle_metrics_row 7 done | jq -c '[.violations, .violations_n, .runs_violations_declared, .runs_pass_with_violations, .schema]'"
+  assert_output '[["e12","e3"],2,2,0,4]'
+}
+
+@test "row: a PASS that names a violation is counted, not overridden" {
+  lib
+  cat > "$TMP/.boucle-state/7/health.jsonl" <<'FIX'
+{"timestamp":"2026-08-24T10:05:00Z","role":"reviewer","outcome":"PASS","detail":"iteration 1","violated":["e12"],"violations_declared":true}
+{"timestamp":"2026-08-24T10:15:00Z","role":"reviewer","outcome":"FAIL","detail":"iteration 2","violated":["e12"],"violations_declared":true}
+FIX
+  run bash -c "cd '$REPO' && . lib/boucle.sh 2>/dev/null;
+    forge_issue_notes() { echo '[]'; }; forge_mr_lookup_by_branch() { echo ''; }; forge_mr_notes() { echo '[]'; };
+    BOUCLE_WORKSPACE='$TMP' boucle_metrics_row 7 done | jq -c '[.runs_violations_declared, .runs_pass_with_violations, .violations_n]'"
+  assert_output '[2,1,1]'
+}
+
+@test "row: reviewer rows without the declaration keys count as nothing" {
+  lib
+  cat > "$TMP/.boucle-state/7/health.jsonl" <<'FIX'
+{"timestamp":"2026-08-24T10:05:00Z","role":"reviewer","outcome":"PASS","detail":"iteration 1"}
+{"timestamp":"2026-08-24T10:15:00Z","role":"reviewer","outcome":"FAIL","detail":"iteration 2"}
+FIX
+  run bash -c "cd '$REPO' && . lib/boucle.sh 2>/dev/null;
+    forge_issue_notes() { echo '[]'; }; forge_mr_lookup_by_branch() { echo ''; }; forge_mr_notes() { echo '[]'; };
+    BOUCLE_WORKSPACE='$TMP' boucle_metrics_row 7 done | jq -c '[.violations, .violations_n, .runs_violations_declared, .runs_pass_with_violations]'"
+  assert_output '[[],0,0,0]'
+}
+
 @test "stats: --per-lesson counts the issues each lesson reached" {
   printf '%s\n' \
     '{"schema":2,"issue":"1","terminal":"done","arm":"full","iterations":2,"skills":[],"skills_n":0,"lessons":["e4","e7"],"lessons_n":2,"setup_failures":0,"human_spec":0,"human_delivery":0}' \
@@ -951,6 +988,154 @@ FIX
   assert_success
   assert_output --partial "Never selected"
   refute_line --regexp '^  e1 e'
+}
+
+@test "stats: --per-lesson does not report an enforced lesson as never selected" {
+  mkdir -p "$TMP/home"
+  cat > "$TMP/home/LESSONS.yml" <<'YAML'
+1:
+  title: Carried by prompts
+  ❌: DO NOT x
+  ✅: DO y
+2:
+  title: Enforced by a check
+  enforced_by: bin/check-foo
+  reason: a check decides it
+YAML
+  printf '%s\n' '{"issue":"1","terminal":"done","lessons":["e1"],"lessons_n":1}' > "$TMP/m.jsonl"
+  BOUCLE_HOME="$TMP/home" run "$REPO/bin/skills-stats" --file "$TMP/m.jsonl" --per-lesson
+  assert_success
+  assert_output --partial "Every live engine lesson has been selected at least once."
+  refute_output --partial "e2"
+}
+
+@test "stats: --per-lesson lists a live lesson whose body mentions enforced_by:" {
+  # The skip matches the key line only: a lesson whose ✅ text names
+  # enforced_by: is still live and belongs in the never-selected list.
+  mkdir -p "$TMP/home"
+  cat > "$TMP/home/LESSONS.yml" <<'YAML'
+1:
+  title: Carried by prompts
+  ❌: DO NOT x
+  ✅: DO y
+2:
+  title: Enforced by a check
+  enforced_by: bin/check-foo
+  reason: a check decides it
+3:
+  title: Promote through the admission path
+  ❌: DO NOT add a text rule when a check can decide it
+  ✅: DO promote the lesson to an enforced_by: entry instead of adding text
+YAML
+  printf '%s\n' '{"issue":"1","terminal":"done","lessons":["e1"],"lessons_n":1}' > "$TMP/m.jsonl"
+  BOUCLE_HOME="$TMP/home" run "$REPO/bin/skills-stats" --file "$TMP/m.jsonl" --per-lesson
+  assert_success
+  assert_output --partial "Never selected"
+  assert_line --regexp '^  e3$'
+  refute_output --partial "e2"
+}
+
+@test "stats: --per-lesson counts the issues where a lesson was declared violated" {
+  mkdir -p "$TMP/home"
+  cat > "$TMP/home/LESSONS.yml" <<'YAML'
+12:
+  title: Honor the concurrency cap
+YAML
+  printf '%s\n' \
+    '{"schema":4,"issue":"1","terminal":"human","lessons":["e12"],"lessons_n":1,"violations":["e12"],"violations_n":1,"runs_violations_declared":1,"runs_pass_with_violations":0}' \
+    '{"schema":4,"issue":"2","terminal":"human","lessons":["e12"],"lessons_n":1,"runs_violations_declared":1}' \
+    '{"schema":4,"issue":"3","terminal":"human","lessons":[],"lessons_n":0}' \
+    > "$TMP/m.jsonl"
+  BOUCLE_HOME="$TMP/home" run "$REPO/bin/skills-stats" --file "$TMP/m.jsonl" --per-lesson
+  assert_success
+  assert_line --regexp '^  e12 +2 +0 +n/a +1$'
+  assert_line --partial '3 issues counted, 1 unmeasured'
+  assert_line --partial '0 verdicts passed while naming a violation'
+}
+
+@test "stats: --per-lesson lists the lessons carried and violated" {
+  mkdir -p "$TMP/home"
+  cat > "$TMP/home/LESSONS.yml" <<'YAML'
+12:
+  title: Honor the concurrency cap
+YAML
+  # e12 is carried AND violated (the intersection); e2 is carried but never
+  # violated; e99 is violated but never carried. Only e12 belongs in the
+  # carried-and-violated table.
+  printf '%s\n' \
+    '{"schema":4,"issue":"1","terminal":"human","lessons":["e12"],"lessons_n":1,"violations":["e12","e99"],"violations_n":2,"runs_violations_declared":1,"runs_pass_with_violations":0}' \
+    '{"schema":4,"issue":"2","terminal":"human","lessons":["e12","e2"],"lessons_n":2,"runs_violations_declared":1}' \
+    '{"schema":4,"issue":"3","terminal":"human","lessons":[],"lessons_n":0}' \
+    > "$TMP/m.jsonl"
+  BOUCLE_HOME="$TMP/home" run "$REPO/bin/skills-stats" --file "$TMP/m.jsonl" --per-lesson
+  assert_success
+  assert_line --regexp '^  e12 +2 +1 +Honor the concurrency cap$'
+  # e2 is counted in the per-lesson table with VIOLATED 0, and e99 (never
+  # carried) has no per-lesson row.
+  assert_line --regexp '^  e2 +1 +0 +n/a +0$'
+  refute_line --regexp '^  e99'
+
+  # Scope the intersection-exclusion assertions to the carried-and-violated
+  # table section: e2 (carried only) and e99 (violated only) must be absent
+  # there, while e12 stays.
+  run bash -c "BOUCLE_HOME='$TMP/home' '$REPO/bin/skills-stats' --file '$TMP/m.jsonl' --per-lesson \
+    | sed -n '/^Carried and violated/,\$p'"
+  assert_success
+  assert_line --regexp '^  e12 +2 +1 +Honor the concurrency cap$'
+  refute_line --regexp '^  e2( |$)'
+  refute_line --regexp '^  e99( |$)'
+}
+
+@test "stats: --per-lesson resolves an l<N> lesson title from the repository LESSONS.yml" {
+  mkdir -p "$TMP/home" "$TMP/ws"
+  cat > "$TMP/home/LESSONS.yml" <<'YAML'
+12:
+  title: Honor the concurrency cap
+YAML
+  cat > "$TMP/ws/LESSONS.yml" <<'YAML'
+3:
+  title: Repo lesson three
+YAML
+  printf '%s\n' \
+    '{"schema":4,"issue":"1","terminal":"human","lessons":["l3"],"lessons_n":1,"violations":["l3"],"violations_n":1,"runs_violations_declared":1,"runs_pass_with_violations":0}' \
+    > "$TMP/m.jsonl"
+  BOUCLE_HOME="$TMP/home" BOUCLE_WORKSPACE="$TMP/ws" run "$REPO/bin/skills-stats" --file "$TMP/m.jsonl" --per-lesson
+  assert_success
+  assert_line --regexp '^  l3 +1 +1 +Repo lesson three$'
+}
+
+@test "stats: --per-lesson leaves an l<N> lesson id alone when the repository file is the engine file" {
+  mkdir -p "$TMP/home" "$TMP/ws"
+  cat > "$TMP/home/LESSONS.yml" <<'YAML'
+3:
+  title: Engine lesson three
+YAML
+  ln -s "$TMP/home/LESSONS.yml" "$TMP/ws/LESSONS.yml"
+  printf '%s\n' \
+    '{"schema":4,"issue":"1","terminal":"human","lessons":["l3"],"lessons_n":1,"violations":["l3"],"violations_n":1,"runs_violations_declared":1,"runs_pass_with_violations":0}' \
+    > "$TMP/m.jsonl"
+  # A workspace LESSONS.yml that is the engine file (here a symlink) must not
+  # resolve l<N> against the engine's entry of the same number.
+  BOUCLE_HOME="$TMP/home" BOUCLE_WORKSPACE="$TMP/ws" run "$REPO/bin/skills-stats" --file "$TMP/m.jsonl" --per-lesson
+  assert_success
+  assert_line --regexp '^  l3 +1 +1 +l3$'
+
+  # With no workspace at all, the id is printed alone too.
+  run env -u BOUCLE_WORKSPACE BOUCLE_HOME="$TMP/home" "$REPO/bin/skills-stats" --file "$TMP/m.jsonl" --per-lesson
+  assert_success
+  assert_line --regexp '^  l3 +1 +1 +l3$'
+}
+
+@test "stats: --per-lesson prints no carried-and-violated table on old rows" {
+  printf '%s\n' \
+    '{"schema":2,"issue":"1","terminal":"done","lessons":["e4"],"lessons_n":1}' \
+    '{"schema":2,"issue":"2","terminal":"done","lessons":["e4"],"lessons_n":1}' \
+    > "$TMP/m.jsonl"
+  run "$REPO/bin/skills-stats" --file "$TMP/m.jsonl" --per-lesson
+  assert_success
+  assert_line --partial '2 issues counted, 2 unmeasured'
+  assert_output --partial "Carried and violated (lessons a prompt carried and a reviewer declared violated):"
+  assert_line --regexp '^  \(none\)$'
 }
 
 @test "stats: an empty group prints n/a, never a fabricated 0.00" {
@@ -1041,9 +1226,9 @@ FIX
   # in it is a fabricated zero.
   lib
   run bash -c "cd '$REPO' && . lib/boucle.sh 2>/dev/null;
-    boucle_metrics_gap_row 42 done no_health_data | jq -c '{issue, terminal, coverage, gap: .telemetry_gap, iterations, runs, tokens, cost_usd}'"
+    boucle_metrics_gap_row 42 done no_health_data | jq -c '{issue, terminal, coverage, gap: .telemetry_gap, iterations, runs, tokens, cost_usd, schema, violations, violations_n, runs_violations_declared, runs_pass_with_violations}'"
   assert_success
-  assert_output '{"issue":"42","terminal":"done","coverage":"no-data","gap":["no_health_data"],"iterations":null,"runs":null,"tokens":null,"cost_usd":null}'
+  assert_output '{"issue":"42","terminal":"done","coverage":"no-data","gap":["no_health_data"],"iterations":null,"runs":null,"tokens":null,"cost_usd":null,"schema":4,"violations":[],"violations_n":0,"runs_violations_declared":0,"runs_pass_with_violations":0}'
 }
 
 @test "publish: no health log publishes a coverage row instead of nothing" {
@@ -1658,4 +1843,65 @@ digest_liveness_run() {
   assert_success
   assert_output --partial "1 issue(s)"
   refute_output --partial "2 issue(s)"
+}
+
+# ── A rejected push names its failure (#434) ──────────────────────────────
+#
+# The append discarded the stderr of `git fetch` and `git push`, so a job
+# token the forge refuses, a lost push race and an unreachable remote all
+# read the same: "not writable". The operator had nothing to act on and the
+# health row said `git_append_failed` and nothing more.
+
+@test "append: a refused credential is named, with git's reason and without the secret (#434)" {
+  lib
+  health_fixture
+  metrics_remote
+  run bash -c "cd '$TMP/work' && . '$REPO/lib/boucle.sh' 2>/dev/null;
+    git() {
+      [ \"\$1\" = push ] || { command git \"\$@\"; return; }
+      echo 'remote: HTTP Basic: Access denied' >&2
+      echo \"fatal: Authentication failed for 'https://up-bot:SECRET@gitlab.example.com/up/x.git'\" >&2
+      return 128
+    }
+    BOUCLE_WORKSPACE='$TMP' boucle_metrics_sync_health 7 2>&1"
+  assert_success
+  assert_output --partial "credential_rejected"
+  assert_output --partial "Authentication failed"
+  refute_output --partial "SECRET"
+}
+
+@test "publish: the failure event carries the class of the push error (#434)" {
+  lib
+  health_fixture
+  metrics_remote
+  run bash -c "cd '$TMP/work' && . '$REPO/lib/boucle.sh' 2>/dev/null;
+    git() {
+      [ \"\$1\" = push ] || { command git \"\$@\"; return; }
+      echo 'remote: GitLab: You are not allowed to push code to this project.' >&2
+      return 1
+    }
+    BOUCLE_WORKSPACE='$TMP' boucle_metrics_publish 7 done 2>&1"
+  assert_success
+  assert_output --partial "credential_rejected"
+  run grep '"event":"metrics_publish"' "$TMP/.boucle-state/7/health.jsonl"
+  assert_success
+  assert_output --partial '"reason":"git_append_failed"'
+  assert_output --partial '"push_error":"credential_rejected"'
+}
+
+@test "push class: a lost race, a hook and an unreachable remote are told apart" {
+  lib
+  err="$TMP/push.err"
+  printf '! [rejected] abc..def  boucle/metrics -> boucle/metrics (non-fast-forward)\n' > "$err"
+  run boucle_metrics_push_class "$err"
+  assert_output "push_rejected_non_fast_forward"
+  printf 'remote: error: GH006: Protected branch update failed for refs/heads/main\n' > "$err"
+  run boucle_metrics_push_class "$err"
+  assert_output "push_declined_by_hook"
+  printf "fatal: unable to access 'https://x.example/': Could not resolve host: x.example\n" > "$err"
+  run boucle_metrics_push_class "$err"
+  assert_output "remote_unreachable"
+  : > "$err"
+  run boucle_metrics_push_class "$err"
+  assert_output "push_rejected"
 }

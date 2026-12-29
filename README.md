@@ -519,7 +519,7 @@ BOUCLE_RUNS_ON = ["self-hosted", "linux", "x64"]
 
 **GitLab.** Agent jobs run on the pre-baked
 `docker.io/ankabootops/boucle-agents` image (node 22, glab, jcode, moli,
-mermaid/jsdom, python3, make/g++, codebase-memory-mcp), so
+merman-cli, python3, make/g++, codebase-memory-mcp), so
 docker executors skip the toolchain download. The image is rebuilt by the
 `agents-image` job of `.github/workflows/boucle.yml` whenever one of its
 inputs changes on the default branch — the Dockerfile, or a file whose pin

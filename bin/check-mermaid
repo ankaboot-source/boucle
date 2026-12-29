@@ -1,113 +1,351 @@
 #!/usr/bin/env sh
+# shellcheck shell=sh
 # bin/check-mermaid — deterministic syntax check for Mermaid diagrams.
 #
 # Usage: bin/check-mermaid <file.md|-> [file.md ...]
 #
 # Extracts every ```mermaid fence from the given markdown (a spec comment, a
-# doc, stdin) and parses it with the REAL Mermaid parser. A diagram the parser
-# rejects is a diagram the forge renders as "Unable to render rich display" —
-# the failure this gate exists to catch (an erDiagram whose
-# attribute line carried a bare path as a third token).
+# doc, stdin) and parses each one with a Mermaid parser: `merman-cli parse`,
+# one call per fence. It answers the question `mermaid.parse()` answers —
+# valid or invalid, the forge's own verdict — and nothing else: no renderer,
+# no layout, no fonts, no output directory. A diagram the parser rejects is a
+# diagram the forge renders as "Unable to render rich display" — the failure
+# this gate exists to catch (an erDiagram whose attribute line carried a bare
+# path as a third token).
 #
 # Exit codes:
-#   0 — every fence parsed (or was skipped); nothing is broken
+#   0 — every fence parsed (or was skipped or warned); nothing is broken
 #   1 — at least one fence is INVALID (callers block on this, and only this)
 #   2 — usage error
-#   3 — the parser is unavailable (no node, no modules, no network).
-#       Callers MUST treat 3 as pass: a runner without node is broken
-#       infrastructure, and infrastructure never blocks the loop
-#       (CONTEXT.md §7).
+#   3 — the parser is unavailable (no merman-cli, no network, or a binary
+#       that lacks a flag this script passes). Callers MUST treat 3 as pass:
+#       a runner without the binary is broken infrastructure, and
+#       infrastructure never blocks the loop (CONTEXT.md §7).
 #
-# Module resolution (first hit wins) — mirrors bin/lib/moli.sh's binary
-# ladder, for the same reason: the agents image pre-bakes the modules, and
-# the npm install is the fallback for a bare node runner.
-#   1. $BOUCLE_MERMAID_NODE_PATH   — explicit override (a node_modules dir)
-#   2. `npm root -g`               — baked into docker/Dockerfile.agents
-#   3. ./node_modules              — a consumer repo that already depends on it
-#   4. $BOUCLE_MERMAID_CACHE       — installed by a previous run in this job
-#   5. npm install into the cache  — needs network; set
-#                                    BOUCLE_MERMAID_INSTALL=false to forbid it
+# Output — one line per fence, on stdout:
+#   OK   <file>:<line>
+#   FAIL <file>:<line> — [line L, column C: ]<parser message>
+#   SKIP <file>:<line> — <why>
+#   WARN <file>:<line> — <why>
+# <line> is the 1-based line of the fence BODY's first line in <file>; the
+# line and column inside a FAIL message are counted from that line.
 #
-# Pinned versions: an unpinned install already bit this repo once, when
-# @sparticuz/chromium moved its exports to ESM in a minor bump. Mermaid's
-# grammar changes between minors too — an unpinned parser would make the
-# gate's verdict drift under the loop without a commit.
+# A fence the tool could not judge — a timeout, a resource limit, a crash: any
+# exit status other than 0 or 1 — is a WARN for that fence, never a FAIL. A
+# broken tool must not reject a valid spec.
+#
+# Binary resolution (first hit wins) — the same ladder as bin/lib/moli.sh
+# (#391), for the same reason: the agents image bakes the binary in, and the
+# download is the fallback for a runner without the image.
+#   1. $BOUCLE_MERMAID_BIN    — explicit override (a path or a command name)
+#   2. merman-cli on PATH      — baked into docker/Dockerfile.agents
+#   3. $BOUCLE_MERMAID_CACHE  — <cache>/merman-cli-<release>, downloaded by
+#                               a previous run on this runner
+#   4. download the pinned release into the cache — needs network; set
+#      BOUCLE_MERMAID_INSTALL=false to forbid it
+# The cache is keyed by the release, so a pin bump never reuses the binary of
+# the previous one on a runner that keeps its scratch directory.
+#
+# Fence extraction follows CommonMark, not a regular expression. A ```mermaid
+# block nested inside a plain code block is text the reader sees, not a
+# diagram the forge renders, and a closing fence shorter than its opener does
+# not close it.
+#
+# Untrusted input: a spec comment is written by an agent under the influence
+# of an issue body, so every parse runs under merman's `constrained` resource
+# profile. That profile is safe on `parse` and unsafe on `merman-cli batch`:
+# batch lays out and renders, and its layout budget then rejects valid
+# diagrams (SKILL.md's state machine exceeds `max_layout_work_units`). Never
+# switch this gate to batch.
 set -eu
 
-MERMAID_VERSION="${BOUCLE_MERMAID_VERSION:-12.0.0}"
-JSDOM_VERSION="${BOUCLE_JSDOM_VERSION:-30.0.1}"
-CACHE="${BOUCLE_MERMAID_CACHE:-/tmp/boucle-mermaid}"
+# Pin. Keep MERMAN_VERSION and MERMAN_SHA256 in sync with the ARGs of the
+# same name in docker/Dockerfile.agents: test/runner-toolchain.bats fails on
+# drift. The sha256 is the one published next to the release asset; a download
+# that does not match it is discarded, so a tampered or truncated archive
+# never runs.
+MERMAN_VERSION="0.14.0"
+MERMAN_SHA256="5f53c75e1db9dbccaf7ea539dd635ec4617119b2bf193c26b4b8b9c565d8991a"
+MERMAN_ASSET="merman-cli-x86_64-unknown-linux-gnu.tar.xz"
 
-REPO_ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
-RUNNER="$REPO_ROOT/lib/mermaid-parse.mjs"
+# Optional inputs and their defaults.
+BOUCLE_MERMAID_BIN="${BOUCLE_MERMAID_BIN:-}" # unset: resolved by the ladder
+CACHE="${BOUCLE_MERMAID_CACHE:-/tmp/boucle-mermaid}"
+CACHED_BIN="${CACHE}/merman-cli-${MERMAN_VERSION}"
+INSTALL="${BOUCLE_MERMAID_INSTALL:-true}"
+COMPAT="${BOUCLE_MERMAID_COMPAT:-mermaid-12}" # the forge renders Mermaid 12.x
+TIMEOUT_MS="${BOUCLE_MERMAID_TIMEOUT_MS:-20000}"
+PROFILE="constrained"
+
+# POSIX sh only (dash runs this file): no arrays, no `local`. Scratch names
+# carry a leading underscore to keep them out of the caller's way.
+
+# merman_download — fetch the pinned release into the cache. Returns 0 and
+# leaves an executable at $CACHE/merman-cli, or returns 1.
+merman_download() {
+  _m_url="https://github.com/Latias94/merman/releases/download/v${MERMAN_VERSION}/${MERMAN_ASSET}"
+  _m_tmp="${CACHE}/.dl-$$"
+
+  # Only the x86_64 asset is pinned; another architecture has no download.
+  [ "$(uname -m)" = "x86_64" ] || return 1
+  command -v curl > /dev/null 2>&1 || return 1
+  command -v tar > /dev/null 2>&1 || return 1
+  command -v xz > /dev/null 2>&1 || return 1
+  command -v sha256sum > /dev/null 2>&1 || return 1
+
+  # Extract into a dedicated empty directory: a release archive is untrusted
+  # input and must not be unpacked over anything else.
+  rm -rf "$_m_tmp"
+  mkdir -p "$_m_tmp" || return 1
+  if ! curl -fsSL --max-time 300 -o "${_m_tmp}/${MERMAN_ASSET}" "$_m_url"; then
+    rm -rf "$_m_tmp"
+    return 1
+  fi
+  _m_got="$(sha256sum "${_m_tmp}/${MERMAN_ASSET}" | awk '{print $1}')"
+  if [ "$_m_got" != "$MERMAN_SHA256" ]; then
+    rm -rf "$_m_tmp"
+    return 1
+  fi
+  if ! tar -xJf "${_m_tmp}/${MERMAN_ASSET}" -C "$_m_tmp"; then
+    rm -rf "$_m_tmp"
+    return 1
+  fi
+
+  # Match on the NAME only — a tarball's mode bits are not a contract, and a
+  # release packed without the executable bit would otherwise read as "no
+  # binary in the archive". chmod below is what makes it runnable.
+  _m_found="$(find "$_m_tmp" -type f -name merman-cli 2> /dev/null | head -1)"
+  if [ -z "$_m_found" ]; then
+    rm -rf "$_m_tmp"
+    return 1
+  fi
+  mv "$_m_found" "$CACHED_BIN" || {
+    rm -rf "$_m_tmp"
+    return 1
+  }
+  chmod +x "$CACHED_BIN"
+  rm -rf "$_m_tmp"
+  return 0
+}
+
+# merman_resolve — sets $MERMAN to the binary to invoke, or returns 1.
+merman_resolve() {
+  if [ -n "$BOUCLE_MERMAID_BIN" ]; then
+    if MERMAN="$(command -v "$BOUCLE_MERMAID_BIN" 2> /dev/null)" && [ -n "$MERMAN" ]; then
+      return 0
+    fi
+    echo "check-mermaid: BOUCLE_MERMAID_BIN does not name an executable: $BOUCLE_MERMAID_BIN — skipping the diagram syntax check" >&2
+    return 1
+  fi
+  if command -v merman-cli > /dev/null 2>&1; then
+    MERMAN="merman-cli"
+    return 0
+  fi
+  if [ -x "$CACHED_BIN" ]; then
+    # A cached binary is trusted as this script wrote it, after the archive's
+    # sha256 matched. It is not hashed again on every run: 54 MB per check
+    # costs more than the download it protects, and a runner whose scratch
+    # directory someone else can write to has already lost more than this
+    # cache. A different release's binary is never picked up (see the key).
+    MERMAN="$CACHED_BIN"
+    return 0
+  fi
+  if [ "$INSTALL" = "true" ] && mkdir -p "$CACHE" 2> /dev/null && merman_download; then
+    MERMAN="$CACHED_BIN"
+    return 0
+  fi
+  echo "check-mermaid: merman-cli unavailable (not on PATH, no cached binary, download failed or disabled) — skipping the diagram syntax check" >&2
+  return 1
+}
+
+# oneline — collapse newlines and runs of blanks to single spaces.
+oneline() {
+  tr '\n' ' ' | sed -e 's/[[:space:]][[:space:]]*/ /g' -e 's/^ //' -e 's/ $//'
+}
+
+# fail_position <body-file> — "line L, column C: " for the first error
+# `merman-cli lint` reports inside the fence, or nothing. parse reports no
+# position and lint does, but lint is not a verdict (it lets an invalid theme
+# colour through), so it is asked only after parse has rejected the fence.
+# Needs jq; without it the message simply carries no position.
+fail_position() {
+  command -v jq > /dev/null 2>&1 || return 0
+  # Under the same time limit as the parse: this is a decoration on a verdict
+  # the gate already holds, so a lint that hangs must cost the limit, never
+  # the job. Every other misbehaviour (non-JSON output, a crash, warnings
+  # with no error) simply yields no prefix.
+  # shellcheck disable=SC2086 # unquoted on purpose: empty when no timeout(1)
+  $TIMEOUT_BIN ${TIMEOUT_BIN:+$SECS} "$MERMAN" lint --format json "$1" --compat "$COMPAT" 2> /dev/null \
+    | jq -r '[.diagnostics[]? | select(.severity == "error")] | first
+           | if . == null then empty else "line \(.span.line), column \(.span.column): " end' 2> /dev/null \
+    || true
+}
+
+# Fence extraction, CommonMark style. For each ```mermaid fence it writes the
+# body to <dir>/<n>.mmd and prints "<n><TAB><line of the body's first line>".
+FENCE_AWK='
+BEGIN { bt = sprintf("%c", 96); n = 0 }
+# String operations only, no regex intervals: the awk of the agents image is
+# the mawk shipped by Debian, and the extraction must behave there as under gawk.
+function trim3(s,   k) {
+  k = 0
+  while (k < 3 && substr(s, k + 1, 1) == " ")
+    k++
+  return substr(s, k + 1)
+}
+function leading(s, c,   k) {
+  k = 0
+  while (substr(s, k + 1, 1) == c) k++
+  return k
+}
+{
+  line = $0
+  sub(/\r$/, "", line)
+  s = trim3(line)
+  if (inside) {
+    k = leading(s, fc)
+    if (k >= fl && substr(s, k + 1) ~ /^[ \t]*$/) {
+      inside = 0
+      if (isdiag) close(body)
+      next
+    }
+    if (isdiag) print line > body
+    next
+  }
+  c1 = substr(s, 1, 1)
+  if (c1 != bt && c1 != "~") next
+  len = leading(s, c1)
+  if (len < 3) next
+  info = substr(s, len + 1)
+  if (c1 == bt && index(info, bt) > 0) next
+  fc = c1
+  fl = len
+  inside = 1
+  isdiag = 0
+  sub(/^[ \t]*/, "", info)
+  if (info ~ /^mermaid([^A-Za-z0-9_]|$)/) {
+    n++
+    isdiag = 1
+    body = dir "/" n ".mmd"
+    printf "" > body
+    print n "\t" (NR + 1)
+  }
+}
+'
+
+# check_file <label> <path> <scratch-dir> — one verdict line per mermaid fence.
+check_file() {
+  _label="$1"
+  _path="$2"
+  _dir="$3"
+  mkdir -p "$_dir"
+  if ! awk -v dir="$_dir" "$FENCE_AWK" "$_path" > "$_dir/list" 2> /dev/null; then
+    echo "WARN $_label:0 — cannot read"
+    return 0
+  fi
+  while IFS="$(printf '\t')" read -r _idx _start; do
+    _body="${_dir}/${_idx}.mmd"
+    _at="${_label}:${_start}"
+    if ! grep -q '[^[:space:]]' "$_body"; then
+      echo "FAIL $_at — empty mermaid fence"
+      failed=$((failed + 1))
+      continue
+    fi
+    # A template placeholder (templates/triage.md ships `{{mermaid_body}}`)
+    # is not a diagram yet — parsing it would fail on every run for a file
+    # that is never rendered as-is.
+    if grep -q -E '[{]{2}[[:space:]]*[A-Za-z0-9_.-]+[[:space:]]*[}]{2}' "$_body"; then
+      echo "SKIP $_at — template placeholder, not a rendered diagram"
+      continue
+    fi
+    checked=$((checked + 1))
+    _rc=0
+    _msg=""
+    if [ -n "$TIMEOUT_BIN" ]; then
+      _msg="$("$TIMEOUT_BIN" "$SECS" "$MERMAN" parse "$_body" --compat "$COMPAT" \
+        --resource-profile "$PROFILE" 2>&1 > /dev/null)" || _rc=$?
+    else
+      _msg="$("$MERMAN" parse "$_body" --compat "$COMPAT" \
+        --resource-profile "$PROFILE" 2>&1 > /dev/null)" || _rc=$?
+    fi
+    case "$_rc" in
+      0)
+        echo "OK   $_at"
+        ;;
+      1)
+        failed=$((failed + 1))
+        _pos="$(fail_position "$_body")"
+        echo "FAIL $_at — ${_pos}$(printf '%s' "$_msg" | oneline | cut -c1-500)"
+        ;;
+      124)
+        # timeout(1) reports 124 when the limit expired. Any other signal
+        # death is reported by its own status below: a kill for lack of
+        # memory is not a slow parser, and must not be called one.
+        echo "WARN $_at — parser timed out after ${SECS}s"
+        ;;
+      *)
+        echo "WARN $_at — merman-cli exited $_rc: $(printf '%s' "$_msg" | oneline | cut -c1-300)"
+        ;;
+    esac
+  done < "$_dir/list"
+  return 0
+}
+
+cleanup() {
+  if [ -n "${WORK:-}" ]; then
+    rm -rf "$WORK"
+  fi
+  return 0
+}
 
 if [ "$#" -eq 0 ]; then
   echo "Usage: bin/check-mermaid <file.md|-> [file.md ...]" >&2
   exit 2
 fi
 
-if [ ! -r "$RUNNER" ]; then
-  echo "check-mermaid: runner missing: $RUNNER" >&2
-  exit 3
-fi
-
-if ! command -v node > /dev/null 2>&1; then
-  echo "check-mermaid: node not found — skipping the diagram syntax check" >&2
-  exit 3
-fi
-
-# has_modules <dir> — true when <dir> holds BOTH packages the runner imports.
-has_modules() {
-  [ -n "${1:-}" ] && [ -d "$1/mermaid" ] && [ -d "$1/jsdom" ]
-}
-
-MODULES=""
-if has_modules "${BOUCLE_MERMAID_NODE_PATH:-}"; then
-  MODULES="$BOUCLE_MERMAID_NODE_PATH"
-elif GLOBAL_ROOT=$(npm root -g 2> /dev/null) && has_modules "$GLOBAL_ROOT"; then
-  MODULES="$GLOBAL_ROOT"
-elif has_modules "$PWD/node_modules"; then
-  MODULES="$PWD/node_modules"
-elif has_modules "$CACHE/node_modules"; then
-  MODULES="$CACHE/node_modules"
-elif [ "${BOUCLE_MERMAID_INSTALL:-true}" = "true" ] && command -v npm > /dev/null 2>&1; then
-  mkdir -p "$CACHE"
-  if npm install --prefix "$CACHE" --no-audit --no-fund --loglevel=error \
-    "mermaid@$MERMAID_VERSION" "jsdom@$JSDOM_VERSION" > /dev/null 2>&1 \
-    && has_modules "$CACHE/node_modules"; then
-    MODULES="$CACHE/node_modules"
-  fi
-fi
-
-if [ -z "$MODULES" ]; then
-  echo "check-mermaid: mermaid/jsdom unavailable (no global install, no cache, npm install failed) — skipping the diagram syntax check" >&2
-  exit 3
-fi
-
-# ESM bare-specifier resolution walks up from the SCRIPT's directory and
-# ignores NODE_PATH entirely, so the runner has to live next to the modules.
-# Copy it into a scratch dir whose node_modules points at whatever we
-# resolved above; the caller's cwd is untouched, so relative file arguments
-# still resolve the way the caller wrote them.
-WORK="$CACHE/run"
-mkdir -p "$WORK"
-if [ "$MODULES" != "$WORK/node_modules" ]; then
-  rm -rf "$WORK/node_modules"
-  ln -sfn "$MODULES" "$WORK/node_modules"
-fi
-cp "$RUNNER" "$WORK/mermaid-parse.mjs"
-
-set +e
-node "$WORK/mermaid-parse.mjs" "$@"
-STATUS=$?
-set -e
-
-# Anything other than the runner's documented verdicts (0/1/2) is a crashed
-# parser, not a broken diagram — report it as unavailable so callers pass.
-case "$STATUS" in
-  0 | 1 | 2 | 3) exit "$STATUS" ;;
-  *)
-    echo "check-mermaid: parser exited $STATUS — treating the check as unavailable" >&2
-    exit 3
-    ;;
+case "$TIMEOUT_MS" in
+  '' | *[!0-9]*) TIMEOUT_MS=20000 ;;
 esac
+SECS=$((TIMEOUT_MS / 1000))
+TIMEOUT_BIN=""
+if [ "$SECS" -gt 0 ] && command -v timeout > /dev/null 2>&1; then
+  TIMEOUT_BIN="$(command -v timeout)"
+fi
+
+merman_resolve || exit 3
+
+# The capability probe, not a version comparison (same reason as
+# bin/lib/moli.sh): every call passes --compat, so a binary that does not know
+# the flag can give no verdict. An override is probed too — an override that
+# points at the wrong binary is exactly the mistake worth catching.
+if ! "$MERMAN" parse --help 2> /dev/null | grep -q -- '--compat'; then
+  echo "check-mermaid: merman-cli at '$MERMAN' has no 'parse --compat' — needs merman-cli $MERMAN_VERSION, found '$("$MERMAN" --version 2> /dev/null || echo unknown)' — skipping the diagram syntax check" >&2
+  exit 3
+fi
+
+trap cleanup EXIT
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/boucle-check-mermaid.XXXXXX")"
+checked=0
+failed=0
+_n=0
+for _arg in "$@"; do
+  _n=$((_n + 1))
+  if [ "$_arg" = "-" ]; then
+    # stdin has no name to report; give the verdicts the label the previous
+    # implementation used.
+    if ! cat > "${WORK}/stdin.md"; then
+      echo "WARN <stdin>:0 — cannot read"
+      continue
+    fi
+    check_file "<stdin>" "${WORK}/stdin.md" "${WORK}/$_n"
+  else
+    check_file "$_arg" "$_arg" "${WORK}/$_n"
+  fi
+done
+
+echo "check-mermaid: $checked fence(s) parsed, $failed invalid" >&2
+if [ "$failed" -gt 0 ]; then
+  exit 1
+fi
+exit 0
