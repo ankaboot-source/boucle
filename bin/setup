@@ -743,6 +743,8 @@ ensure_doctor_schedule() {
     fi
     schedules=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/pipeline_schedules?per_page=100" 2> /dev/null || echo "[]")
     id=$(printf '%s' "$schedules" | jq -r --arg d "$description" '[.[] | select(.description == $d)] | .[0].id // empty' 2> /dev/null)
+    # Deliberately fatal, unlike the read failures below: the schedule must
+    # exist right after its own creation.
     if [ -z "$id" ]; then
       log_fail "doctor schedule was not found back after creation — add BOUCLE_DOCTOR_SCHEDULE=true to its variables by hand"
       return 1

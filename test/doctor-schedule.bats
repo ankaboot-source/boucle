@@ -89,7 +89,7 @@ run_ensure_doctor_schedule() {
           if [ -n "${CREATED:-}" ]; then
             printf "[{\"id\":%s,\"description\":\"boucle doctor — orphan recovery\"}]\n" "${MOCK_CREATED_ID:-77}"
           else
-            printf "%s\n" "${MOCK_SCHEDULES:-[]}"
+            printf "%s\n" "${MOCK_SCHEDULES:-[]}" | jq -c "map(del(.variables))"
           fi
           ;;
         *"/pipeline_schedules/"*"/variables") http_error 404 "Not Found" ;;
@@ -239,7 +239,7 @@ run_doctor_schedule_check() {
             return 1
           fi
           ;;
-        *"/pipeline_schedules?per_page=100") printf "%s\n" "${MOCK_SCHEDULES:-[]}" ;;
+        *"/pipeline_schedules?per_page=100") printf "%s\n" "${MOCK_SCHEDULES:-[]}" | jq -c "map(del(.variables))" ;;
         *"/pipeline_schedules/"*"/variables") http_error 404 "Not Found" ;;
         *"/pipeline_schedules/"*)
           call="$*"
