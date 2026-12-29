@@ -604,7 +604,7 @@ fi
 # act on: a strict mode under which the doctor would never run, and other
 # active schedules that also run the doctor while the mode is off.
 doctor_schedule_check() {
-  local strict schedules count i active id has marked=0 others=0
+  local strict schedules count i active id has detail marked=0 others=0
   strict=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/BOUCLE_DOCTOR_STRICT_SCHEDULE" 2> /dev/null \
     | jq -r '.value // ""' 2> /dev/null || true)
   schedules=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/pipeline_schedules?per_page=100" 2> /dev/null || echo "[]")
@@ -617,8 +617,11 @@ doctor_schedule_check() {
     active=$(printf '%s' "$schedules" | jq -r ".[$i].active // false" 2> /dev/null)
     [ "$active" = "true" ] || continue
     id=$(printf '%s' "$schedules" | jq -r ".[$i].id" 2> /dev/null)
-    has=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/pipeline_schedules/$id/variables" 2> /dev/null \
-      | jq -r '[.[] | select(.key == "BOUCLE_DOCTOR_SCHEDULE" and .value == "true")] | length' 2> /dev/null || echo 0)
+    # GitLab returns a schedule's variables only in the schedule detail: the
+    # list carries none, and GET …/pipeline_schedules/<id>/variables is a 404.
+    detail=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/pipeline_schedules/$id" 2> /dev/null || true)
+    has=$(printf '%s' "$detail" \
+      | jq -r '[.variables[]? | select(.key == "BOUCLE_DOCTOR_SCHEDULE" and .value == "true")] | length' 2> /dev/null || echo 0)
     if [ "${has:-0}" = "1" ]; then
       marked=$((marked + 1))
     else

@@ -1229,3 +1229,13 @@
   - 'DO verify the durable artifact the action itself leaves (a body marker, a label) on the forge before acting, in any state, and skip when it exists — the marker outlives a lost state write.'
   - 'DO fail CLOSED on that verification: a failed lookup creates nothing for that item and leaves the state untouched so a later pass retries, because a duplicate side effect is worse than a delayed one. Give the lookup a distinct failure status (non-zero) so "found nothing" and "could not ask" never collapse.'
   - 'DO read the state back after every write and name the likely cause (missing role or permission) in the WARN, so a cache that never persists is visible instead of silent.'
+
+129:
+  title: A test double must refuse what the real tool refuses
+  ❌:
+  - 'DO NOT let a test double of a forge or CLI tool answer a request the real tool rejects. A catch-all arm that prints an empty success, or an arm for a URL route or a flag the real API does not serve, keeps every test green while the production call fails on every real project: `bin/setup` and `bin/doctor` read the doctor-schedule marker through a route GitLab answers 404, and the `glab` double in the suite answered that very route with a variable list.'
+  - 'DO NOT derive the double''s routes from the requests the code under test makes. The request is what may be wrong; a double built from it certifies the defect instead of exposing it.'
+  ✅:
+  - 'DO make the double fail closed: for a request it does not know, exit non-zero and print the real tool''s error body and message, exactly as observed against the real service.'
+  - 'DO model each served route on a response observed against the real service, not on the code''s call, and make the mocked entities carry the fields the real response carries: a mocked schedule carries its `variables` because the real schedule detail does.'
+  - 'DO run the corrected double against the previous code before fixing it: it must fail there and pass after the fix, or it proves nothing.'

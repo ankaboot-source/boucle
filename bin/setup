@@ -732,7 +732,7 @@ ops_verify_tag_protection() {
 # on, so an existing install keeps running the doctor exactly as before.
 ensure_doctor_schedule() {
   local cron="${1:-*/10 * * * *}" description="boucle doctor — orphan recovery"
-  local schedules id has_var
+  local schedules id has_var detail
   schedules=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/pipeline_schedules?per_page=100" 2> /dev/null || echo "[]")
   id=$(printf '%s' "$schedules" | jq -r --arg d "$description" '[.[] | select(.description == $d)] | .[0].id // empty' 2> /dev/null)
   if [ -z "$id" ]; then
@@ -748,8 +748,17 @@ ensure_doctor_schedule() {
       return 1
     fi
   fi
-  has_var=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/pipeline_schedules/$id/variables" 2> /dev/null \
-    | jq -r '[.[] | select(.key == "BOUCLE_DOCTOR_SCHEDULE" and .value == "true")] | length' 2> /dev/null || echo "0")
+  # GitLab returns a schedule's variables only in the schedule detail: the
+  # list carries none, and GET …/pipeline_schedules/<id>/variables is a 404.
+  # glab prints an error body on stdout and still exits non-zero, so an
+  # unreadable detail is reported: it is not an "unmarked" answer, and guessing
+  # one would re-POST a variable the schedule already carries.
+  if ! detail=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/pipeline_schedules/$id" 2> /dev/null); then
+    log_fail "doctor schedule (ID: $id) is listed but its detail is unreadable — cannot tell whether it carries BOUCLE_DOCTOR_SCHEDULE=true"
+    return 1
+  fi
+  has_var=$(printf '%s' "$detail" \
+    | jq -r '[.variables[]? | select(.key == "BOUCLE_DOCTOR_SCHEDULE" and .value == "true")] | length' 2> /dev/null || echo "0")
   if [ "${has_var:-0}" = "1" ]; then
     log_skip "doctor schedule (ID: $id) already carries BOUCLE_DOCTOR_SCHEDULE=true"
   else
