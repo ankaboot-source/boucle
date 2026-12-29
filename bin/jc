@@ -4,11 +4,11 @@
 # Swapping to another coding agent = editing this one file.
 #
 # Role mapping (boucle role → engine-owned agent in .jcode/agents/):
-#   triage   → triage    (glm-5.3-flash, analyzes issue)
+#   triage   → triage    (glm-5.4, analyzes issue)
 #   worker   → worker    (deepseek-v4.1-flash, implements)
 #   reviewer → reviewer  (deepseek-v4.1-flash, adversarial review)
-#   e2e      → e2e       (glm-5.3-flash, visual verification)
-#   retro    → retro     (glm-5.3-flash, retrospective analysis, #139)
+#   e2e      → e2e       (glm-5.4, visual verification)
+#   retro    → retro     (glm-5.4, retrospective analysis, #139)
 #   retro-impl → retro-impl (deepseek-v4.1-flash, upstream contributor, #139)
 #
 # jcode loads AGENTS.md (charter doc, repo root) + .jcode/prompt-overlay.md
@@ -232,7 +232,7 @@ TOML
 
 # ── Parse model + temperature from agent file YAML frontmatter ────────
 # The agent files (.jcode/agents/<role>.md) have YAML frontmatter:
-#   model: ollama-cloud/glm-5.3-flash
+#   model: ollama-cloud/glm-5.4
 #   temperature: 0.3
 # jcode needs the model name without the provider prefix (jcode uses
 # --provider-profile for the provider, --model for the model name).
@@ -334,11 +334,11 @@ FALLBACK_PROVIDER="${BOUCLE_FALLBACK_PROVIDER:-}"
 FALLBACK_MODEL=""
 if [ -n "$FALLBACK_PROVIDER" ]; then
   case "$ROLE" in
-    triage) FALLBACK_MODEL="${BOUCLE_FALLBACK_MODEL_TRIAGE:-glm-5.3-flash}" ;;
+    triage) FALLBACK_MODEL="${BOUCLE_FALLBACK_MODEL_TRIAGE:-glm-5.4}" ;;
     worker) FALLBACK_MODEL="${BOUCLE_FALLBACK_MODEL_WORKER:-deepseek-v4.1-flash}" ;;
-    reviewer) FALLBACK_MODEL="${BOUCLE_FALLBACK_MODEL_REVIEWER:-glm-5.3-flash}" ;;
+    reviewer) FALLBACK_MODEL="${BOUCLE_FALLBACK_MODEL_REVIEWER:-glm-5.4}" ;;
     e2e) FALLBACK_MODEL="${BOUCLE_FALLBACK_MODEL_E2E:-deepseek-v4.1-flash}" ;;
-    retro) FALLBACK_MODEL="${BOUCLE_FALLBACK_MODEL_RETRO:-glm-5.3-flash}" ;;
+    retro) FALLBACK_MODEL="${BOUCLE_FALLBACK_MODEL_RETRO:-glm-5.4}" ;;
     retro-impl) FALLBACK_MODEL="${BOUCLE_FALLBACK_MODEL_RETRO_IMPL:-deepseek-v4.1-flash}" ;;
   esac
 fi
