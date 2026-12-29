@@ -15,8 +15,8 @@
 #                  GitHub workflow had guarded this from the start
 #                  (github.repository == 'ankaboot-source/boucle'); the
 #                  GitLab file never did.
-#   - build-site — ran `npm ci && npm run build` on every push to the
-#                  consumer's default branch even under
+#   - build-site — ran the default build (`boucle-build`) on every push to
+#                  the consumer's default branch even under
 #                  BOUCLE_DEPLOY_MODE=external, where boucle deploys nothing
 #                  and both consumers of the artifact (deploy, pages) skip.
 #

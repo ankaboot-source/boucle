@@ -519,6 +519,41 @@ load-bearing and not a tuning knob — without it a viewport change after load
 leaves computed styles stale (a 3-column grid still reports as 1 column) and
 an off-screen element is "not interactable".
 
+### Build gate (`BOUCLE_BUILD_CMD`)
+
+The worker runs `BOUCLE_BUILD_CMD` after the front-impact gate and before the
+preview/deploy steps. A non-zero exit re-triggers the worker with the log tail
+in `.boucle-state/<issue>/build-feedback.md`; at `BOUCLE_MAX_ITERATIONS` it
+escalates to `boucle:human` with a `build-fail` health row. An empty value
+skips the gate — the setting for a repo whose own CI builds. `build-site` and
+inline deploy run the same command to produce `BOUCLE_BUILD_OUTPUT`.
+
+The command is evaluated **verbatim** on the runner and MUST install what it
+needs: nothing installs dependencies for it, and the job may land on a fresh
+runner.
+
+The default, `boucle-build` (`bin/boucle-build`), installs the dependency tree
+only when the one on disk cannot be trusted:
+
+| Reuses `node_modules` when | Reinstalls when |
+| --- | --- |
+| `node_modules/.boucle-build-stamp` holds `<sha256 of package-lock.json> <Node major>` | that file is absent or records another hash or major |
+| no file under `node_modules` is newer than the stamp | anything was written into the tree after the install |
+
+A reuse still runs `npm run build`; a reinstall runs `npm ci` first and writes
+the stamp only after the install succeeded. The mtime guard is what keeps the
+gate honest — an undeclared `npm install --no-save` or a hand patch forces a
+reinstall, so the gate never builds on a tree the lockfile does not describe.
+Without a `package-lock.json` the helper is `npm ci && npm run build`, the
+previous default. On a runner that keeps its workspace between jobs (docker,
+shell) one install therefore serves every iteration; the worker job excludes
+`node_modules` from `git clean` (`GIT_CLEAN_FLAGS: -ffdx -e node_modules`) and
+deliberately does NOT declare it as a cache path — no archive traffic, and a
+runner that discards its workspace installs every time, as before.
+
+A custom command is unaffected: set `BOUCLE_BUILD_CMD` to any self-sufficient
+command (`make build`, `pytest -m unit`, ...).
+
 ### Deterministic gate (`BOUCLE_GATE_COMMAND`)
 
 `BOUCLE_REVIEW_COMMAND` produces evidence that the reviewer agent still
@@ -1312,7 +1347,7 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_MOLI_CACHE` | `/tmp/boucle-moli` | Where a downloaded binary is cached for the rest of the job. |
 | `BOUCLE_MOLI_DOWNLOAD` | `true` | `false` forbids the download fallback; the lane reports "moli unavailable" instead of reaching the network. |
 | `BOUCLE_NAV_PORT_BASE` | `9400` | Base port for `moli serve` in `bin/nav-assert`. The port is derived from the PID and retried on collision. |
-| `BOUCLE_BUILD_CMD` | `npm ci && npm run build` | Build command. |
+| `BOUCLE_BUILD_CMD` | `boucle-build` | Build command, evaluated verbatim by the worker build gate and by `build-site` — it MUST install its own dependencies. The default helper runs `npm ci` only when `node_modules` no longer matches the lockfile hash and Node major, then always runs `npm run build`. Empty = no build gate. See §Build gate. |
 | `BOUCLE_BUILD_OUTPUT` | `public` | Build output directory. |
 | `BOUCLE_BUILD_FEEDBACK` | *(empty)* | Build error tail from the previous failed `BOUCLE_BUILD_CMD` run, injected into the next worker iteration's prompt. Auto-managed — do not set manually. |
 | *(no variable)* | *untagged* | GitLab runner routing. Jobs run untagged on shared runners by default. Pinning to a dedicated runner is a `default: tags:` block in the **root shim**, written by `bin/setup --runner-tag <tag>` — not a CI variable, because GitLab expands `tags: [$VAR]` with an empty `VAR` into `tags: [""]`, which matches no runner and strands the job. See README "Advanced — dedicated runners". |
