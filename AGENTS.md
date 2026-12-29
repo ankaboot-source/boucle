@@ -482,6 +482,16 @@ are the contract; `bin/check-shell` enforces the static half, and `make lint`
   (`configure_git_push`) and fail loudly if one survives or if the token's
   scopes cannot write the paths being pushed (`assert_push_credential` in
   `bin/update`). NEVER swallow a push failure.
+- **A forge list helper answers a JSON array or says why.** `glab api`
+  prints the response body on stdout even when it exits non-zero, so
+  `cmd || echo "[]"` appends `[]` AFTER an error body — GitLab's throttle
+  page is plain text — and the stream is no longer JSON. Capture the output,
+  check it is an array, answer `[]` otherwise with `[boucle] skip: <reason>`
+  on stderr, and return success: an empty list is an answer, the skip line
+  is the warning. A caller under `set -euo pipefail` MUST read a list through
+  a guarded helper (`_gl_json_list` in `bin/forge/gitlab.sh`,
+  `doctor_issue_ids` in `lib/boucle-ci/doctor.sh`) and NEVER pipe the raw
+  forge call into `jq` itself: jq's exit status then becomes the doctor's.
 - **Suppress only with a reason.** A repo-wide exception belongs in
   `.shellcheckrc` with a comment; a per-line exception is
   `# shellcheck disable=SCxxxx # why`. NEVER add a bare disable.
