@@ -2406,7 +2406,9 @@ the path is fail-open, a failed metrics write would otherwise leave only a
 stderr `WARN` in the log of an ephemeral runner. Every terminal transition
 therefore appends a structured outcome event to `health.jsonl` —
 `{"event":"metrics_publish","iid":…,"ok":true|false,"reason":"published" |
-"disabled" | "no_health_data" | "git_append_failed"}` — syncs the raw log to
+"disabled" | "no_health_data" | "git_append_failed"}`, with the class of the
+push failure as `"push_error"` when the append was the step that failed —
+syncs the raw log to
 the metrics branch, and, on GitHub Actions, emits a `::warning::` annotation
 attached to the run summary. The last outcome is also mirrored to the
 `BOUCLE_METRICS_LAST_PUBLISH` CI variable, which — unlike the metrics branch —
@@ -2464,6 +2466,20 @@ so on a CI runner — where the token lives in the working repo's
 `http.<host>.extraheader` — a scratch clone's push is unauthenticated and
 fails. It failed silently for one full loop before the sync was made to
 report it.
+
+**A rejected push names its failure.** The append classifies the stderr of
+the last `git push` (`boucle_metrics_push_class` in `lib/boucle.sh`) into
+`credential_rejected`, `push_rejected_non_fast_forward`,
+`push_declined_by_hook`, `remote_unreachable` or `push_rejected`, prints the
+class with git's first words in the `WARN` line (any `user:token@` URL
+redacted), and carries it in the publish event as `"push_error"` next to
+`"reason":"git_append_failed"`. A refused credential and a lost push race no
+longer read the same "not writable". On a GitLab shared runner the checkout
+authenticates with the CI job token, and GitLab refuses a job-token push
+unless the project allows it (the project setting
+`ci_push_repository_for_job_token_allowed`, off by default): a
+`credential_rejected` heartbeat on such a runner points there, or to a
+runner that authenticates with the bot token.
 
 The summary row itself now also carries `prompt_chars_max` (the largest
 assembled prompt seen on the issue — the input to any future context
