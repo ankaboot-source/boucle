@@ -62,7 +62,7 @@ shaped the design.
   is the per-run report issue (label `boucle:retro`). See [LOOP.md](LOOP.md)
   §Auto-improvement (`BOUCLE_RETRO_*` variables).
 - **New-member onboarding** — opt-in (`BOUCLE_ONBOARD_ENABLED=true`; default off): the doctor pass lists the project members, and each human member added at Developer level or above receives one unlabelled welcome issue assigned to them — the forge then sends its own assignment email. The issue carries the engine tutorial (or the consumer's root `ONBOARDING.md`) plus a link to and an excerpt of the project documentation. The tutorial is available in English and French (`BOUCLE_ONBOARD_LANG`). See [LOOP.md](LOOP.md) §"New-member onboarding" (`BOUCLE_ONBOARD_*` variables).
-- **Deterministic gate** — opt-in (`BOUCLE_GATE_COMMAND`): a consumer-supplied command run at the MR head before the reviewer agent, whose exit code is the verdict. A block consumes an iteration and returns the issue to the worker with the output; at `BOUCLE_MAX_ITERATIONS` it escalates with a `gate-failure` / `gate-timeout` diagnostic. Empty = reviewer behaviour unchanged. Behind a passed gate the reviewer grades only what the gate cannot check (spec conformance as amended by human comments, must-haves, non-goals, doc conformance, readability) and never re-verifies what the gate covered; when a diff-size limit is configured, the measured size rides the same prompt as a second fact. See [LOOP.md](LOOP.md) §Deterministic gate (`BOUCLE_GATE_COMMAND`).
+- **Deterministic gate** — opt-in (`BOUCLE_GATE_COMMAND`): a consumer-supplied command run at the MR head before the reviewer agent, whose exit code is the verdict. A block consumes an iteration and returns the issue to the worker with the output; at `BOUCLE_MAX_ITERATIONS` it escalates with a `gate-failure` / `gate-timeout` diagnostic. Empty = reviewer behaviour unchanged. Behind a passed gate the reviewer grades only what the gate cannot check (spec conformance as amended by human comments, must-haves, non-goals, doc conformance, readability) and never re-verifies what the gate covered; when a diff-size limit is configured, the measured size rides the same prompt as a second fact. It is also where a consumer's **security stage** lives — boucle ships no scanner and names none; a scanner is a gate command (recipes and the advisory trap: [LOOP.md](LOOP.md) §Recipes: what to put in the gate). See [LOOP.md](LOOP.md) §Deterministic gate (`BOUCLE_GATE_COMMAND`).
 - **Mechanical diff-size limit** — opt-in (`BOUCLE_MAX_DIFF_LINES`, default
   `0` = disabled): the worker stage counts changed lines (additions +
   deletions, merge-base view, lockfiles/generated excluded via
@@ -164,6 +164,12 @@ Contributions to boucle must align with this line.
   two jobs that hold an SSH identity (`ops-observe`, `ops-apply`) are
   agent-free, run on a dedicated runner, and never invoke `bin/jc`; every
   agent job launches under the environment allowlist (#191, #202).
+- **Network confinement is the runner's job, not boucle's**: boucle controls
+  the agent's environment, its transcript and its credentials, and does NOT
+  confine its egress — shipping a sandbox would mean shipping a runtime to
+  maintain, which contradicts "no server, no computer to keep running". A
+  consumer who needs a confined agent runs a confined runner. See
+  [LOOP.md](LOOP.md) §Agent job network posture.
 - **Post-early**: agents must post FIRST, refine AFTER. Step waste is bug
   #1. An incomplete draft posted is ALWAYS better than a refinement never
   posted.
