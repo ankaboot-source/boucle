@@ -604,7 +604,7 @@ fi
 # act on: a strict mode under which the doctor would never run, and other
 # active schedules that also run the doctor while the mode is off.
 doctor_schedule_check() {
-  local strict schedules count i active id has detail marked=0 others=0
+  local strict schedules count i active id has detail marked=0 others=0 unreadable=0
   strict=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/variables/BOUCLE_DOCTOR_STRICT_SCHEDULE" 2> /dev/null \
     | jq -r '.value // ""' 2> /dev/null || true)
   schedules=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/pipeline_schedules?per_page=100" 2> /dev/null || echo "[]")
@@ -617,20 +617,37 @@ doctor_schedule_check() {
     active=$(printf '%s' "$schedules" | jq -r ".[$i].active // false" 2> /dev/null)
     [ "$active" = "true" ] || continue
     id=$(printf '%s' "$schedules" | jq -r ".[$i].id" 2> /dev/null)
-    # GitLab returns a schedule's variables only in the schedule detail: the
-    # list carries none, and GET …/pipeline_schedules/<id>/variables is a 404.
-    detail=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/pipeline_schedules/$id" 2> /dev/null || true)
-    has=$(printf '%s' "$detail" \
-      | jq -r '[.variables[]? | select(.key == "BOUCLE_DOCTOR_SCHEDULE" and .value == "true")] | length' 2> /dev/null || echo 0)
-    if [ "${has:-0}" = "1" ]; then
-      marked=$((marked + 1))
-    else
-      others=$((others + 1))
-    fi
+    # GitLab returns a schedule's variables in the schedule detail only, and
+    # only to a Maintainer, an Owner or the schedule owner: any other account
+    # gets the detail without a `variables` field. A schedule whose variables
+    # cannot be read is neither marked nor "another schedule": it is counted
+    # apart, so no verdict is built on an answer the doctor never got.
+    detail=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/pipeline_schedules/$id" 2> /dev/null) || detail=""
+    has=$(printf '%s' "$detail" | jq -r '
+      if type == "object" and (.variables | type) == "array" then
+        [.variables[] | select(.key == "BOUCLE_DOCTOR_SCHEDULE" and .value == "true")]
+        | length | if . > 0 then 1 else 0 end
+      else -1 end' 2> /dev/null) || has=-1
+    case "${has:-unset}" in
+      1 | 0 | -1) ;;
+      *) has=-1 ;;
+    esac
+    case "$has" in
+      1) marked=$((marked + 1)) ;;
+      0) others=$((others + 1)) ;;
+      *) unreadable=$((unreadable + 1)) ;;
+    esac
   done
   [ "$marked" -gt 0 ] && pass "doctor schedule marked with BOUCLE_DOCTOR_SCHEDULE=true (the doctor's own schedule)"
+  if [ "$unreadable" -gt 0 ]; then
+    warn "$unreadable active schedule(s): variables unreadable with this token (GitLab shows them to a Maintainer, an Owner or the schedule owner only) — the doctor's own schedule cannot be confirmed"
+  fi
   if [ "$strict" = "true" ] && [ "$marked" -eq 0 ]; then
-    fail "doctor never runs: BOUCLE_DOCTOR_STRICT_SCHEDULE=true but no active schedule carries BOUCLE_DOCTOR_SCHEDULE — run bin/setup, or unset the strict variable"
+    if [ "$unreadable" -gt 0 ]; then
+      warn "BOUCLE_DOCTOR_STRICT_SCHEDULE=true and no schedule could be confirmed as the doctor's own — check BOUCLE_DOCTOR_SCHEDULE=true on the doctor's schedule by hand"
+    else
+      fail "doctor never runs: BOUCLE_DOCTOR_STRICT_SCHEDULE=true but no active schedule carries BOUCLE_DOCTOR_SCHEDULE — run bin/setup, or unset the strict variable"
+    fi
   elif [ "$strict" != "true" ] && [ "$others" -gt 0 ]; then
     if [ "$marked" -gt 0 ]; then
       warn "$others other active schedule(s) also run the doctor job — set BOUCLE_DOCTOR_STRICT_SCHEDULE=true to reserve the doctor to its own schedule"

@@ -748,22 +748,32 @@ ensure_doctor_schedule() {
       return 1
     fi
   fi
-  # GitLab returns a schedule's variables only in the schedule detail: the
-  # list carries none, and GET …/pipeline_schedules/<id>/variables is a 404.
-  # glab prints an error body on stdout and still exits non-zero, so an
-  # unreadable detail is reported: it is not an "unmarked" answer, and guessing
-  # one would re-POST a variable the schedule already carries.
-  if ! detail=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/pipeline_schedules/$id" 2> /dev/null); then
-    log_fail "doctor schedule (ID: $id) is listed but its detail is unreadable — cannot tell whether it carries BOUCLE_DOCTOR_SCHEDULE=true"
-    return 1
-  fi
-  has_var=$(printf '%s' "$detail" \
-    | jq -r '[.variables[]? | select(.key == "BOUCLE_DOCTOR_SCHEDULE" and .value == "true")] | length' 2> /dev/null || echo "0")
-  if [ "${has_var:-0}" = "1" ]; then
+  # GitLab returns a schedule's variables in the schedule detail only: the
+  # list carries none and GET …/pipeline_schedules/<id>/variables is a 404.
+  # It shows them to a Maintainer, an Owner or the schedule owner only — any
+  # other account gets the detail without a `variables` field. glab prints an
+  # error body on stdout and still exits non-zero. Three answers are told
+  # apart: marked, unmarked, and "cannot tell" (unreadable detail, no
+  # variables field, empty answer). "Cannot tell" is reported as a failed
+  # step and the installer goes on; it is never read as unmarked, which would
+  # re-POST a variable the schedule already carries.
+  detail=$(glab api --hostname "$HOST" "/projects/$PROJECT_ID/pipeline_schedules/$id" 2> /dev/null) || detail=""
+  has_var=$(printf '%s' "$detail" | jq -r '
+    if type == "object" and (.variables | type) == "array" then
+      [.variables[] | select(.key == "BOUCLE_DOCTOR_SCHEDULE" and .value == "true")]
+      | length | if . > 0 then 1 else 0 end
+    else -1 end' 2> /dev/null) || has_var=-1
+  case "${has_var:-unset}" in
+    1 | 0 | -1) ;;
+    *) has_var=-1 ;;
+  esac
+  if [ "$has_var" = "1" ]; then
     log_skip "doctor schedule (ID: $id) already carries BOUCLE_DOCTOR_SCHEDULE=true"
-  else
+  elif [ "$has_var" = "0" ]; then
     run "glab api --hostname $HOST -X POST /projects/$PROJECT_ID/pipeline_schedules/$id/variables -f key=BOUCLE_DOCTOR_SCHEDULE -f value=true"
     log_pass "doctor schedule (ID: $id) marked with BOUCLE_DOCTOR_SCHEDULE=true — set BOUCLE_DOCTOR_STRICT_SCHEDULE=true to stop the doctor running in your other schedules"
+  else
+    log_fail "doctor schedule (ID: $id): cannot tell whether it carries BOUCLE_DOCTOR_SCHEDULE=true — its variables are unreadable or hidden (GitLab shows them to a Maintainer, an Owner or the schedule owner only); check the variable by hand"
   fi
 }
 
