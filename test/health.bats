@@ -9,7 +9,8 @@ setup() {
 # Extract the three health helpers + cost_summary (used by the diagnostic)
 # from lib/boucle.sh into a standalone file.
 health_funcs() {
-  awk '/^boucle_health_record\(\) \{/,/^}/' lib/boucle.sh > "$1"
+  awk '/^boucle_json_array\(\) \{/,/^}/' lib/boucle.sh > "$1"
+  awk '/^boucle_health_record\(\) \{/,/^}/' lib/boucle.sh >> "$1"
   awk '/^boucle_health_outcome\(\) \{/,/^}/' lib/boucle.sh >> "$1"
   awk '/^boucle_escalation_diagnostic\(\) \{/,/^}/' lib/boucle.sh >> "$1"
   awk '/^boucle_cost_summary\(\) \{/,/^}/' lib/boucle.sh >> "$1"
@@ -38,6 +39,29 @@ health_funcs() {
   assert_success
   run jq -r 'select(has("outcome")) | .role + ":" + .outcome + ":" + .detail' "$T/.boucle-state/7/health.jsonl"
   assert_output "reviewer:FAIL:criteria 2 of 5"
+  rm -rf "$TMPF" "$T"
+}
+
+@test "health: outcome: a declared reviewer row carries the violated ids" {
+  TMPF=$(mktemp)
+  T=$(mktemp -d)
+  mkdir -p "$T/.boucle-state/7"
+  health_funcs "$TMPF"
+  run bash -c "BOUCLE_WORKSPACE='$T'; source '$TMPF'
+    boucle_metrics_sync_health() { :; }
+    boucle_health_outcome 7 reviewer FAIL 'iteration 1' 'e12,l3' true
+    boucle_health_outcome 7 reviewer FAIL 'iteration 2' '' true
+    boucle_health_outcome 7 reviewer FAIL 'iteration 3'
+    boucle_health_outcome 7 reviewer FAIL 'iteration 4' '' false
+    boucle_health_outcome 7 reviewer FAIL 'iteration 5' '' bogus"
+  assert_success
+  run jq -c '[.violated, .violations_declared]' "$T/.boucle-state/7/health.jsonl"
+  assert_success
+  assert_line --index 0 '[["e12","l3"],true]'
+  assert_line --index 1 '[[],true]'
+  assert_line --index 2 '[null,null]'
+  assert_line --index 3 '[[],false]'
+  assert_line --index 4 '[[],false]'
   rm -rf "$TMPF" "$T"
 }
 

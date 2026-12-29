@@ -8,8 +8,8 @@
 #   1. A job with NO `tags:` field is eligible for ANY runner, including a
 #      TAGGED SHELL EXECUTOR. A shell executor ignores `image:` entirely, so
 #      the agents image is simply not there — and the before_script installs
-#      glab/jcode/node but never moli, mermaid/jsdom or python3. `triage` is
-#      the worst case: it calls bin/render-preview AND bin/check-mermaid, and
+#      glab/jcode/node but never moli, merman-cli or python3. `triage` is the
+#      worst case: it calls bin/render-preview AND bin/check-mermaid, and
 #      check-mermaid's "parser unavailable" exit (3) is treated as a PASS, so
 #      the diagram gate silently stops gating.
 #      LESSONS.yml #74 is the same failure, fixed on `worker` only at the time.
@@ -89,15 +89,23 @@ PY
   assert_equal "$docker_pin" "$gitlab_pin"
 }
 
-@test "mermaid + jsdom: Dockerfile pins match bin/check-mermaid defaults" {
-  local docker_mermaid docker_jsdom script_mermaid script_jsdom
-  docker_mermaid="$(arg_of MERMAID_VERSION)"
-  docker_jsdom="$(arg_of JSDOM_VERSION)"
-  script_mermaid="$(sed -n 's/^MERMAID_VERSION="${BOUCLE_MERMAID_VERSION:-\([^}]*\)}".*/\1/p' bin/check-mermaid)"
-  script_jsdom="$(sed -n 's/^JSDOM_VERSION="${BOUCLE_JSDOM_VERSION:-\([^}]*\)}".*/\1/p' bin/check-mermaid)"
+@test "merman-cli: Dockerfile pins match bin/check-mermaid" {
+  # Two pins, not one: the release version selects the asset to download and
+  # the sha256 is what makes a tampered or corrupted archive fail instead of
+  # running. The same pair lives in the Dockerfile (baked binary) and in
+  # bin/check-mermaid (download fallback for a runner without the image).
+  local docker_version docker_sha script_version script_sha
+  docker_version="$(arg_of MERMAN_VERSION)"
+  docker_sha="$(arg_of MERMAN_SHA256)"
+  script_version="$(sed -n 's/^MERMAN_VERSION="\([^"]*\)"$/\1/p' bin/check-mermaid)"
+  script_sha="$(sed -n 's/^MERMAN_SHA256="\([^"]*\)"$/\1/p' bin/check-mermaid)"
 
-  assert_equal "$docker_mermaid" "$script_mermaid"
-  assert_equal "$docker_jsdom" "$script_jsdom"
+  [ -n "$docker_version" ] || fail "no ARG MERMAN_VERSION in $DOCKERFILE"
+  [ -n "$docker_sha" ] || fail "no ARG MERMAN_SHA256 in $DOCKERFILE"
+  [ -n "$script_version" ] || fail "no MERMAN_VERSION in bin/check-mermaid"
+  [ -n "$script_sha" ] || fail "no MERMAN_SHA256 in bin/check-mermaid"
+  assert_equal "$docker_version" "$script_version"
+  assert_equal "$docker_sha" "$script_sha"
 }
 
 @test "moli: Dockerfile pin matches bin/lib/moli.sh default" {
@@ -162,12 +170,10 @@ PY
   # A shell executor prints a clean Environment block and then dies hundreds
   # of lines later on a binary the probe never looked for. Each of these must
   # be probed by name.
-  for tool in moli python3 make; do
+  for tool in moli python3 make merman-cli; do
     run grep -q "_probe ${tool} " .gitlab-ci.yml
     assert_success "before_script does not probe '$tool'"
   done
-  run grep -q 'mermaid+jsdom' .gitlab-ci.yml
-  assert_success "before_script does not probe the mermaid/jsdom pair"
 }
 
 # ── 4. build-site runs the consumer's build, so it needs the toolchain ─
@@ -217,6 +223,9 @@ PY
   assert_success
   run grep -q 'gh --version' "$DOCKERFILE"
   assert_success
-  run grep -q 'moli glab gh jcode' "$DOCKERFILE"
+  # The asserted toolchain ends with merman-cli: the diagram gate's binary
+  # (#402) is held to the same build-time check as every other tool a job
+  # expects from the image.
+  run grep -q 'moli glab gh jcode merman-cli' "$DOCKERFILE"
   assert_success
 }

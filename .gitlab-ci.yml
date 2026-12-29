@@ -326,12 +326,12 @@ variables:
 
 # ── Default: the pre-baked agents image (docker/Dockerfile.agents) ───────────
 # The shared runner is a docker executor. The image is node:22-slim plus the
-# toolchain every agent job needs (glab, jcode, moli, mermaid/jsdom, python3,
+# toolchain every agent job needs (glab, jcode, moli, merman-cli, python3,
 # make/g++, codebase-memory-mcp); the before_script below reinstalls only what
 # a SHELL executor would be missing, since a shell executor ignores `image:`
 # entirely.
 default:
-  # Pre-baked agent toolchain (glab, jcode, moli, mermaid/jsdom, python3,
+  # Pre-baked agent toolchain (glab, jcode, moli, merman-cli, python3,
   # make/g++, jq, git, codebase-memory-mcp) so docker runners skip the ~60s of
   # downloads in the before_script below. That
   # before_script probes `command -v` before installing anything, so it is a
@@ -722,14 +722,12 @@ default:
       _probe git            "every forge operation"
       _probe jq             "every state read"
       _probe gh             "the retro's upstream posts (fail-open, GitLab jobs stay native)"
-      # mermaid + jsdom are npm globals, not binaries — bin/check-mermaid
-      # exits 3 (treated as PASS) when they are absent, so a missing pair
-      # silently disables the diagram gate rather than failing it.
-      if [ -d "$(npm root -g 2>/dev/null)/mermaid" ] && [ -d "$(npm root -g 2>/dev/null)/jsdom" ]; then
-        echo "mermaid+jsdom: ok"
-      else
-        echo "mermaid+jsdom: MISSING — bin/check-mermaid degrades to a no-op gate"
-      fi
+      # merman-cli is a binary, so the probe can name it directly. Missing, the
+      # diagram gate is not dead: bin/check-mermaid downloads the pinned
+      # release (exit 3, treated as PASS, only when that fails too) — but a
+      # job that downloads 17 MB on every run is a job that stopped using the
+      # image.
+      _probe merman-cli     "bin/check-mermaid (diagram syntax gate)"
       unset -f _probe
       echo "==================="
 
@@ -1000,7 +998,7 @@ triage:
   # job is eligible for ANY runner, including a TAGGED SHELL EXECUTOR — and a
   # shell executor ignores `image:` entirely, so none of the agents image is
   # there. The before_script reinstalls glab/jcode/node, but NOT moli,
-  # mermaid/jsdom or python3: those exist only in the image.
+  # merman-cli or python3: those exist only in the image.
   # This job needs them (LESSONS.yml #74 — same failure, fixed on `worker`
   # only at the time).
   tags: []

@@ -31,7 +31,7 @@ shaped the design.
 > the existing mix of engine and consumer code in one repo was untenable. A
 > dedicated test consumer will be re-introduced once the engine/consumer
 > separation is stable. Until then, new classes of bugs are discovered on
-> real consumers; the 73 lessons in LESSONS.yml catalog the forward-looking operating principles.
+> real consumers; the lessons in `LESSONS.yml` catalog the forward-looking operating principles.
 > **The upstream flywheel (#54 item 8) is now real instead of pending:** the
 > doctor-triggered retro role analyses a consumer's own loops and proposes
 > anonymized findings upstream; on the engine repo itself, T2 resolves to true
@@ -72,6 +72,7 @@ shaped the design.
   [LOOP.md](LOOP.md) §Diff-size limit.
 - **Bot-PR auto-merge** — opt-in (`BOUCLE_AUTOMERGE_ENABLED=true`; default off): the doctor sweep merges dependency-bot PRs (dependabot, renovate) once their checks are green — patch/minor bumps, github-actions major bumps (encapsulated CLI tooling), security bumps at any version, and `chore(boucle):` engine-sync MRs. Fail-closed policy; code-lib majors and worker MRs stay human-gated (LESSONS #85). See [LOOP.md](LOOP.md) §Bot-PR auto-merge.
 - **Specs that remember** — before triage, `bin/related-issues` selects past issues without a model (the cited ones, then the closest closed ones) and injects a short digest of each: the validated spec's summary and the human exchange. The new spec cites and respects those decisions; the agent can look up another issue on demand. On by default (`BOUCLE_RELATED_ENABLED`), fail-open. See [LOOP.md](LOOP.md) §Related past issues.
+- **Lesson admission path and cap** — a new class of mistake goes to a code fix, then to a deterministic check recorded as an `enforced_by` entry, and only then to a prompt lesson; a file holds at most 121 injectable lessons (`bin/check-lessons`). See [LOOP.md](LOOP.md) § "Lessons — two files, one name".
 
 ## 3. Target audience
 
@@ -100,6 +101,7 @@ shaped the design.
 | Models | glm-5.4 (triage, e2e, retro), deepseek-v4.1-flash (worker, reviewer, retro-impl) — open-weight preference |
 | Knowledge graph | codebase-memory-mcp |
 | Browser | [Moli](https://github.com/lexmount/moli) — one Apache-2.0 Rust binary (V8 + Servo/Stylo + Taffy + Parley) for both preview rendering (`moli fetch`, one process per viewport) and the functional parcours (`moli serve`, WebDriver Classic over `curl` + `jq`). No Chromium, no Node on the browser path. |
+| Diagram syntax gate | [merman-cli](https://github.com/Latias94/merman) — one static Rust binary (MIT OR Apache-2.0), pinned and baked into the agents image. `bin/check-mermaid` runs one `parse` per ```mermaid fence; no Mermaid or jsdom npm tree, no Node on the gate path. |
 | Deployment | Pluggable: Cloudflare Pages (default), GitHub Pages, GitLab Pages, external (consumer's own CI) |
 | Tests | bats (shell), `bin/check-shell` (bash -n + shellcheck at info severity + trap-handler ordering + case exhaustiveness), shfmt |
 | Hooks | pre-commit |

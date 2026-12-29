@@ -852,7 +852,11 @@ doctor to its own schedule, set the project variable
 only when it carries `BOUCLE_DOCTOR_SCHEDULE=true`. The strict mode is never
 turned on by the engine — `bin/doctor` reports a strict mode with no marked
 schedule (the doctor would never run) and, while the mode is off, the other
-active schedules that also run the doctor.
+active schedules that also run the doctor. GitLab shows a schedule's
+variables to a Maintainer, an Owner or the schedule owner only: with any
+other account, `bin/setup` reports that it cannot read the mark instead of
+marking the schedule, and `bin/doctor` reports that it cannot confirm the
+doctor's own schedule instead of a verdict.
 
 **The doctor does not depend on your stage layout.** Its declaration carries
 `needs: []`, so it is a DAG root and MUST start as soon as a schedule pipeline
@@ -1294,7 +1298,7 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_METRICS_BRANCH` | `boucle/metrics` | Orphan branch holding the append-only measurement log. Shares no history with the consumer's code. |
 | `BOUCLE_METRICS_FILE` | `metrics.jsonl` | File on that branch: one JSON object per issue, plus `event=heartbeat` liveness rows with no issue data. |
 | `BOUCLE_METRICS_RAW_DIR` | `raw` | Directory on that branch holding `<issue>.jsonl` — the raw per-run health lines the summary row is computed from, pushed as they are written so they outlive the ephemeral job that produced them. ALWAYS compute a terminal summary row from the UNION of this durable log and the job-local `health.jsonl`, counting exact-duplicate lines once. A terminal job that runs without the state cache MUST NOT publish a `runs=0` row for a run this log proves happened. |
-| `BOUCLE_METRICS_SYNC` | `true` | Push each health line to the branch as it is appended. Opt-out, same falsy spellings as `BOUCLE_METRICS_ENABLED`. Turning it off costs a network round-trip per agent run and gives up the summary row for any issue whose terminal label is applied by a different job than the one that did the work — which is most of them. |
+| `BOUCLE_METRICS_SYNC` | `true` | Push each health line to the branch as it is appended. Opt-out, same falsy spellings as `BOUCLE_METRICS_ENABLED`. Turning it off costs a network round-trip per agent run and gives up the summary row for any issue whose terminal label is applied by a different job than the one that did the work — which is most of them. It also leaves a summary-only window: the retro digest then reads no per-issue file and flags the window `metrics_digest=degraded` (a warning, not a blackout). |
 | `BOUCLE_PROFILE` | *(empty)* | Install profile: `site` (a static site boucle builds and deploys), `infra` (a non-site repo: external deploy, diff review, command-mode e2e, neutral build — see [Non-site consumer (infra)](#non-site-consumer-infra)), or `auto` (defer the decision to the first triaged issue, #186 — see [First-issue profile determination](#first-issue-profile-determination-186)). Set by `bin/setup --profile ...` (written into the root shim as an explicit variable); an empty value is treated as `auto`. An explicit `site`/`infra` permanently suppresses the first-issue determination. |
 | `BOUCLE_DEPLOY_MODE` | `self` | Deploy mode: `self` (boucle runs `BOUCLE_DEPLOY_CMD`) or `external` (consumer's own CI/CD deploys). A repo that publishes nothing MUST use `external` — see [Non-static-site consumers](#non-static-site-consumers). |
 | `BOUCLE_DEPLOY_INLINE` | `false` | **GitLab only.** `true` builds inside the `deploy` job and excludes `build-site`, removing the `$BOUCLE_BUILD_OUTPUT` artifact upload/download (the slow part on slow runners). Ignored with `BOUCLE_DEPLOY_PROVIDER=gitlab-pages` — the `pages` job needs `build-site`'s artifact. See [Inline deploy](#inline-deploy-gitlab-only). |
@@ -1316,6 +1320,13 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_PREVIEW_MARKER_PATH` | `__boucle_commit__.txt` | SHA marker probe path (relative to URL root). |
 | `BOUCLE_PREVIEW_PROPAGATION_WAIT` | `60` | Seconds to wait for preview CDN propagation. |
 | `BOUCLE_PREVIEW_DISABLE` | `false` | Skip the visual preview in triage entirely: `true` or `false`. |
+| `BOUCLE_DIAGRAM_SYNTAX_GATE` | `true` | Run the Mermaid parser over every `mermaid` fence in a spec comment and block spec-review on a parse error (`bin/check-mermaid`). Fail-open: the gate passes when the parser is unavailable. |
+| `BOUCLE_DIAGRAM_SYNTAX_MAX_RETRIES` | `2` | Failed diagram-syntax rounds after which the spec goes to the human as-is instead of re-triggering triage. |
+| `BOUCLE_MERMAID_BIN` | *(empty)* | Explicit `merman-cli` binary for the diagram gate (a path or a command name). Unset: `merman-cli` on PATH, then `$BOUCLE_MERMAID_CACHE`, then a download of the pinned release. |
+| `BOUCLE_MERMAID_COMPAT` | `mermaid-12` | Mermaid input semantics the parser applies. The forge renders mermaid.js 12.x; change it only when the forge's version changes. |
+| `BOUCLE_MERMAID_CACHE` | `/tmp/boucle-mermaid` | Directory holding the pinned release's `merman-cli` (as `merman-cli-<version>`), downloaded by an earlier run on this runner. Keyed by the release: a pin bump never reuses the previous binary. |
+| `BOUCLE_MERMAID_INSTALL` | `true` | Let the diagram gate download the pinned `merman-cli` release when the binary is neither overridden, on PATH nor cached. `false` forbids that network use. |
+| `BOUCLE_MERMAID_TIMEOUT_MS` | `20000` | Time limit for the parse of one fence. A parse over it is a WARN for that fence, never a FAIL. |
 | `BOUCLE_PREVIEW_VIEWPORTS` | `390x844,1440x900` | Viewports rendered for the triage mockup, comma-separated `WxH`. One screenshot per entry, labelled by device class in the triage comment. Total bytes respect `BOUCLE_IMAGE_TOTAL_MAX_BYTES`; a malformed entry is skipped, and one failing viewport never loses the others. |
 | `BOUCLE_PREVIEW_SETTLE_MS` | `1200` | Milliseconds to wait after `networkidle` before capturing a screenshot, so CSS/JS entrance animations (fade-in, slide-up) finish before the capture. Covers typical 300–800 ms entrance animations with headroom. Set `0` to disable the settle (capture immediately after network idle). |
 | `BOUCLE_PREVIEW_SWEEP_BUDGET_MS` | `10000` | Total milliseconds the pre-capture scroll sweep may take, per viewport. Moli evaluates the sweep under an internal deadline that `--timeout-ms` does NOT raise: a sweep that overruns it fails the whole viewport, so the renderer trades settle time, then step count, to stay inside this budget. |
@@ -1883,13 +1894,37 @@ its own completeness** before it renders:
   `fetched: yes`, `fetched: yes, 0 issue rows on the branch`, `fetch failed —
   <branch> unavailable (branch, credential or
   remote missing)` — plus the issue-row counts (in window / whole branch), the
-  **heartbeat count**, the per-issue row count and **two** timestamps: the
-  **last metrics row** (any row, heartbeat included) separates "the collector
-  stopped at date X" from "the collector never ran"; the **last issue row**
-  separates "the push path is alive" from "the measurement layer has produced a
-  row". A heartbeat is liveness evidence, never a measurement: it is excluded
-  from every issue-row count, from the coverage reconciliation and from the
-  per-issue list;
+  **measurement count**, the **heartbeat count**, the per-issue row count and
+  **two** timestamps: the **last metrics row** (any row, heartbeat included)
+  separates "the collector stopped at date X" from "the collector never ran";
+  the **last issue row** separates "the push path is alive" from "the
+  measurement layer has produced a row". A heartbeat is liveness evidence,
+  never a measurement: it is excluded from every issue-row count, from the
+  coverage reconciliation and from the per-issue list. A **measurement** is an
+  issue row that carries run facts — a coverage row (`coverage: no-data`) and a
+  degenerate shell row (`runs = 0`) are the gap, never a measurement, and the
+  last issue row MUST be the newest measurement;
+- the bounded per-issue fetch is **observable**: the line prints how many ids
+  the window query matched **before** the 40-issue bound, how many per-issue
+  files it read / found missing / found empty, and how many of the selected
+  issues **required** a file (the in-window measurements; a coverage/shell row
+  needs none). `fetch:` names why the fetch read zero or was partial —
+  `no-measurement`, `source-unavailable`, `empty-window`, `query-miss`,
+  `query-error`, `bound`, `raw-missing`, `raw-empty`, `raw-unusable`,
+  `partial`. `list:` names the id source; when the window query produced no id
+  the digest names the fallback it used (`raw-scan`, `raw-scan-empty`) instead
+  of compensating silently;
+- `issue rows: 0` beside a **window-internal** `last issue row` is an internal
+  **contradiction**, never a quiet window: the metrics summary backs at least
+  one measurement, yet the bounded fetch read no per-issue row. The data-source
+  line says `INCONSISTENT` (or `DEGRADED` for a partial/fallback fetch) and the
+  digest prints a machine-readable
+  `metrics_digest=degraded reason=<class> fetch=<state> fallback=<name>` line
+  on stdout. The retro stage turns it into a `::warning::` annotation and a
+  GitHub run-summary entry but stays green: the summary evidence exists and the
+  agent still analyses the window, and a deliberate `BOUCLE_METRICS_SYNC=false`
+  produces the same summary-only state. This is NOT a blackout class below; a
+  blackout remains the only digest condition that fails the stage;
 - the coverage denominator is **delivery issues only**, and a delivery is an
   issue the loop brought to a **terminal state**: it carries `boucle:done` or
   `boucle:human` when it closes. Every other close can have no collector row by
@@ -1954,7 +1989,10 @@ its own completeness** before it renders:
   for a fetch failure with no mirrored event either;
 - when the window has delivery issues, zero issue rows in it, **and** the branch
   has never carried an issue row, the digest also prints a **machine-readable**
-  `metrics_blackout=<cause>` line on stdout: `never-populated` (the branch was
+  `metrics_blackout=<cause>` line on stdout. That marker is reserved for the
+  total-evidence blackout; a degraded digest (above) prints its own
+  `metrics_digest=degraded …` line and never `metrics_blackout`. The causes are
+  `never-populated` (the branch was
   read and holds no issue row), `unreachable` (the branch could not be read at
   all), `wired-mid-window` (the hook is defined at the synced engine tip but
   landed after every terminal in this window) or `wired-failing` (a previous
@@ -2156,6 +2194,17 @@ on conflict**. The previous behaviour was first-match-wins: a consumer that
 wrote a single lesson of its own silently lost every engine lesson. In the
 engine repo both paths resolve to one file, and it is injected once.
 
+**Entry forms.** A file holds four kinds of entry:
+
+| Form | Keys | Injected into prompts | Counts toward the cap |
+| --- | --- | --- | --- |
+| Prompt lesson | `title`, `❌`, `✅` | yes | yes |
+| Enforced lesson | `title`, `enforced_by`, `reason` | no | no |
+| Pruned | `pruned: true`, `reason` | no | no |
+| Merged | `merged_into: N`, `reason` | no | no |
+
+An `enforced_by` entry points at the deterministic check that enforces the lesson (a path relative to the repository root). `bin/check-lessons` verifies that the check exists, cites `lesson #<N>`, and in the engine repository runs in `make check` or the CI check job. An injectable lesson is a prompt lesson; a file holds at most 121 of them, and `bin/check-lessons` fails above that. See [AGENTS.md](AGENTS.md) §Admission path.
+
 **The root file is no longer a symlink.** It used to be symlinked into
 `.boucle/`, which is why no agent could ever record a lesson: the write
 landed in the submodule, `git add` staged nothing but a dirty pointer, and
@@ -2174,6 +2223,7 @@ persists, in both files:
 | Project context (stack, conventions) | `AGENTS.md`, `CONTEXT.md`, `DESIGN.md` |
 | Class of mistake, universal | `.boucle/LESSONS.yml`, via an upstream MR |
 | Class of mistake, this repo only | `LESSONS.yml` at the repo root |
+| Class of mistake a command can detect | A deterministic check, recorded by an `enforced_by` entry |
 | A one-off instance | Nowhere — git history |
 
 Validate a repository file against the engine's:
@@ -2192,12 +2242,13 @@ document the consumer does not own.
 Boucle used to distil a lesson **only at escalation**, so everything it had
 ever learned came from runs that failed — a pool measured as producing
 artifacts worse than no artifact at all
-([docs/skills-audit.md](docs/skills-audit.md) §1). Two triggers now exist:
+([docs/skills-audit.md](docs/skills-audit.md) §1). Three triggers now exist:
 
 | Trigger | Who | When |
 | --- | --- | --- |
 | Escalation | Reviewer → worker | The final iteration, before `boucle:human`. Unchanged |
 | **Recovery** | Worker | **Iteration ≥ 2** — a previous attempt did not land and this one is fixing it |
+| **Declared violation** | Worker | The reviewer's `Violated lessons:` line names a lesson that was in the previous prompt — a text rule did not prevent the mistake; walk the admission path from step 2 (§ Which lessons a prompt carried) |
 
 A **first-pass success proposes nothing**: it did the obvious thing and it
 worked, and asking for a lesson there would fill the file with restatements
@@ -2207,19 +2258,32 @@ and in `state.md`'s *Tried and rejected*.
 
 A lesson proposed at iteration 2 may still be premature — that fix might fail
 too. **The MR gate carries that risk**: if the iteration fails, its code never
-merges and neither does the lesson. The reviewer validates entries against
-the four-point admission test and may require removal.
+merges and neither does the lesson. The reviewer checks the conditions, the
+step of the admission path the worker chose, and the form, and may require
+removal.
 
 ## Which lessons a prompt carried
 
 Boucle measures the **size** of its prompt with some care — `prompt_chars`,
-the 750/300/120 trim ladder, `BOUCLE_PROMPT_WARN_CHARS` — and never measured
-the **effect of its contents**. `select_lessons` is a keyword grep over a
-158k-character file, capped at 80 lines, and nothing recorded what came back.
-So no lesson could be shown to be dead weight, and none to be re-paid on
-every run.
+the 750/300/120 trim ladder, `BOUCLE_PROMPT_WARN_CHARS` — and it now measures
+the **effect of its contents**. `select_lessons <file> <body>
+[max_entries=5] [max_lines=80]` selects the lessons a prompt carries by a
+deterministic rule:
 
-Each agent run now records the lesson ids its prompt carried, on the channel
+| Step | Rule |
+| --- | --- |
+| Entries | An entry with a `pruned`, `merged_into` or `enforced_by` line is never selected. |
+| Keywords | Tokens of the issue body: lower-case runs of `[a-z0-9_]`, at least 4 characters with 4 letters, outside a fixed stop list; no cap on their number. |
+| No-signal words | With 20 injectable entries or more in the file, a keyword present in more than a fifth of them is dropped. |
+| Candidate | At least 2 distinct keywords in the entry, at least 1 of them in its title. |
+| Rank | Most keyword hits first; ties to the higher entry number. |
+| Output | Whole entries, 5 at most per file, within 80 lines (engine) or 40 lines (the repository's own); an entry that does not fit is skipped, never cut. |
+
+On a consumer issue body about a sticky header the rule selects no engine
+lesson and the run gets the critical set; on engine issues it selects five
+whole entries in 60 to 78 lines. Measured 2026-12-26.
+
+Each agent run records the lesson ids its prompt carried, on the channel
 and in the file that already join "what the run was given" to "how it went".
 
 **Prefixed ids, because the numbers collide.** `e12` is engine lesson 12,
@@ -2248,21 +2312,58 @@ and the last build is the one that shipped.
 **Where it lands.** `.boucle-state/<issue>/health.jsonl` gains `lessons` (an
 array) and `lessons_source` per run; the per-issue row on the `boucle/metrics`
 branch gains `lessons`, `lessons_n` and `runs_lessons_default` /
-`runs_lessons_withheld` / `runs_lessons_unbuilt`, and its `schema` is **2**.
-Every schema-1 key keeps its name and meaning — the addition is additive.
+`runs_lessons_withheld` / `runs_lessons_unbuilt`, and its `schema` is **4**.
+Every earlier schema's keys keep their name and meaning — the addition is additive.
 Fail-open throughout, like every other measurement here: an unwritable state
 directory is a missing row, never an exit code.
 
 **The reader is `bin/skills-stats --per-lesson`.** It prints each lesson id
 with the number of issues whose prompt carried it, and then the live engine
-lessons that **no** prompt ever carried — pruned and merged entries excluded,
-since those are absent on purpose.
+lessons that **no** prompt ever carried — pruned, merged and enforced entries
+excluded, since those are absent on purpose.
 
 **What it answers.** A lesson that never appears in any row is shipped,
 re-synced on every engine update, and selected by nothing. A lesson that
 appears in every row is not being retrieved — it is being paid for on every
 run, and belongs in the system prompt instead. Neither is visible without
 this, and both are decisions about a file that only grows.
+
+**Which lessons were violated.** The reviewer's final verdict carries a
+`Violated lessons:` line right after `VERDICT:` — the ids of the lessons in
+its prompt whose `❌` the work reproduces (`e<N>` an engine lesson, `l<N>` a
+lesson of the repository's own file), comma-separated, or `none`. CI parses
+the first line matching `^Violated lessons:`: tokens split on commas and
+spaces, a bare number recorded as an engine id, and `none` a declared run
+with no violation. The reviewer's health row gains `violated` (an array) and
+`violations_declared` (`true` when the line is present, `none` included;
+absent — or an empty verdict — is `false`, an undeclared run, never a clean
+one). The metrics row gains four keys from the reviewer rows that declared:
+`violations` (the sorted unique ids), `violations_n` (their count),
+`runs_violations_declared` (reviewer rows that declared, `none` included) and
+`runs_pass_with_violations` (reviewer rows whose outcome is `PASS` while
+naming a violation). An issue with no health data carries them as `[]`, `0`,
+`0`, `0`.
+
+`bin/skills-stats --per-lesson` adds a `VIOLATED` column to its per-lesson
+table (issues whose row lists the lesson in `violations`) and a second table,
+**Carried and violated**: one line per lesson that appears in both `lessons`
+and `violations` — id, issues carried, issues violated, and the lesson's
+title read from the file its id prefix names. A caveat above the tables says
+the violations are declared by the reviewer, not measured: N issues counted,
+M with no run that declared are unmeasured, not clean, and P verdicts passed
+while naming a violation.
+
+The retro digest carries a `## Lessons carried and violated
+(reviewer-declared)` section after "Recent lesson titles": one line per
+lesson declared violated in at least one issue, `- e12 — 3 issues — <title>`,
+most issues first, scrubbed with the rest of the digest.
+
+**What the measurement does not see.** It sees only lessons that were in the
+reviewer's prompt. It sees only violations the reviewer noticed and wrote on
+the line. It is not checked by a machine: a verdict that declares no
+violation is a declared run, not a verified clean run. A PASS that names a
+violation is recorded as it is and counted in `runs_pass_with_violations` —
+whether that count justifies a mechanical override is for the data to say.
 
 ## Cost accounting
 
@@ -2441,7 +2542,9 @@ the path is fail-open, a failed metrics write would otherwise leave only a
 stderr `WARN` in the log of an ephemeral runner. Every terminal transition
 therefore appends a structured outcome event to `health.jsonl` —
 `{"event":"metrics_publish","iid":…,"ok":true|false,"reason":"published" |
-"disabled" | "no_health_data" | "git_append_failed"}` — syncs the raw log to
+"disabled" | "no_health_data" | "git_append_failed"}`, with the class of the
+push failure as `"push_error"` when the append was the step that failed —
+syncs the raw log to
 the metrics branch, and, on GitHub Actions, emits a `::warning::` annotation
 attached to the run summary. The last outcome is also mirrored to the
 `BOUCLE_METRICS_LAST_PUBLISH` CI variable, which — unlike the metrics branch —
@@ -2500,6 +2603,20 @@ so on a CI runner — where the token lives in the working repo's
 fails. It failed silently for one full loop before the sync was made to
 report it.
 
+**A rejected push names its failure.** The append classifies the stderr of
+the last `git push` (`boucle_metrics_push_class` in `lib/boucle.sh`) into
+`credential_rejected`, `push_rejected_non_fast_forward`,
+`push_declined_by_hook`, `remote_unreachable` or `push_rejected`, prints the
+class with git's first words in the `WARN` line (any `user:token@` URL
+redacted), and carries it in the publish event as `"push_error"` next to
+`"reason":"git_append_failed"`. A refused credential and a lost push race no
+longer read the same "not writable". On a GitLab shared runner the checkout
+authenticates with the CI job token, and GitLab refuses a job-token push
+unless the project allows it (the project setting
+`ci_push_repository_for_job_token_allowed`, off by default): a
+`credential_rejected` heartbeat on such a runner points there, or to a
+runner that authenticates with the bot token.
+
 The summary row itself now also carries `prompt_chars_max` (the largest
 assembled prompt seen on the issue — the input to any future context
 ceiling), `swarm_spawns`, and the reviewer/e2e `verdicts`, which are what
@@ -2528,7 +2645,7 @@ writer records drops out instead of becoming `0`, and a sum over nothing is
 
 `coverage` summarises them per row: `complete` (no gap), `partial` (some
 fields unknown) or `no-data` (nothing measurable at all). The row's `schema`
-is **3**; every schema-1 and schema-2 key keeps its name and meaning.
+is **4**; every schema-1, schema-2 and schema-3 key keeps its name and meaning.
 
 **Emission is mandatory: no health log still publishes a row.** A terminal
 transition with no readable `health.jsonl` used to publish nothing ("no

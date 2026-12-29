@@ -1027,6 +1027,27 @@ boucle_cost_summary() {
    ' "$file" 2> /dev/null || true
 }
 
+# Comma-separated list in, JSON array of strings out (`[]` when empty). No jq
+# dependency, matching boucle_health_record: the health row must never break
+# the loop.
+boucle_json_array() {
+  local list="${1:-}" items
+  if [ -z "$list" ]; then
+    printf '[]'
+    return 0
+  fi
+  items=$(printf '%s' "$list" | tr ',' '\n' \
+    | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
+    | grep -v '^$' \
+    | sed 's/.*/"&"/' \
+    | paste -sd, - 2> /dev/null || true)
+  if [ -z "$items" ]; then
+    printf '[]'
+  else
+    printf '[%s]' "$items"
+  fi
+}
+
 # ── Loop-health measurement (#52) ─────────────────────────────────────
 # Append one JSONL line per agent run to .boucle-state/<issue>/health.jsonl.
 # Derived from what bin/jc already emits ([boucle:metrics], [boucle:prompt],
@@ -1099,12 +1120,20 @@ boucle_health_record() {
 # merger: merged/conflict). One line per stage outcome.
 boucle_health_outcome() {
   local iid="$1" role="$2" outcome="$3" detail="${4:-}"
+  local violated="${5:-}" declared="${6:-}"
   local file="${BOUCLE_WORKSPACE:-.}/.boucle-state/${iid}/health.jsonl"
   mkdir -p "$(dirname "$file")" 2> /dev/null || true
-  local ts
+  local ts extra=""
   ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  printf '{"timestamp":"%s","role":"%s","outcome":"%s","detail":"%s"}\n' \
-    "$ts" "$role" "$outcome" "$detail" \
+  if [ -n "$declared" ]; then
+    case "$declared" in
+      true) declared=true ;;
+      *) declared=false ;;
+    esac
+    extra=$(printf ',"violated":%s,"violations_declared":%s' "$(boucle_json_array "$violated")" "$declared")
+  fi
+  printf '{"timestamp":"%s","role":"%s","outcome":"%s","detail":"%s"%s}\n' \
+    "$ts" "$role" "$outcome" "$detail" "$extra" \
     >> "$file" 2> /dev/null || true
   boucle_metrics_sync_health "$iid" || true
 }
@@ -1194,6 +1223,9 @@ boucle_mr_is_approved() {
 
 BOUCLE_METRICS_BRANCH="${BOUCLE_METRICS_BRANCH:-boucle/metrics}"
 BOUCLE_METRICS_FILE="${BOUCLE_METRICS_FILE:-metrics.jsonl}"
+# The class of the last failed `git push` (see boucle_metrics_push_class), set
+# by boucle_metrics_git_append and read by the WARN lines and the health row.
+BOUCLE_METRICS_LAST_PUSH_ERROR="${BOUCLE_METRICS_LAST_PUSH_ERROR:-}"
 # Per-issue RAW health log on the same branch. health.jsonl is written into
 # .boucle-state/ inside whichever job produced it, and every boucle job runs
 # on a fresh ephemeral runner with an empty workspace. The job that applies
@@ -1449,6 +1481,8 @@ boucle_metrics_row() {
     ([.[] | select(has("iteration")) | .iteration] | map(select(type == "number"))) as $iters
     | ([.[] | select(has("skills")) | .skills[]] | unique) as $skills
     | ([.[] | select(has("lessons")) | .lessons[]] | unique) as $lessons
+    | ([.[] | select(.role == "reviewer" and .violations_declared == true)]) as $vrows
+    | ([$vrows[] | (.violated // [])[]] | unique) as $violations
     | ([.[] | select(has("arm")) | .arm] | map(select(. != null and . != "")) | last // "full") as $arm
     | ([.[] | select(has("setup_fail")) | .setup_fail] | map(select(. != null and . != ""))) as $setup
     | ([.[] | select(has("outcome"))]) as $outcomes
@@ -1480,7 +1514,11 @@ boucle_metrics_row() {
         # could NOT measure instead of leaving the reader to infer it from an
         # absent key. Additive too — schema-1 and schema-2 keys keep their
         # names and meaning.
-        schema: 3,
+        # 4 adds the violated-lesson keys: violations / violations_n /
+        # runs_violations_declared / runs_pass_with_violations — what the
+        # reviewer DECLARED the work violated, the companion of the lessons
+        # keys. Additive as well.
+        schema: 4,
         timestamp: $ts,
         project: $project,
         issue: $iid,
@@ -1513,6 +1551,17 @@ boucle_metrics_row() {
         runs_lessons_default: ([.[] | select(.lessons_source == "default")] | length),
         runs_lessons_withheld: ([.[] | select(.lessons_source == "withheld")] | length),
         runs_lessons_unbuilt: ([.[] | select(.lessons_source == "unbuilt")] | length),
+        # What the reviewer DECLARED the work violated: the union of `violated`
+        # over the reviewer rows where the Violated lessons line was written
+        # (violations_declared == true). Only declared rows count — an issue
+        # with none is unmeasured, never clean, and its empty union says
+        # nothing was declared rather than nothing was violated. A PASS that
+        # names a violation is recorded as is and counted in
+        # runs_pass_with_violations, never overridden.
+        violations: $violations,
+        violations_n: ($violations | length),
+        runs_violations_declared: ($vrows | length),
+        runs_pass_with_violations: ([$vrows[] | select(.outcome == "PASS" and ((.violated // []) | length) > 0)] | length),
         setup_failures: ($setup | length),
         setup_failure_families: ($setup | unique),
         human_spec: $spec,
@@ -1582,7 +1631,7 @@ boucle_metrics_gap_row() {
     --arg reason "$reason" \
     --argjson max_iter "$max_iter" \
     '{
-       schema: 3,
+       schema: 4,
        timestamp: $ts,
        project: $project,
        issue: $iid,
@@ -1602,6 +1651,10 @@ boucle_metrics_gap_row() {
        runs_lessons_default: 0,
        runs_lessons_withheld: 0,
        runs_lessons_unbuilt: 0,
+       violations: [],
+       violations_n: 0,
+       runs_violations_declared: 0,
+       runs_pass_with_violations: 0,
        setup_failures: null,
        setup_failure_families: [],
        human_spec: null,
@@ -1655,13 +1708,16 @@ boucle_ci_warning() {
 # either. The variable is independent of the git credential, survives the
 # ephemeral runner, and is readable by the retro digest in a later job.
 boucle_metrics_publish_event() {
-  local iid="${1:-}" ok="${2:-false}" reason="${3:-unknown}"
+  # <iid> <ok> <reason> [<push-error-class>] — the optional class of the push
+  # failure (boucle_metrics_push_class) travels in the row as push_error.
+  local iid="${1:-}" ok="${2:-false}" reason="${3:-unknown}" push_error="${4:-}" extra=""
   [ -n "$iid" ] || return 0
   local file="${BOUCLE_WORKSPACE:-.}/.boucle-state/${iid}/health.jsonl" ts line
   mkdir -p "$(dirname "$file")" 2> /dev/null || true
   ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  line=$(printf '{"timestamp":"%s","event":"metrics_publish","iid":"%s","ok":%s,"reason":"%s"}' \
-    "$ts" "$iid" "$ok" "$reason")
+  [ -n "$push_error" ] && extra=",\"push_error\":\"$push_error\""
+  line=$(printf '{"timestamp":"%s","event":"metrics_publish","iid":"%s","ok":%s,"reason":"%s"%s}' \
+    "$ts" "$iid" "$ok" "$reason" "$extra")
   printf '%s\n' "$line" >> "$file" 2> /dev/null || true
   # Guarded so a caller that has not loaded the forge backend (bin/jc, a local
   # run, a unit test) pays nothing.
@@ -1827,8 +1883,8 @@ boucle_metrics_publish() {
   else
     publish_ok=0
     echo "[boucle:metrics] WARN: could not publish metrics for issue #$iid — the row is lost, the loop is not" >&2
-    boucle_metrics_publish_event "$iid" false "git_append_failed"
-    boucle_ci_warning "boucle metrics publish failed for issue #$iid (reason: git_append_failed) — the loop continues, the measurement does not"
+    boucle_metrics_publish_event "$iid" false "git_append_failed" "${BOUCLE_METRICS_LAST_PUSH_ERROR:-}"
+    boucle_ci_warning "boucle metrics publish failed for issue #$iid (reason: git_append_failed, push error: ${BOUCLE_METRICS_LAST_PUSH_ERROR:-unknown}) — the loop continues, the measurement does not"
   fi
   rm -f "$rowfile"
   # The event is now part of the raw health log; push it so the retro digest
@@ -1898,11 +1954,39 @@ boucle_metrics_heartbeat() {
   if boucle_metrics_git_append "$BOUCLE_METRICS_FILE" "$tmp" "metrics: heartbeat ($source)"; then
     echo "[boucle:metrics] heartbeat ($source) → $BOUCLE_METRICS_BRANCH:$BOUCLE_METRICS_FILE" >&2
   else
-    echo "[boucle:metrics] WARN: heartbeat push failed — $BOUCLE_METRICS_BRANCH is not writable from this job (branch, credential or remote missing); the loop continues, the liveness signal does not" >&2
-    boucle_ci_warning "boucle metrics heartbeat failed — the metrics branch is not writable from this job (branch=$BOUCLE_METRICS_BRANCH, source=$source). The loop continues; the measurement does not."
+    echo "[boucle:metrics] WARN: heartbeat push failed — $BOUCLE_METRICS_BRANCH is not writable from this job (last push error: ${BOUCLE_METRICS_LAST_PUSH_ERROR:-unknown}; branch, credential or remote); the loop continues, the liveness signal does not" >&2
+    boucle_ci_warning "boucle metrics heartbeat failed — the metrics branch is not writable from this job (branch=$BOUCLE_METRICS_BRANCH, source=$source, push error=${BOUCLE_METRICS_LAST_PUSH_ERROR:-unknown}). The loop continues; the measurement does not."
   fi
   rm -f "$tmp"
   return 0
+}
+
+# boucle_metrics_push_class <stderr-file>
+#
+# Prints the class of a `git push` failure read from its stderr. The class
+# names what an operator can act on; git's own words stay in the log line.
+#   credential_rejected            the forge refused the identity, or its
+#                                  permission to push
+#   push_rejected_non_fast_forward a lost push race or a stale base
+#   push_declined_by_hook          a server-side rule (pre-receive, protected
+#                                  branch, GitHub GH00x)
+#   remote_unreachable             the remote could not be reached
+#   push_rejected                  anything else
+boucle_metrics_push_class() {
+  local err="${1:-}"
+  if [ -z "$err" ] || [ ! -s "$err" ]; then
+    echo push_rejected
+  elif grep -qiE 'authentication failed|access denied|returned error: 40[13]|403 forbidden|401 unauthorized|not allowed to push|permission denied|invalid credentials|bad credentials|requires authentication' "$err" 2> /dev/null; then
+    echo credential_rejected
+  elif grep -qiE 'non-fast-forward|fetch first|stale info' "$err" 2> /dev/null; then
+    echo push_rejected_non_fast_forward
+  elif grep -qiE 'pre-receive|post-receive|hook declined|remote rejected|GH00[0-9]|refusing to allow|protected branch' "$err" 2> /dev/null; then
+    echo push_declined_by_hook
+  elif grep -qiE 'could not resolve host|failed to connect|connection refused|connection reset|timed out|unable to access|git repository not found|not a git repository|no such host|network is unreachable|server certificate' "$err" 2> /dev/null; then
+    echo remote_unreachable
+  else
+    echo push_rejected
+  fi
 }
 
 # boucle_metrics_git_append <relpath> <src-file> <commit-msg>
@@ -2014,11 +2098,22 @@ boucle_metrics_git_append() {
     fi
     [ -n "$commit" ] || break
 
-    if git push -q origin "$commit:refs/heads/$branch" 2> /dev/null; then
+    local pusherr="$tmp/push.err" pclass pdetail tail=""
+    : > "$pusherr"
+    if git push -q origin "$commit:refs/heads/$branch" 2> "$pusherr"; then
       rc=0
+      BOUCLE_METRICS_LAST_PUSH_ERROR=""
       break
     fi
-    echo "[boucle:metrics] push to $branch rejected (attempt $attempt) — refetching" >&2
+    # Name the failure: without git's own words a refused job token and a lost
+    # race read the same ("not writable"), and the operator has nothing to
+    # act on (#434). The class rides on to the WARN lines and the health row.
+    pclass=$(boucle_metrics_push_class "$pusherr" 2> /dev/null) || pclass="push_rejected"
+    pdetail=$(head -n 2 "$pusherr" 2> /dev/null | tr '\n' '|' \
+      | sed -E 's/\r//g; s#(://)[^/@ ]+@#\1[redacted]@#' | cut -c1-240)
+    BOUCLE_METRICS_LAST_PUSH_ERROR="$pclass"
+    [ "$attempt" -lt 3 ] && tail=" — refetching"
+    echo "[boucle:metrics] push to $branch rejected (attempt $attempt, $pclass) — ${pdetail:-git said nothing on stderr}$tail" >&2
   done
 
   rm -rf "$tmp"

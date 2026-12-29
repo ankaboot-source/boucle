@@ -579,12 +579,17 @@ EOF
 # warn on it, MUST name a failed fetch differently from an empty one, and MUST
 # stay silent when the window is genuinely quiet or the rows are present.
 
-# digest_work <work-dir> [metrics-lines-file] [retros-lines-file]
+# digest_work <work-dir> [metrics-lines-file] [retros-lines-file] [raw-mode] [raw-dir]
 # Bare origin + work clone whose `boucle/metrics` branch carries the given
 # metrics.jsonl, optional retros.jsonl and one raw run row per issue it names.
 # Without a metrics file the branch is never created — the fetch-failure path.
+# raw-mode: files (default) writes one run row per issue; none writes no raw
+# file; empty writes an empty raw/<iid>.jsonl. The #399 cases need the
+# difference between "no per-issue file", "an empty one" and a readable one.
+# raw-dir holds extra `<iid>.jsonl` rows appended to the issue's raw file
+# before the push (e.g. reviewer rows declaring violated lessons).
 digest_work() {
-  local work="$1" metrics="${2:-}" retros="${3:-}"
+  local work="$1" metrics="${2:-}" retros="${3:-}" rawmode="${4:-files}" raw_dir="${5:-}"
   git init -q --bare "$TMP/remote.git"
   git init -q "$work"
   git -C "$work" remote add origin "$TMP/remote.git"
@@ -595,12 +600,27 @@ digest_work() {
   cp "$metrics" "$work/metrics.jsonl"
   [ -z "$retros" ] || cp "$retros" "$work/retros.jsonl"
   mkdir -p "$work/raw"
-  local id
-  while IFS= read -r id; do
-    [ -n "$id" ] || continue
-    printf '%s\n' '{"timestamp":"2026-10-01T09:00:00Z","role":"worker","iteration":1,"outcome":"committed"}' \
-      > "$work/raw/$id.jsonl"
-  done < <(jq -r '.issue // empty' "$work/metrics.jsonl" 2> /dev/null || true)
+  if [ "$rawmode" != none ]; then
+    # Tolerant per-line parse: the stray-line fixture still has to name its
+    # issues, or the helper would silently produce no raw files.
+    local id
+    while IFS= read -r id; do
+      [ -n "$id" ] || continue
+      if [ "$rawmode" = empty ]; then
+        : > "$work/raw/$id.jsonl"
+      else
+        printf '%s\n' '{"timestamp":"2026-10-01T09:00:00Z","role":"worker","iteration":1,"outcome":"committed"}' \
+          > "$work/raw/$id.jsonl"
+      fi
+    done < <(jq -R -r 'fromjson? | .issue // empty' "$work/metrics.jsonl" 2> /dev/null || true)
+  fi
+  if [ -n "$raw_dir" ]; then
+    local f
+    for f in "$raw_dir"/*.jsonl; do
+      [ -f "$f" ] || continue
+      cat "$f" >> "$work/raw/$(basename "$f")"
+    done
+  fi
   git -C "$work" add -A
   git -C "$work" -c user.email=a@b -c user.name=a commit -q -m metrics
   git -C "$work" push -q origin boucle/metrics
@@ -645,7 +665,7 @@ digest_run() {
   assert_output --partial "metrics rows: 0 in window, 0 on branch"
   assert_output --partial "last metrics row: never"
   assert_output --partial "last issue row: never"
-  assert_output --partial "list: raw file names (metrics-window list empty)"
+  assert_output --partial "list: raw file names — fallback raw-scan-empty (window query skipped, 0 id(s); raw scan empty)"
   # The per-issue section must not read as "no data"; it points at the finding.
   assert_output --partial "metrics blackout"
   refute_output --partial "no metrics data in this window"
@@ -669,8 +689,136 @@ digest_run() {
   refute_output --partial "blackout"
   assert_output --partial "fetched: yes;"
   assert_output --partial "metrics rows: 2 in window, 2 on branch"
-  assert_output --partial "issue rows: 2, bounded to 40"
+  assert_output --partial "issue rows: 2 read (2 id(s) matched, bound 40)"
   assert_output --partial "last metrics row: 2026-10-02T10:00:00Z"
+}
+
+@test "digest: an empty per-issue fetch is INCONSISTENT, never a quiet zero (#399)" {
+  # The cited window: the metrics summary backs in-window measurements, but
+  # the bounded per-issue fetch reads no raw file. `issue rows: 0` beside a
+  # window-internal `last issue row` used to render as a clean window.
+  WORK="$TMP/empty-backend-work"
+  printf '%s\n' \
+    '{"schema":2,"timestamp":"2026-10-01T10:00:00Z","issue":"4242","terminal":"done"}' \
+    '{"schema":2,"timestamp":"2026-10-02T10:00:00Z","issue":"777","terminal":"human"}' \
+    > "$TMP/empty-backend-metrics.jsonl"
+  digest_work "$WORK" "$TMP/empty-backend-metrics.jsonl" "" none
+
+  run digest_run "$WORK" "$TMP/empty-backend.md" \
+    '[{"id":42,"title":"Closed","closed_at":"2026-10-03T00:00:00Z","labels":["boucle:done"]}]'
+  assert_success
+  # The stdout classification names both the contradiction and the fetch
+  # state, so CI sees a degraded digest instead of a contradictory one.
+  assert_output --partial "metrics_digest=degraded reason=empty-backed-fetch"
+  assert_output --partial "fetch=raw-missing"
+  assert_output --partial "fallback=none"
+  run cat "$TMP/empty-backend.md"
+  assert_output --partial "issue rows: 0 read (2 id(s) matched, bound 40)"
+  assert_output --partial "measurements: 2 in window"
+  assert_output --partial "per-issue files: 0 read of 2 selected (2 missing, 0 empty; 2 required)"
+  assert_output --partial "fetch: raw-missing"
+  assert_output --partial "last issue row: 2026-10-02T10:00:00Z"
+  assert_output --partial "INCONSISTENT: 2 measurement row(s) in this window back a per-issue fetch that read 0"
+  # The per-issue section must point at the finding, not read as "no data".
+  refute_output --partial "no metrics data in this window"
+  assert_output --partial "the detail is unavailable, not absent"
+}
+
+@test "digest: a coverage row is not a measurement — no false inconsistency (#399)" {
+  # The other branch of the cited contradiction: the window-internal "last
+  # issue row" was a coverage row, which the digest's own vocabulary says is
+  # never a measurement. It must not produce an inconsistency claim.
+  WORK="$TMP/coverage-last-work"
+  printf '%s\n' \
+    '{"schema":3,"timestamp":"2026-10-02T12:00:00Z","issue":"4242","terminal":"closed","coverage":"no-data","telemetry_gap":["no_health_data","close_without_collected_run"]}' \
+    > "$TMP/coverage-last-metrics.jsonl"
+  digest_work "$WORK" "$TMP/coverage-last-metrics.jsonl" "" none
+
+  run digest_run "$WORK" "$TMP/coverage-last.md" \
+    '[{"id":42,"title":"Closed","closed_at":"2026-10-03T00:00:00Z","labels":["boucle:done"]}]'
+  assert_success
+  refute_output --partial "metrics_digest=degraded"
+  run cat "$TMP/coverage-last.md"
+  assert_output --partial "measurements: 0 in window"
+  assert_output --partial "last issue row: never"
+  assert_output --partial "fetch: no-measurement"
+  refute_output --partial "INCONSISTENT:"
+  # The coverage line names the gap; the data-source line must not call the
+  # expected absence of a health log a failed fetch.
+  assert_output --partial "metrics_coverage: 0/1"
+  assert_output --partial "coverage rows: 1"
+}
+
+@test "digest: a stray non-JSON line no longer empties the bounded fetch (#399)" {
+  # Slurp mode (`jq -s`) died on the first malformed line. That emptied the
+  # window list and the per-issue rows while the per-line counts still saw the
+  # rows — the contradiction this issue reports.
+  WORK="$TMP/stray-work"
+  printf '%s\n' \
+    '{"schema":2,"timestamp":"2026-10-01T10:00:00Z","issue":"4242","terminal":"done"}' \
+    '{"schema":2,"timestamp":"2026-10-02T10:00:00Z","issue":"777","terminal":"human"}' \
+    'not json at all' \
+    > "$TMP/stray-metrics.jsonl"
+  digest_work "$WORK" "$TMP/stray-metrics.jsonl"
+
+  run digest_run "$WORK" "$TMP/stray.md" \
+    '[{"id":42,"title":"Closed","closed_at":"2026-10-03T00:00:00Z","labels":["boucle:done"]}]'
+  assert_success
+  refute_output --partial "metrics_digest=degraded"
+  run cat "$TMP/stray.md"
+  assert_output --partial "issue rows: 2 read (2 id(s) matched, bound 40)"
+  assert_output --partial "per-issue files: 2 read of 2 selected (0 missing, 0 empty; 2 required)"
+  assert_output --partial "fetch: ok"
+  assert_output --partial "list: metrics window (2 id(s) matched, bound 40)"
+  refute_output --partial "INCONSISTENT:"
+}
+
+@test "digest: a query failure falls back by name, and an empty backed fetch is flagged (#399)" {
+  # A synthetic window-query failure with an empty backed fetch: the digest
+  # must fall back to the raw scan, flag the contradiction, and carry the
+  # fallback name in the machine-readable stdout classification.
+  WORK="$TMP/query-fallback-work"
+  printf '%s\n' \
+    '{"schema":2,"timestamp":"2026-10-01T10:00:00Z","issue":"4242","terminal":"done"}' \
+    '{"schema":2,"timestamp":"2026-10-02T10:00:00Z","issue":"777","terminal":"human"}' \
+    > "$TMP/query-fallback-metrics.jsonl"
+  digest_work "$WORK" "$TMP/query-fallback-metrics.jsonl" "" empty
+
+  run digest_run "$WORK" "$TMP/query-fallback.md" \
+    '[{"id":42,"title":"Closed","closed_at":"2026-10-03T00:00:00Z","labels":["boucle:done"]}]' \
+    'jq() { case "$*" in *"--argjson max"*) return 1 ;; esac; command jq "$@"; }'
+  assert_success
+  assert_output --partial "metrics_digest=degraded reason=empty-backed-fetch"
+  assert_output --partial "fetch=raw-empty"
+  assert_output --partial "fallback=raw-scan"
+  run cat "$TMP/query-fallback.md"
+  assert_output --partial "list: raw file names — fallback raw-scan (window query error, 0 id(s); 2 file(s) scanned)"
+  assert_output --partial "fetch: raw-empty"
+  assert_output --partial "INCONSISTENT:"
+}
+
+@test "digest: a partially unreadable fetch is degraded and counted (#399)" {
+  WORK="$TMP/partial-fetch-work"
+  printf '%s\n' \
+    '{"schema":2,"timestamp":"2026-10-01T10:00:00Z","issue":"4242","terminal":"done"}' \
+    '{"schema":2,"timestamp":"2026-10-02T10:00:00Z","issue":"777","terminal":"human"}' \
+    > "$TMP/partial-fetch-metrics.jsonl"
+  digest_work "$WORK" "$TMP/partial-fetch-metrics.jsonl"
+  : > "$WORK/raw/777.jsonl"
+  git -C "$WORK" add -A
+  git -C "$WORK" -c user.email=a@b -c user.name=a commit -q -m "empty one raw file"
+  git -C "$WORK" push -q origin boucle/metrics
+
+  run digest_run "$WORK" "$TMP/partial-fetch.md" \
+    '[{"id":42,"title":"Closed","closed_at":"2026-10-03T00:00:00Z","labels":["boucle:done"]}]'
+  assert_success
+  assert_output --partial "metrics_digest=degraded reason=partial"
+  assert_output --partial "fetch=partial"
+  run cat "$TMP/partial-fetch.md"
+  assert_output --partial "issue rows: 1 read (2 id(s) matched, bound 40)"
+  assert_output --partial "per-issue files: 1 read of 2 selected (0 missing, 1 empty; 2 required)"
+  assert_output --partial "DEGRADED: the per-issue fetch is incomplete"
+  refute_output --partial "INCONSISTENT:"
 }
 
 @test "digest: a genuinely quiet window stays silent — no closed issues, no metrics rows" {
@@ -913,6 +1061,23 @@ digest_run() {
   assert_success
   refute_output --partial "metrics_blackout="
   assert_output --partial "result:"
+}
+
+@test "stage: a degraded digest warns and annotates but stays green (#399)" {
+  # A summary-only or fallback digest is degraded, not a blackout: the retro
+  # still has summary evidence and must run. CI must see the machine marker and
+  # the annotation without opening the agent's input file, and the operator
+  # opt-out (BOUCLE_METRICS_SYNC=false) must not turn every retro red.
+  run stage "export GITHUB_ACTIONS=true
+    _retro_build_digest() { printf '# digest\n' > \"\$1\"; _RETRO_METRICS_DIGEST='degraded reason=empty-backed-fetch fetch=raw-missing fallback=none'; echo \"metrics_digest=\$_RETRO_METRICS_DIGEST\"; }"
+  assert_success
+  assert_output --partial "metrics_digest=degraded reason=empty-backed-fetch"
+  assert_output --partial "the window digest is degraded"
+  assert_output --partial "::warning::"
+  refute_output --partial "FAIL: metrics_blackout"
+  run cat "$TMP/capture"
+  assert_output --partial "JC-ROLE:retro"
+  assert_output --partial "RECORD:"
 }
 
 # ── Doctor advisory: the engine's self-targeting token ──────────────────
@@ -1264,4 +1429,73 @@ digest_run() {
   run cat "$TMP/gated.md"
   assert_output --partial '"reviews":2,"gated_reviews":2'
   assert_output --partial '"reviews":1,"gated_reviews":0'
+}
+
+# ── Digest: lessons the reviewers declared violated (#390) ─────────────────
+# The reviewer verdict names the lessons the work violated ("Violated
+# lessons: e12"). The digest carries them per issue and totals them per lesson
+# id. An id is prefixed: e<N> is an engine lesson, l<N> this repository's own —
+# the same number in both files is two unrelated entries, so the title MUST
+# come from the file the prefix names.
+
+@test "digest: violated lessons are listed with the title of the file their id names" {
+  WORK="$TMP/violations-work"
+  RAWDIR="$TMP/violations-raw"
+  mkdir -p "$RAWDIR"
+  printf '%s\n' \
+    '{"schema":2,"timestamp":"2026-10-01T10:00:00Z","issue":"1","terminal":"done"}' \
+    '{"schema":2,"timestamp":"2026-10-02T10:00:00Z","issue":"2","terminal":"done"}' \
+    '{"schema":2,"timestamp":"2026-10-03T10:00:00Z","issue":"3","terminal":"done"}' \
+    > "$TMP/violations-metrics.jsonl"
+  local i
+  for i in 1 2 3; do
+    printf '%s\n' '{"timestamp":"2026-10-01T09:05:00Z","role":"reviewer","outcome":"FAIL","detail":"iteration 2","violated":["e12"],"violations_declared":true}' \
+      > "$RAWDIR/$i.jsonl"
+  done
+  digest_work "$WORK" "$TMP/violations-metrics.jsonl" "" files "$RAWDIR"
+  # The engine title comes from a fixture BOUCLE_HOME (never the repository's
+  # live LESSONS.yml, whose entry 12 may be edited or pruned): the test is
+  # independent of the repo file's numbering and titles.
+  mkdir -p "$TMP/violations-home"
+  cat > "$TMP/violations-home/LESSONS.yml" << 'YAML'
+12:
+  title: Honor the concurrency cap
+YAML
+  # The repository's own file, same number, different lesson: e12 must resolve
+  # against the fixture engine file ($BOUCLE_HOME/LESSONS.yml), never this one.
+  cat > "$WORK/LESSONS.yml" << 'YAML'
+12:
+  title: Unrelated repository lesson
+YAML
+
+  run digest_run "$WORK" "$TMP/violations.md" '[]' \
+    "export BOUCLE_HOME='$TMP/violations-home'"
+  assert_success
+  run cat "$TMP/violations.md"
+  # The per-issue row carries the reviewer-declared violations.
+  assert_output --partial '"violations":["e12"],"violations_declared":1'
+  assert_output --partial "## Lessons carried and violated (reviewer-declared)"
+  assert_output --partial "- e12 — 3 issues — Honor the concurrency cap"
+  # Section-scoped: the violations section must not use the repository title.
+  run bash -c "sed -n '/^## Lessons carried and violated/,/^## /p' '$TMP/violations.md'"
+  assert_success
+  assert_output --partial "- e12 — 3 issues — Honor the concurrency cap"
+  refute_output --partial "Unrelated repository lesson"
+}
+
+@test "digest: the violated-lessons section prints (none) when no reviewer declared one" {
+  WORK="$TMP/no-violations-work"
+  printf '%s\n' \
+    '{"schema":2,"timestamp":"2026-10-01T10:00:00Z","issue":"1","terminal":"done"}' \
+    > "$TMP/no-violations-metrics.jsonl"
+  digest_work "$WORK" "$TMP/no-violations-metrics.jsonl"
+
+  run digest_run "$WORK" "$TMP/no-violations.md" '[]'
+  assert_success
+  run cat "$TMP/no-violations.md"
+  assert_output --partial "## Lessons carried and violated (reviewer-declared)"
+  assert_output --partial "\"violations\":[],\"violations_declared\":0"
+  run bash -c "sed -n '/^## Lessons carried and violated/,/^## /p' '$TMP/no-violations.md'"
+  assert_success
+  assert_output --partial "(none)"
 }
