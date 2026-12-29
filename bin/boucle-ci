@@ -9,6 +9,12 @@ set -euo pipefail
 BOUCLE_HOME="${BOUCLE_HOME:-$(cd "$(dirname "$0")/.." && pwd)}"
 export BOUCLE_HOME
 
+# Put the engine's bin/ on PATH. GitLab's before_script already does this, but
+# a GitHub job invokes `$BOUCLE_HOME/bin/boucle-ci` by absolute path and adds
+# nothing: without this export every stage that evals BOUCLE_BUILD_CMD
+# (worker, deploy) exits 127 on the default `boucle-build`.
+export PATH="$BOUCLE_HOME/bin:$PATH"
+
 # shellcheck source=../lib/boucle-ci.sh
 . "$BOUCLE_HOME/lib/boucle-ci.sh"
 
