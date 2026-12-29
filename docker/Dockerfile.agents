@@ -35,12 +35,20 @@
 # NOTE: lib/boucle.sh is sourced from ${CI_PROJECT_DIR} at job runtime,
 # it is NOT baked into the image (it ships with each consumer repo).
 
-FROM node:22-slim
+# Base: a Debian release pinned by name, never the moving `node:22-slim` alias.
+# Every binary below is a prebuilt release asset, and a release asset is built
+# against the glibc of its build host: merman-cli 0.14.0 requires GLIBC_2.38,
+# and the alias resolves to bookworm (glibc 2.36) — the build then dies at
+# `merman-cli --version` with "version `GLIBC_2.38' not found". trixie ships
+# glibc 2.41. The image is built only on a push to main, so a base that is too
+# old is discovered on the trunk, never on the PR: check the highest glibc a
+# new or bumped binary needs before adding it here.
+FROM node:22-trixie-slim
 
 # apt: curl, jq, git, python3 (stdlib only — ui-ux-pro-max search.py)
 #      build-essential subset (make, g++) — the default BOUCLE_BUILD_CMD is
-#      `npm ci && npm run build`, and debian:bookworm-slim ships NO compiler
-#      and no make (it carries gcc-12-base, which is runtime files only). Any
+#      `npm ci && npm run build`, and the Debian slim base ships NO compiler
+#      and no make (it carries only the gcc runtime base). Any
 #      dependency with a node-gyp step failed with `gyp ERR! ... make: not
 #      found`. `make` is also a hard prerequisite of bin/check-bootstrap.sh,
 #      which cannot install it itself: there is no sudo in this image, so its
@@ -49,13 +57,13 @@ FROM node:22-slim
 #      peak RSS through one or the other. Both were absent, so every run
 #      reported "unavailable" and the memory series was structurally empty.
 #      unzip — bin/forge/github.sh unpacks artifact archives with it.
-#      xz-utils — the toolchain check requires `xz`; node:22-slim does not
+#      xz-utils — the toolchain check requires `xz`; the slim base does not
 #      ship it, so the verify step failed with "MISSING: xz" on every build.
 #      fonts — Moli is a browser too: without them it renders every glyph as a
 #      box, which would silently ruin the screenshot the human approves the
 #      spec on.
 #      libfontconfig1 — the LIBRARY moli is dynamically linked against
-#      (`ldd moli` lists libfontconfig.so.1), which node:22-slim does not ship.
+#      (`ldd moli` lists libfontconfig.so.1), which the slim base does not ship.
 #      The fonts-* packages above are font FILES: they give moli something to
 #      render WITH, never the ability to start. Without this library every
 #      `moli` invocation dies with "error while loading shared libraries:
