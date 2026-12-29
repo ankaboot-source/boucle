@@ -1450,6 +1450,7 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_DOCTOR_SCHEDULE` | *(schedule variable)* | Pipeline variable of the doctor's own schedule on GitLab, set to `true` by `bin/setup`. Read by the strict mode above; it is not a project variable. |
 | `BOUCLE_INTAKE_REFRESH` | `3600` | Minimum seconds between two computations of the 24 h intake summary (webhook events and role pipelines). Stored in `BOUCLE_INTAKE_SUMMARY`; shown on the status board. A non-numeric value falls back to the default. See §Intake noise. |
 | `BOUCLE_INTAKE_SUMMARY` | *(auto-managed)* | `<epoch>\|webhook=<n> role=<m> total=<k> complete=<0\|1>`, written by the doctor and read by the status board. Do not set by hand. |
+| `BOUCLE_COST_SUMMARY` | *(auto-managed)* | `<YYYY-MM>\|<issues>\|<tokens>\|<cost>\|<unpriced>`, written by the doctor's monthly sweep and read by the status board — the monthly cost line. An empty `<tokens>` or `<cost>` means "not measured"; the board omits the line entirely for an absent or empty value, and never prints `$0.00` for a month nobody measured. Do not set by hand. See §Cost accounting. |
 | `BOUCLE_RELATED_ENABLED` | `true` | Inject related past issues into the triage prompt. `false` = no forge call, unchanged prompt; the agent's `show` and `search` commands keep working. See §Related past issues. |
 | `BOUCLE_RELATED_MAX` | `3` | Maximum number of similar issues injected. Cited issues come on top, within 5 issues in total. A non-integer value falls back to the default. |
 | `BOUCLE_RELATED_MIN_SCORE` | `0.30` | Minimum similarity score. Raise it when unrelated issues are injected, lower it when related ones are missed. A non-numeric value falls back to the default. |
@@ -1875,6 +1876,14 @@ The doctor maintains one issue, `➰ boucle — status board` (label
   events → M role pipelines` — when the doctor has stored a summary fresher
   than 48 h. It reads a value the doctor computed; the board never counts on
   its own. See [Intake noise](#intake-noise).
+- It carries **one monthly cost line** —
+  `💰 Cost (2026-12, 4 issues): 1,234,567 tokens — $1.2345` — printed from the
+  forge variable `BOUCLE_COST_SUMMARY` the doctor writes, never recomputed on
+  a render. The line is **omitted** when the variable is absent or the month
+  has no counted issue (an absent figure is not a zero), and it is marked
+  `(lower bound: N of M issues unpriced)` when a counted row carries no price.
+  It reports the **health-row formula** (prompt tokens only), so it is a lower
+  bound by construction — see §Cost accounting.
 - Deleting it by hand simply makes the next sweep recreate it.
 
 The board is refreshed on **every state transition** (hooked into
@@ -2477,6 +2486,42 @@ runs are priced, the total is flagged as a lower bound.
 
 This is the prerequisite for a real budget cap (§Caps below still reads
 "not set at MVP"): measure first, cap second.
+
+### Where the measured cost is shown
+
+Two read-only surfaces carry the figure an operator actually asks for. Neither
+re-measures anything: both read the per-issue rows on the `boucle/metrics`
+branch (§Loop-health measurement), which is what outlives the container.
+
+- **`bin/boucle done <iid>`** appends one `Cost:` line to the interactive
+  evidence note — tokens, dollars, and the number of agent runs the issue
+  took. It reads the issue's row **from the branch**: `.boucle-state/<iid>/
+  cost.json` is the worker container's accumulator and is ABSENT in the human's
+  checkout, where `done` runs.
+- **The status board** carries one monthly line (§Status board), rendered from
+  the forge variable `BOUCLE_COST_SUMMARY`. The doctor computes it on its
+  sweep and stores it; **the renderer only prints it**. A figure recomputed on
+  every render would change the board body on every label transition, and each
+  board edit is a forge write that wakes the doctor's adaptive cadence.
+
+**The monthly total uses the HEALTH-ROW formula and is a lower bound by
+construction.** The health row prices **prompt tokens only**, at the model's
+input rate, while `record_cost` prices prompt **+** completion. A total summed
+from `metrics.jsonl` is therefore the health-row formula: it understates spend
+by the completion side and never overstates it. Do not read
+`💰 Cost (…)` as "what the loop cost me this month" without that caveat. The
+line is additionally marked `(lower bound: N of M issues unpriced)` whenever a
+counted row carries no number at all — no `BOUCLE_PRICING_JSON`, an unpriced
+model, or a close with no collected run.
+
+**Neither surface ever prints `$0.00` for "not measured".** A null cost and a
+zero cost are different facts: `boucle_metrics_row` sums with `tonumber? |
+add`, so an all-`n/a` set yields `null`, never `0`. Both surfaces state that
+the cost is unknown **and why** — metrics disabled, branch unreachable, no row
+for the issue, unpriced model, no collected run. Both are **fail-open**: a
+missing figure never blocks a close, never renders a zero, and never kills a
+caller under `set -euo pipefail` (the reason lands on stderr as
+`[boucle] skip: cost telemetry — <reason>`).
 
 ## Loop-health measurement
 
