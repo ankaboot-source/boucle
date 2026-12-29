@@ -640,7 +640,7 @@ doctor_schedule_check() {
   done
   [ "$marked" -gt 0 ] && pass "doctor schedule marked with BOUCLE_DOCTOR_SCHEDULE=true (the doctor's own schedule)"
   if [ "$unreadable" -gt 0 ]; then
-    warn "$unreadable active schedule(s): variables unreadable with this token (GitLab shows them to a Maintainer, an Owner or the schedule owner only) — the doctor's own schedule cannot be confirmed"
+    warn "$unreadable active schedule(s): variables unreadable with this token (GitLab shows them to a Maintainer, an Owner or the schedule owner only)"
   fi
   if [ "$strict" = "true" ] && [ "$marked" -eq 0 ]; then
     if [ "$unreadable" -gt 0 ]; then
