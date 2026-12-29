@@ -84,7 +84,7 @@ e2e_carried_criteria_absent() {
 #   available.
 e2e_carried_criteria_section() {
   local iid="$1" orig_json="$2" link notes triage_body=""
-  local acceptance musthaves nongoals carried sep max bytes kept omitted
+  local acceptance musthaves nongoals carried sep max bytes kept kept_bytes omitted
 
   link=$(e2e_issue_ref "$orig_json" "$iid")
 

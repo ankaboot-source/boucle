@@ -289,7 +289,9 @@ single write path for state transitions. It:
 **`chain_to_role <iid> <role> [vars]`** → `forge_trigger_role` triggers the
 next role's pipeline with `BOUCLE_ISSUE` + `BOUCLE_ROLE` variables. This is
 how the loop advances: worker → reviewer → merger → e2e, and how it re-queues
-on FAIL (reviewer → worker, e2e → worker).
+on a reviewer FAIL (reviewer → worker). An **e2e** FAIL does NOT re-queue the
+worker: it opens a follow-up issue in triage, chains that, and closes the
+original — see [LOOP.md](LOOP.md) §Verdict routing after e2e.
 
 **`resolve_reporter_id`** walks up the parent-issue chain (max depth 10) to
 find the original human reporter, skipping bot-authored sub-issues and
