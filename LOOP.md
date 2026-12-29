@@ -718,7 +718,46 @@ flowchart TD
 ```
 
 The e2e agent role is defined in [AGENTS.md](AGENTS.md) §Agent roles. The
-verdict MUST stay SHA-anchored in both modes.
+verdict MUST stay SHA-anchored in both modes. What each verdict does to the
+issue is §[Verdict routing after e2e](#verdict-routing-after-e2e).
+
+### Verdict routing after e2e
+
+A FAIL is a defect the loop can spec, so it does NOT escalate to a human: the
+original issue closes and the work continues in a follow-up. Routing depends
+only on the verdict, and the `UNCERTAIN` and empty-verdict paths are the only
+two that reach `boucle:human`.
+
+| Verdict | What the stage does | Issue state |
+|---|---|---|
+| `PASS` | Posts the deploy-success note, then sets `boucle:done`, closes the issue, refreshes the board, cascades the parent and unblocks dependents. A note that cannot be posted exits 1 BEFORE the label and the close — no mute state change. | closed, `boucle:done` |
+| `FAIL` | Opens a follow-up in triage (`fix: <original title> — E2E failure (#N)`, `boucle:triage` + the bot assignee), posts `<!-- boucle:e2e-fail v=1 iid=N followup=M -->` on the original, then `boucle:done`, close, board refresh, parent cascade and dependent unblock. The follow-up body carries `<!-- boucle:e2e-origin v=1 iid=N -->` and the inherited criteria. | original closed, follow-up queued in triage |
+| `UNCERTAIN` | Posts the escalation note, THEN sets `boucle:human`. A note that cannot be posted exits 1 before the label — never a muted issue. | `boucle:human` |
+| no parsable verdict | Re-triggers e2e with `BOUCLE_ITERATION+1` until `BOUCLE_MAX_ITERATIONS`; at the cap the same note-then-label escalation applies (with the agent-log tail), then exits 1. | `boucle:human` at the cap |
+
+**A FAIL carries the validated spec into the follow-up.** Specified from the
+regression trace alone, the second loop can satisfy the defect while violating
+a non-goal the first loop respected — the human approved those criteria once,
+on the original issue. The FAIL arm reads that issue's triage comment and
+copies its acceptance criteria, must-haves and non-goals into the follow-up
+body as a `## Criteria carried from #N` section, marked as inherited and as the
+baseline the fix MUST NOT regress.
+
+Degradation is stated, never silent, and never blocks the loop:
+
+- **No validated criteria** — no triage comment, no parseable `## Criteria`
+  block, or an unreadable notes list (`glab api` prints a throttle page on
+  stdout, so the answer is checked to be a JSON array before it is read).
+  The `## Criteria carried from #N` section is omitted, the body says no
+  validated criteria were found and why, and `[boucle] skip: <reason>` is
+  printed on stderr.
+- **The follow-up is created either way.** A missing contract is a gap in the
+  follow-up, never a reason to keep the original open.
+- **Size is bounded** by `BOUCLE_E2E_CRITERIA_MAX_CHARS` (default `4000`
+  bytes). Past it the block is cut on a line boundary, trailing blank lines
+  and a heading whose content was cut are dropped, and an explicit
+  `> **Truncated.**` marker states how much was omitted and links the original
+  issue for the full contract.
 
 ### Recipe 1: Docker-compose backend service
 
@@ -1407,6 +1446,7 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_E2E_COMMAND` | *(empty)* | Consumer-supplied verify command. Empty = URL-mode (agent probes `BOUCLE_LIVE_URL`). Non-empty = run the command; exit `0` = PASS, non-zero = FAIL. Use `true` for a no-op that always passes. See §Non-static-site consumers. |
 | `BOUCLE_E2E_COMMAND_TIMEOUT` | `3600` | Max seconds the verify command may run. Exceeding it kills the command and FAILs (exit `124`). |
 | `BOUCLE_E2E_COMMAND_EVIDENCE_PARSER` | *(empty)* | Optional command that takes the verify log as `$1` and emits a markdown evidence block for the verdict comment. Empty = no evidence block. |
+| `BOUCLE_E2E_CRITERIA_MAX_CHARS` | `4000` | Byte bound on the criteria block a FAIL verdict carries into the follow-up issue. Past it the block is truncated with an explicit marker and a link to the original issue — never a silent tail drop. A non-numeric value falls back to the default. See [Verdict routing after e2e](#verdict-routing-after-e2e). |
 | `BOUCLE_PREVIEW_MARKER_PATH` | `__boucle_commit__.txt` | SHA marker probe path (relative to URL root). |
 | `BOUCLE_PREVIEW_PROPAGATION_WAIT` | `60` | Seconds to wait for preview CDN propagation. |
 | `BOUCLE_PREVIEW_DISABLE` | `false` | Skip the visual preview in triage entirely: `true` or `false`. |

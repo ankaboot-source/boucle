@@ -18,6 +18,8 @@
 #   BOUCLE_DEFAULT_BRANCH — default branch
 #   BOUCLE_WORKSPACE      — checkout directory (agent-output.log lives under it)
 #   BOUCLE_HOME           — boucle installation root
+#   BOUCLE_E2E_CRITERIA_MAX_CHARS — byte bound on the criteria block the FAIL
+#                           arm carries into the follow-up (default 4000)
 #
 # Two verification modes:
 #   Command-mode (BOUCLE_E2E_COMMAND set) — run the consumer's verify command;
@@ -31,10 +33,159 @@
 # + a `VERDICT: PASS|FAIL|UNCERTAIN` line on the issue. CI parses it from
 # issue notes, with a log-scraping fallback (AGENTS.md lessons #41, #43, #47).
 
+# ── Criteria carried into the e2e FAIL follow-up (#454) ─────────────────────
+# A FAIL verdict closes the original issue and opens a follow-up in triage,
+# and the follow-up's spec is re-derived from the defect statement alone. The
+# acceptance criteria, must-haves and non-goals the human validated on the
+# original issue live in its triage comment — one forge_issue_notes call away
+# — so the second loop can satisfy the regression while violating a non-goal
+# the first loop respected. These helpers carry that contract into the
+# follow-up body as the baseline the fix must not regress.
+#
+# Every degradation is tolerated and STATED: no triage comment, an
+# unparseable `## Criteria` block and an unreadable notes list each produce a
+# body that says no validated criteria were found, with `[boucle] skip:
+# <reason>` on stderr. The follow-up issue is the loop's closure path — a
+# missing section MUST NEVER block it.
+: "${BOUCLE_E2E_CRITERIA_MAX_CHARS:=4000}"
+
+# e2e_issue_ref <issue-json> <iid> — a markdown reference to the issue, or `#N`
+# when the forge response carries no web URL (a failed forge_issue_get).
+e2e_issue_ref() {
+  local json="$1" iid="$2" url
+  url=$(printf '%s' "$json" | jq -r '.web_url // .html_url // empty' 2> /dev/null) || url=""
+  if [ -n "$url" ]; then
+    printf '[#%s](%s)' "$iid" "$url"
+  else
+    printf '#%s' "$iid"
+  fi
+}
+
+# e2e_criteria_present <text> — true when a block carries more than whitespace.
+e2e_criteria_present() {
+  [ -n "$(printf '%s' "${1:-}" | tr -d '[:space:]')" ]
+}
+
+# e2e_carried_criteria_absent <link> <slug> <reason> — the degraded form: no
+# validated criteria to carry, and the body says why. Prose, not an empty
+# `## Criteria carried from #N` section: an empty section reads as "the
+# criteria were carried and they are empty".
+e2e_carried_criteria_absent() {
+  local link="$1" slug="$2" why="$3"
+  echo "[boucle] skip: e2e follow-up carries no validated criteria ($slug) — $why" >&2
+  printf 'No validated criteria were carried from %s: %s. The fix is specified from the regression trace below — re-derive the contract from %s before closing this follow-up.\n' \
+    "$link" "$why" "$link"
+}
+
+# e2e_carried_criteria_section <iid> <issue-json>
+#   Print the `## Criteria carried from #N` section, or the degraded prose.
+#   NEVER returns non-zero: the FAIL arm builds this before creating the
+#   follow-up, and the follow-up is created whether or not a contract is
+#   available.
+e2e_carried_criteria_section() {
+  local iid="$1" orig_json="$2" link notes triage_body=""
+  local acceptance musthaves nongoals carried sep max bytes kept kept_bytes omitted
+
+  link=$(e2e_issue_ref "$orig_json" "$iid")
+
+  # A forge list helper answers a JSON array or says why: `glab api` prints
+  # the response body on stdout even when it exits non-zero, so a throttled
+  # or unauthorised call yields prose here, not an empty list. Never pipe the
+  # raw call into jq — its exit status would become ours and kill the caller.
+  notes=$(forge_issue_notes "$iid" 2> /dev/null) || notes=""
+  if ! printf '%s' "$notes" | jq -e 'type == "array"' > /dev/null 2>&1; then
+    e2e_carried_criteria_absent "$link" notes-unreadable \
+      "the notes of $link could not be read from the forge"
+    return 0
+  fi
+
+  triage_body=$(printf '%s' "$notes" \
+    | jq -r '[.[] | select((.body // "") | contains("<!-- boucle:triage")) | .body] | first // empty' 2> /dev/null) || triage_body=""
+  if [ -z "$triage_body" ]; then
+    e2e_carried_criteria_absent "$link" no-triage-comment \
+      "no triage comment was found on $link"
+    return 0
+  fi
+
+  acceptance=$(spec_criteria_block "$triage_body" "Acceptance" "Draft acceptance criteria")
+  musthaves=$(spec_criteria_block "$triage_body" "Must-haves" "Must-haves")
+  nongoals=$(spec_criteria_block "$triage_body" "Non-goals" "Non-goals")
+
+  # Emit only the blocks the spec actually filled: an empty `### Non-goals`
+  # reads as "this contract has no non-goals", which is not what a spec that
+  # never filled the block means.
+  carried=""
+  sep=""
+  if e2e_criteria_present "$acceptance"; then
+    carried="${carried}${sep}### Acceptance criteria
+${acceptance}"
+    sep=$'\n\n'
+  fi
+  if e2e_criteria_present "$musthaves"; then
+    carried="${carried}${sep}### Must-haves
+${musthaves}"
+    sep=$'\n\n'
+  fi
+  if e2e_criteria_present "$nongoals"; then
+    carried="${carried}${sep}### Non-goals
+${nongoals}"
+    sep=$'\n\n'
+  fi
+
+  if [ -z "$carried" ]; then
+    e2e_carried_criteria_absent "$link" no-criteria-section \
+      "the triage comment on $link carries no parseable \`## Criteria\` block"
+    return 0
+  fi
+
+  # Bound the body: the criteria block can be long and a forge issue body is
+  # a description, not an archive. Truncate on a line boundary (a cut
+  # mid-line can leave an unterminated code fence or list item that swallows
+  # the marker) and state both counts plus where the full contract lives —
+  # NEVER a silent tail drop.
+  max="${BOUCLE_E2E_CRITERIA_MAX_CHARS:-4000}"
+  case "$max" in
+    '' | *[!0-9]*) max=4000 ;;
+  esac
+  bytes=$(printf '%s' "$carried" | wc -c | tr -d ' ')
+  if [ "${bytes:-0}" -gt "$max" ]; then
+    # Cut on a line boundary (a mid-line cut can leave an unterminated code
+    # fence or list item that would swallow the marker), then drop trailing
+    # blank lines and a heading whose content was cut — they would dangle
+    # above the marker with nothing under them.
+    kept=$(printf '%s' "$carried" | head -c "$max")
+    kept=$(printf '%s\n' "$kept" | awk '
+      { line[NR] = $0 }
+      END {
+        n = NR - 1
+        while (n > 0 && line[n] ~ /^#{1,6}([[:space:]]+[^[:space:]]+)?$/) n--
+        while (n > 0 && line[n] ~ /^[[:space:]]*$/) n--
+        for (i = 1; i <= n; i++) print line[i]
+      }')
+    if ! e2e_criteria_present "$kept"; then
+      # A single over-long line has no boundary to cut on: keep the cut
+      # itself rather than dropping the whole contract.
+      kept=$(printf '%s' "$carried" | head -c "$max")
+    fi
+    kept_bytes=$(printf '%s' "$kept" | wc -c | tr -d ' ')
+    omitted=$((bytes - kept_bytes))
+    carried="${kept}
+
+> **Truncated.** ${omitted} characters of the criteria were omitted to bound this body (\`BOUCLE_E2E_CRITERIA_MAX_CHARS=${max}\`). The full contract is in ${link}."
+  fi
+
+  printf '## Criteria carried from %s\n\n' "$link"
+  printf 'The spec validated on %s is the contract this fix MUST still honour. It is carried here because this follow-up was opened from the regression alone: satisfy the trace below AND keep every criterion below true — a fix that passes the trace while breaking a non-goal is not a fix.\n\n' "$link"
+  printf '%s\n' "$carried"
+}
+
 boucle_ci_e2e() {
   # Shared gate functions (check_sibling_gate, maybe_unblock_dependents) —
   # single source of truth in lib/boucle-ci/gates.sh.
   source "$BOUCLE_HOME/lib/boucle-ci/gates.sh"
+  # Shared spec helper (spec_criteria_block) — single source of truth in
+  # lib/boucle-ci/spec.sh, shared with the worker stage (#454).
+  source "$BOUCLE_HOME/lib/boucle-ci/spec.sh"
   # Disable pipefail: grep in $(...) exits 1 on no-match, killing the script
   # under set -eo pipefail. Without pipefail, the var is just empty (which
   # we handle).
@@ -372,6 +523,12 @@ ${CI_COMMIT_SHA:-${MR_HEAD_SHORT:-unknown}}"
       ## Parent issue
       #$E2E_PARENT_IID"
       # shfmt on
+      # Carry the validated spec's criteria into the follow-up (#454): the
+      # second loop must converge on the original contract PLUS the
+      # regression, not on the regression alone. Degrades to a body that says
+      # why it carries nothing — the follow-up is still created either way,
+      # and the helper never returns non-zero.
+      E2E_CRITERIA_SECTION=$(e2e_carried_criteria_section "$BOUCLE_ISSUE" "$E2E_ORIG_DATA" || true)
       E2E_NEW_TITLE="fix: ${E2E_ORIG_TITLE:-issue} — E2E failure (#$BOUCLE_ISSUE)"
       # shfmt off  # preserve exact string content (matches the original YAML block-scalar value)
       E2E_NEW_DESC="E2E verification failed for issue #$BOUCLE_ISSUE.
@@ -379,6 +536,8 @@ ${CI_COMMIT_SHA:-${MR_HEAD_SHORT:-unknown}}"
 ## Origin — E2E regression
 <!-- boucle:e2e-origin v=1 iid=$BOUCLE_ISSUE -->
 Follow-up of #$BOUCLE_ISSUE: production E2E verification failed after its $(forge_mr_term) was merged (see Trace below). This is a qualified follow-up link — NOT a parent/child relationship.
+
+${E2E_CRITERIA_SECTION}
 
 ## Trace
 $(echo "$COMMENT")
