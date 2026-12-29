@@ -2121,6 +2121,17 @@ on conflict**. The previous behaviour was first-match-wins: a consumer that
 wrote a single lesson of its own silently lost every engine lesson. In the
 engine repo both paths resolve to one file, and it is injected once.
 
+**Entry forms.** A file holds four kinds of entry:
+
+| Form | Keys | Injected into prompts | Counts toward the cap |
+| --- | --- | --- | --- |
+| Prompt lesson | `title`, `❌`, `✅` | yes | yes |
+| Enforced lesson | `title`, `enforced_by`, `reason` | no | no |
+| Pruned | `pruned: true`, `reason` | no | no |
+| Merged | `merged_into: N`, `reason` | no | no |
+
+An `enforced_by` entry points at the deterministic check that enforces the lesson (a path relative to the repository root). `bin/check-lessons` verifies that the check exists, cites `lesson #<N>`, and in the engine repository runs in `make check` or the CI check job. An injectable lesson is a prompt lesson; a file holds at most 121 of them, and `bin/check-lessons` fails above that. See [AGENTS.md](AGENTS.md) §Admission path.
+
 **The root file is no longer a symlink.** It used to be symlinked into
 `.boucle/`, which is why no agent could ever record a lesson: the write
 landed in the submodule, `git add` staged nothing but a dirty pointer, and
@@ -2139,6 +2150,7 @@ persists, in both files:
 | Project context (stack, conventions) | `AGENTS.md`, `CONTEXT.md`, `DESIGN.md` |
 | Class of mistake, universal | `.boucle/LESSONS.yml`, via an upstream MR |
 | Class of mistake, this repo only | `LESSONS.yml` at the repo root |
+| Class of mistake a command can detect | A deterministic check, recorded by an `enforced_by` entry |
 | A one-off instance | Nowhere — git history |
 
 Validate a repository file against the engine's:
@@ -2157,12 +2169,13 @@ document the consumer does not own.
 Boucle used to distil a lesson **only at escalation**, so everything it had
 ever learned came from runs that failed — a pool measured as producing
 artifacts worse than no artifact at all
-([docs/skills-audit.md](docs/skills-audit.md) §1). Two triggers now exist:
+([docs/skills-audit.md](docs/skills-audit.md) §1). Three triggers now exist:
 
 | Trigger | Who | When |
 | --- | --- | --- |
 | Escalation | Reviewer → worker | The final iteration, before `boucle:human`. Unchanged |
 | **Recovery** | Worker | **Iteration ≥ 2** — a previous attempt did not land and this one is fixing it |
+| **Declared violation** | Worker | The reviewer's `Violated lessons:` line names a lesson that was in the previous prompt — a text rule did not prevent the mistake; walk the admission path from step 2 (§ Which lessons a prompt carried) |
 
 A **first-pass success proposes nothing**: it did the obvious thing and it
 worked, and asking for a lesson there would fill the file with restatements
@@ -2172,19 +2185,32 @@ and in `state.md`'s *Tried and rejected*.
 
 A lesson proposed at iteration 2 may still be premature — that fix might fail
 too. **The MR gate carries that risk**: if the iteration fails, its code never
-merges and neither does the lesson. The reviewer validates entries against
-the four-point admission test and may require removal.
+merges and neither does the lesson. The reviewer checks the conditions, the
+step of the admission path the worker chose, and the form, and may require
+removal.
 
 ## Which lessons a prompt carried
 
 Boucle measures the **size** of its prompt with some care — `prompt_chars`,
-the 750/300/120 trim ladder, `BOUCLE_PROMPT_WARN_CHARS` — and never measured
-the **effect of its contents**. `select_lessons` is a keyword grep over a
-158k-character file, capped at 80 lines, and nothing recorded what came back.
-So no lesson could be shown to be dead weight, and none to be re-paid on
-every run.
+the 750/300/120 trim ladder, `BOUCLE_PROMPT_WARN_CHARS` — and it now measures
+the **effect of its contents**. `select_lessons <file> <body>
+[max_entries=5] [max_lines=80]` selects the lessons a prompt carries by a
+deterministic rule:
 
-Each agent run now records the lesson ids its prompt carried, on the channel
+| Step | Rule |
+| --- | --- |
+| Entries | An entry with a `pruned`, `merged_into` or `enforced_by` line is never selected. |
+| Keywords | Tokens of the issue body: lower-case runs of `[a-z0-9_]`, at least 4 characters with 4 letters, outside a fixed stop list; no cap on their number. |
+| No-signal words | With 20 injectable entries or more in the file, a keyword present in more than a fifth of them is dropped. |
+| Candidate | At least 2 distinct keywords in the entry, at least 1 of them in its title. |
+| Rank | Most keyword hits first; ties to the higher entry number. |
+| Output | Whole entries, 5 at most per file, within 80 lines (engine) or 40 lines (the repository's own); an entry that does not fit is skipped, never cut. |
+
+On a consumer issue body about a sticky header the rule selects no engine
+lesson and the run gets the critical set; on engine issues it selects five
+whole entries in 60 to 78 lines. Measured 2026-12-26.
+
+Each agent run records the lesson ids its prompt carried, on the channel
 and in the file that already join "what the run was given" to "how it went".
 
 **Prefixed ids, because the numbers collide.** `e12` is engine lesson 12,
@@ -2213,21 +2239,58 @@ and the last build is the one that shipped.
 **Where it lands.** `.boucle-state/<issue>/health.jsonl` gains `lessons` (an
 array) and `lessons_source` per run; the per-issue row on the `boucle/metrics`
 branch gains `lessons`, `lessons_n` and `runs_lessons_default` /
-`runs_lessons_withheld` / `runs_lessons_unbuilt`, and its `schema` is **2**.
-Every schema-1 key keeps its name and meaning — the addition is additive.
+`runs_lessons_withheld` / `runs_lessons_unbuilt`, and its `schema` is **4**.
+Every earlier schema's keys keep their name and meaning — the addition is additive.
 Fail-open throughout, like every other measurement here: an unwritable state
 directory is a missing row, never an exit code.
 
 **The reader is `bin/skills-stats --per-lesson`.** It prints each lesson id
 with the number of issues whose prompt carried it, and then the live engine
-lessons that **no** prompt ever carried — pruned and merged entries excluded,
-since those are absent on purpose.
+lessons that **no** prompt ever carried — pruned, merged and enforced entries
+excluded, since those are absent on purpose.
 
 **What it answers.** A lesson that never appears in any row is shipped,
 re-synced on every engine update, and selected by nothing. A lesson that
 appears in every row is not being retrieved — it is being paid for on every
 run, and belongs in the system prompt instead. Neither is visible without
 this, and both are decisions about a file that only grows.
+
+**Which lessons were violated.** The reviewer's final verdict carries a
+`Violated lessons:` line right after `VERDICT:` — the ids of the lessons in
+its prompt whose `❌` the work reproduces (`e<N>` an engine lesson, `l<N>` a
+lesson of the repository's own file), comma-separated, or `none`. CI parses
+the first line matching `^Violated lessons:`: tokens split on commas and
+spaces, a bare number recorded as an engine id, and `none` a declared run
+with no violation. The reviewer's health row gains `violated` (an array) and
+`violations_declared` (`true` when the line is present, `none` included;
+absent — or an empty verdict — is `false`, an undeclared run, never a clean
+one). The metrics row gains four keys from the reviewer rows that declared:
+`violations` (the sorted unique ids), `violations_n` (their count),
+`runs_violations_declared` (reviewer rows that declared, `none` included) and
+`runs_pass_with_violations` (reviewer rows whose outcome is `PASS` while
+naming a violation). An issue with no health data carries them as `[]`, `0`,
+`0`, `0`.
+
+`bin/skills-stats --per-lesson` adds a `VIOLATED` column to its per-lesson
+table (issues whose row lists the lesson in `violations`) and a second table,
+**Carried and violated**: one line per lesson that appears in both `lessons`
+and `violations` — id, issues carried, issues violated, and the lesson's
+title read from the file its id prefix names. A caveat above the tables says
+the violations are declared by the reviewer, not measured: N issues counted,
+M with no run that declared are unmeasured, not clean, and P verdicts passed
+while naming a violation.
+
+The retro digest carries a `## Lessons carried and violated
+(reviewer-declared)` section after "Recent lesson titles": one line per
+lesson declared violated in at least one issue, `- e12 — 3 issues — <title>`,
+most issues first, scrubbed with the rest of the digest.
+
+**What the measurement does not see.** It sees only lessons that were in the
+reviewer's prompt. It sees only violations the reviewer noticed and wrote on
+the line. It is not checked by a machine: a verdict that declares no
+violation is a declared run, not a verified clean run. A PASS that names a
+violation is recorded as it is and counted in `runs_pass_with_violations` —
+whether that count justifies a mechanical override is for the data to say.
 
 ## Cost accounting
 
@@ -2509,7 +2572,7 @@ writer records drops out instead of becoming `0`, and a sum over nothing is
 
 `coverage` summarises them per row: `complete` (no gap), `partial` (some
 fields unknown) or `no-data` (nothing measurable at all). The row's `schema`
-is **3**; every schema-1 and schema-2 key keeps its name and meaning.
+is **4**; every schema-1, schema-2 and schema-3 key keeps its name and meaning.
 
 **Emission is mandatory: no health log still publishes a row.** A terminal
 transition with no readable `health.jsonl` used to publish nothing ("no
