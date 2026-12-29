@@ -1,14 +1,19 @@
 ---
 name: ln-42-acceptance-test-builder
-description: "Creates and runs reproducible acceptance tests for stated requirements using project-native tooling. Use when executable acceptance evidence is needed; not for audits or product fixes."
+description: "Builds, updates or retires scoped acceptance tests and verifies execution; does not repair product code."
 ---
 
 # Acceptance Test Builder
 
-**Goal:** Create executable evidence that stated requirements work through the boundary users or external systems observe. Modify only the approved test and test-documentation scope. If a test exposes a product defect, preserve the evidence and report it instead of repairing production code.
+**Goal:** Deliver the smallest trustworthy acceptance-test portfolio for stated requirements through a user- or external-system-observable boundary. Modify only approved tests and test documentation; implement justified additions, updates, merges, and deletions without repairing product code.
 
-**Execution contract:** Treat the ordered checkbox workflow below as this skill's Definition of Done. Work through every item in order, and mark it complete only when its action and required evidence are complete. `N/A`, skipped, unavailable, or delegated items remain incomplete.
-Before returning, apply this skill's verdict, decision, and approval rules to every incomplete item and prepend **Checklist: X/Y complete**<br>**Incomplete: None | section/item — reason; outcome impact; exact next action**; list every incomplete item.
+**Execution contract:** Track each check from `PENDING` to `PROVEN` (observed outcome), `CLEARED` (evidence the condition is absent) or `UNPROVEN` (gap). Reconcile per section. Reading, delegation, self-report, exit status or tool failure alone proves no outcome.
+Honor explicit selection, intent, scope, mode, constraints and existing authority. Complete authorized work up to any required approval. Never invent or repeat an approval gate. Ask only consequential unresolved questions. If unanswered, state the exact question, blocking rule and boundary, then apply the gap verdict.
+Route by outcome. Separate deliverables by scope. Keep focused reviews read-only and distinct from broad audits. Reuse neighboring contracts and equivalent evidence without requiring other skills, artifacts or lifecycle stages. Trace requirements and decisions by original ID to owner, change, acceptance evidence and status in the response or existing artifact.
+Follow causes beyond named files. Within implementation scope, include necessary structural repairs, minimize total complexity and risk, and exclude unrelated cleanup. Scale depth by risk while preserving mandatory checks, dependencies and safety order.
+Read all applicable instructions. Retrieve selectively by evidence question. Use tools for bulk work, returning sources, coverage, exceptions and errors instead of raw logs.
+Establish applicability and actual versions. Verify version-sensitive decisions against official sources. Read primary pages for current guidance. Reuse valid matched evidence. Record decision, version, source and limits. Mark missing support `UNVERIFIED`, blocking only essential dependencies. Prefer native mechanisms and existing owners. Justify additions.
+On resumption reconcile task, authority, state and gaps. For long work give a brief handoff in the response or an authorized artifact (read-only: response only). Separate artifact readiness, verified behavior and external authority.
 
 ## Tool Routing
 
@@ -18,26 +23,36 @@ Before returning, apply this skill's verdict, decision, and approval rules to ev
 | Existing test conventions | File listing, search, manifests, runner configuration, CI, and focused reads | Selecting the project-native runner, layout, fixtures, and commands | Follow the nearest maintained test pattern |
 | Behavior and wiring | Language server or host-native code intelligence | Locating observable entrypoints, registration, consumers, and state boundaries | Narrow search plus direct inspection |
 | Test implementation | Native editing tools and project generators | Creating tests, fixtures, helpers, and narrowly required test documentation | Minimal project-consistent files; never hand-edit generated state |
-| Observable execution | Repository-defined shell commands, browser, API client, CLI, or disposable integration environment | Proving UI, protocol, command, or durable state outcomes | Return `INCOMPLETE` with the exact missing check |
+| Observable execution | Repository-defined shell commands, browser, API client, CLI, or disposable integration environment | Proving UI, protocol, command, or durable state outcomes | Return `PARTIAL` with the exact missing check |
 | External contract | Official version-matched documentation or specification | Expected behavior depends on a current external API or standard | Mark it `UNVERIFIED`; do not encode a guessed oracle |
 
 Never run acceptance tests against production or an unapproved external target. Do not deploy, publish, migrate shared data, rotate credentials, or accept changed output merely to make a test pass.
+
+## Workflow Boundary
+
+This workflow owns acceptance evidence and approved test artifacts, not product remediation. Consume the existing authorization, error, lifecycle and configuration contracts as test oracles; do not invent grants or weaken contracts to make checks pass.
 
 ## Evidence Rules
 
 - Derive expected behavior from requirements, public contracts, examples, invariants, or an independent reference; never from the implementation calculation being tested.
 - Prefer a terminal durable or user-visible outcome over an intermediate status, mock call, log line, or internal method result.
-- Use golden files or snapshots only for deterministic, reviewable contracts. Updating expected output is a specification change, not test verification.
+- Use golden files or snapshots only for deterministic, reviewable contracts. Correct stale expectations against independent accepted requirements; changing required behavior needs authorization. Regenerating output from the implementation does not verify it.
 - Make setup, data allocation, execution, cleanup, and rerun behavior reproducible; preserve the first failure before retries or cleanup obscure it.
 - A passing command proves only the environment and scenarios it actually exercised. State every excluded cell and unavailable boundary.
+
+- Treat `KEEP`, `ADD`, `UPDATE`, `MERGE`, `DELETE`, and `NO_TEST` as portfolio decisions, distinct from execution results. Do not default to `ADD` when existing evidence, consolidation, retirement, or accepted residual risk is the better answer.
+- Delete or merge only when the test basis is obsolete or evidence shows that all still-required unique material behavior, failure modes, oracle strength, and useful failure localization remain covered.
+
+Product acceptance remains this workflow's outcome. Tests of custom analyzers or check launchers belong to the authorized engineering-tooling change; do not reject those controls merely because they are not business scenarios.
 
 ## Checklist
 
 ### 1. Establish the Change Boundary
 
-- [ ] Resolve the requirements, acceptance criteria, actor, protected outcome, observable contract, explicit non-goals, allowed test paths, and allowed test-documentation paths; label inferred experience qualities as assumptions.
+- [ ] Resolve the requirements, acceptance criteria, actor, protected outcome, observable contract, explicit non-goals, approved portfolio decisions, allowed test paths, and allowed test-documentation paths; label inferred experience qualities as assumptions.
 - [ ] Read applicable repository instructions and inspect Git state, untracked files, generated areas, and existing user changes before editing.
 - [ ] Detect the project-native runner, directory layout, naming, fixtures, setup, cleanup, environment configuration, and CI invocation.
+- [ ] Inventory existing tests affected by the requirement or contract and map their actual oracles before creating a new test.
 - [ ] Map each requirement to the boundary that can prove it: UI, API, CLI, message, integration, file, or durable state.
 - [ ] Identify credentials, services, accounts, ports, devices, browsers, datasets, and destructive effects required by the scenarios.
 - [ ] Return `BLOCKED` before editing when no safe target, reliable expected contract, or separable workspace exists.
@@ -45,62 +60,58 @@ Never run acceptance tests against production or an unapproved external target. 
 ### 2. Design Reproducible Acceptance Evidence
 
 - [ ] Define the protected outcome, defect class, setup, action, terminal outcome, independent oracle, expected evidence, and cleanup for every requirement.
-- [ ] Use the lowest production-shaped boundary that still proves the requirement; do not replace acceptance evidence with a unit-level implementation check or create acceptance coverage for an internal detail absent from the observable contract.
+- [ ] Confirm or derive one portfolio action per affected test and material risk. When no approved strategy exists, justify the action from impact, plausible failure, uniqueness, trust, and maintenance cost; record `NO_TEST` with existing proof, another control, or accepted residual risk.
+- [ ] **Test value and boundary:** For product tests, require every test to detect a concrete defect in this product's business logic and name the protected business outcome. Prefer E2E through user or external-system boundaries; use integration or unit tests only for business scenarios difficult to exercise reliably through E2E. Reject platform, trivial-wiring, implementation-detail, and duplicate proof with no distinct business failure signal. Engineering checks separately prove declared type, architecture, tooling or delivery constraints; validate their rejection and acceptance behavior without inventing a business-test rationale.
 - [ ] Include invalid, authorization, boundary, partial-failure, retry, idempotency, recovery, and compatibility behavior only when it can materially change the protected outcome.
 - [ ] Allocate unique or namespaced test data and control clock, randomness, locale, ordering, and concurrency where they affect reproducibility.
 - [ ] Use real dependencies or approved emulators when mocks would bypass the behavior under acceptance; pin versions and verify readiness and reset behavior.
 - [ ] For deterministic output, derive golden or diff expectations from an independent contract and keep the artifact small enough to review.
 - [ ] For nondeterministic output, assert stable invariants and semantic fields instead of normalizing away failures or snapshotting noise.
+- [ ] **UI test locators:** Use stable project-native semantic locators (roles, accessible names, labels) or explicit IDs/test hooks according to the observable contract and locale strategy. Avoid styling, position, timing, and incidental structure. Treat exact-copy assertions separately when copy is a requirement; do not require product edits solely to add hooks when a robust semantic locator exists.
+- [ ] Define the required or diagnostic gate and a review or retirement trigger when evidence is temporary, compatibility-bound, incident-specific, or coupled to a changing contract.
 
 ### 3. Implement within Test Scope
 
 - [ ] Create or update tests in the existing project layout with behavioral names and failure messages that identify the violated requirement, protected outcome, and detected defect.
+- [ ] Implement approved `MERGE` and `DELETE` actions without leaving superseded tests, fixtures, snapshots, helpers, registrations, or CI entries; preserve replacement traceability in repository-native paths, names, tags, or task evidence.
 - [ ] Reuse maintained fixtures and helpers only when their defaults and side effects remain visible; avoid a new abstraction for one scenario.
 - [ ] Make setup fail fast on missing prerequisites and make cleanup safe after success, assertion failure, timeout, cancellation, or partial setup.
 - [ ] Keep tests rerunnable and idempotent; do not depend on execution order or silently reuse state from a previous run.
 - [ ] Add the narrowest required test documentation only when contributors otherwise cannot configure, run, interpret, or clean up the new evidence.
-- [ ] Do not edit production code, weaken assertions, broaden timeouts without evidence, skip failing cases, or regenerate expected artifacts to obtain a pass.
+- [ ] Do not edit production code, weaken assertions, broaden timeouts without evidence, skip failing cases, or regenerate expected artifacts merely to obtain a pass.
 - [ ] Inspect the diff for unrelated formatting, generated churn, secrets, environment-specific paths, and changes outside the approved scope.
 
 ### 4. Execute and Preserve Evidence
 
-- [ ] Run the smallest new scenario first, then the relevant suite and required repository gate when available.
-- [ ] Record the exact command, working directory, environment class, target, versions, exit status, duration, and artifact locations.
+- [ ] Run the smallest affected scenario first, then the relevant suite and required repository gate when available; when actions only remove evidence, run the replacement or nearest retained proof.
+- [ ] Record command, working directory, environment class, target, versions, exit status, duration, artifacts, and actual scenarios executed. No selected tests or all-skipped output cannot prove acceptance.
 - [ ] Preserve the first failing output, seed, order, request, response, screenshot, diff, or durable state needed to reproduce the defect.
 - [ ] Distinguish product failure, test defect, environment failure, unavailable dependency, and flaky evidence before changing the test.
-- [ ] If the test exposes a product defect, stop modifying the implementation, retain the failing acceptance evidence, and report the smallest reproduction.
+- [ ] If a valid test exposes a product defect, retain the failing acceptance evidence and report the smallest reproduction; never repair product code. Continue independent in-scope test work when safe.
 - [ ] Verify cleanup and rerun at least the affected scenario when state ownership or idempotency is material.
 - [ ] Avoid retries unless they diagnose nondeterminism; a retry must not convert the initial failure into a silent pass.
 
 ### 5. Finalize without Overclaiming
 
-- [ ] Map every requirement and protected outcome to its test path, command, oracle, and result as `PASS`, `FAIL`, or `UNPROVEN`.
-- [ ] Use `COMPLETE` when the requested tests are created and all required acceptance evidence executes to a recorded `PASS` or `FAIL`; this verdict describes evidence completion, not product correctness.
-- [ ] Use `INCOMPLETE` when tests are created but an environment, dependency, or interrupted run prevents complete execution; state the exact missing check.
-- [ ] Use `BLOCKED` when tests cannot be created safely, requirements lack a reliable oracle, or the workspace cannot be protected.
-- [ ] Return created and changed test files, commands, evidence, cleanup result, limitations, product defects, and residual risks.
+- [ ] Map every requirement and protected outcome to its final test path or `NONE`, command or alternative control, oracle or accepted risk, and result as `PASS`, `FAIL`, `BLOCKED`, or `UNPROVEN`.
+- [ ] Reconcile planned and actual portfolio actions, including justified deviations, and report the net count of tests added, updated, merged, and deleted without treating counts as quality targets.
+- [ ] Preserve source acceptance identifiers and expected behavior independently of implementation; report selected/executed/skipped scope and never accept zero executed relevant tests as proof.
+- [ ] Use `DELIVERED` when all approved portfolio actions are implemented and required evidence records a trustworthy `PASS` or product `FAIL`, or a justified `NO_TEST` control. Unresolved test defects are not completed evidence; this verdict does not certify product correctness.
+- [ ] Use `PARTIAL` when safe work remains unfinished or environment, dependency, test defects, or interruption prevents trustworthy execution; state the exact remaining action or check.
+- [ ] Use `BLOCKED` when actions cannot be implemented safely, requirements lack a reliable oracle, or the workspace cannot be protected.
+
+## Self-Check
+
+- [ ] **Reconcile before returning.** Resolve all `PENDING`. Check coverage, contradictions, scope, cleanup and verdict/approval rules for every gap. Correct the report or authorized work. Reuse evidence matching revision, dirty changes, configuration, environment and observation window. Repeat only affected checks for changes, failures or unresolved evidence.
 
 ## Output Contract
 
-```markdown
-# Acceptance Test Build
+Use the user's language and these labels in order. State each fact once in plain, consistent terms. Prefer active sentences under 20 words, one fact each. For small tasks use one line per field. Link artifacts and omit empty tables.
 
-**Verdict:** COMPLETE | INCOMPLETE | BLOCKED
+1. **Result:** Exact skill verdict first, then supported outcome.
+2. **Scope:** Coverage, exclusions, baseline and material assumptions.
+3. **Evidence:** Skill-specific fields below. Separate facts, inferences and unverified claims.
+4. **Verification:** Checks, results, missing evidence and applicable cleanup/external state.
+5. **Completion:** `Checklist: X/Y complete` (count only `PROVEN` and `CLEARED`). `Incomplete: None` or each `UNPROVEN` reason, impact and next action. Include residual risks and required decisions.
 
-## Scope and environment
-- Requirements and approved paths
-- Runner, boundary, target, and prerequisites
-
-## Requirements matrix
-| Protected outcome | Requirement | Test | Oracle | Command | Result |
-|---|---|---|---|---|---|
-| ... | ... | ... | ... | ... | PASS / FAIL / UNPROVEN |
-
-## Changes and evidence
-- Created or changed test and documentation files
-- Exact commands, outputs, and evidence artifacts
-- Product defects preserved without repair
-
-## Cleanup, limitations, and residual risks
-State cleanup, unavailable environments, excluded cells, and remaining evidence needs.
-```
+**Skill-specific evidence:** Requirement/protected outcome → existing evidence → portfolio action → final test path or `NONE` → independent oracle/command → gate/result → retirement trigger. List changed test/documentation files, replacement evidence for consolidation/deletion, net portfolio effect, exact commands and artifacts, retained product-failure reproductions, cleanup, unavailable environments, and excluded cells. Evidence completion does not imply product correctness.

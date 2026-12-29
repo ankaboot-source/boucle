@@ -175,7 +175,16 @@ if [ -n "\${CHECKOUT_FAIL:-}" ]; then
 else
   boucle_gate_checkout_head() { :; }
 fi
+# The diff-size helpers live in lib/boucle.sh, which this harness does not
+# source: stub them (\$DIFF_LIMIT as the configured limit, \$DIFF_COUNT as
+# what the worker gate's yardstick would measure).
+boucle_diff_size_limit() { echo "\${DIFF_LIMIT:-0}"; }
+boucle_diff_size_count() { rec "diff-size-count"; echo "\${DIFF_COUNT:-0}"; }
 boucle_review_gate 7 abcdef1234567890
+# Keep boucle_review_gate's exit status the harness's own: tests assert it.
+gate_rc=\$?
+[ -z "\${BOUCLE_DIFF_SIZE_EVIDENCE:-}" ] || rec "diff-evidence \$BOUCLE_DIFF_SIZE_EVIDENCE"
+exit "\$gate_rc"
 HARNESS
   export LOG="$BATS_TEST_TMPDIR/actions.log" NOTES="$BATS_TEST_TMPDIR/notes.log"
   : > "$LOG"
@@ -339,4 +348,64 @@ diag() {
   assert_output 0
   run boucle_gate_blocked_count ''
   assert_output 0
+}
+
+# ── The diff-size fact rides the gate (#346) ──────────────────────────
+# The reviewer is told the diff size only in a gated review: the gate's head
+# checkout makes the count free, and an ungated review stays exactly what it
+# is today.
+
+@test "gate PASS with a diff-size limit: the reviewer is given the measured diff size" {
+  DIFF_LIMIT=400 DIFF_COUNT=312 GATE_STUB_CMD='true' flow_harness
+  assert_success
+  run grep -F 'diff-size-count' "$LOG"
+  assert_success
+  run grep -F 'diff-evidence 312 changed lines (limit configured: 400)' "$LOG"
+  assert_success
+}
+
+@test "gate PASS with no diff-size limit: nothing is measured, no fact is invented" {
+  DIFF_COUNT=312 GATE_STUB_CMD='true' flow_harness
+  assert_success
+  run grep -F 'diff-size' "$LOG"
+  assert_failure
+}
+
+@test "no gate command with a diff-size limit: no diff-size fact — an ungated review is unchanged" {
+  DIFF_LIMIT=400 DIFF_COUNT=312 GATE_STUB_CMD='' flow_harness
+  assert_success
+  [ ! -s "$LOG" ]
+}
+
+@test "gate FAIL with a diff-size limit: no reviewer fact is produced" {
+  # The reviewer is not invoked, so nothing is measured for it. The gate
+  # blocks (exit 1 after re-routing the issue to the worker).
+  DIFF_LIMIT=400 DIFF_COUNT=312 GATE_STUB_CMD='false' flow_harness
+  [ "$status" -eq 1 ]
+  run grep -F 'diff-size' "$LOG"
+  assert_failure
+}
+
+@test "the reviewer diff-size fact measures a real diff with the worker gate's own yardstick" {
+  FIX="$BATS_TEST_TMPDIR/evidence-repo"
+  git init -q -b main "$FIX"
+  git -C "$FIX" config user.email bot@boucle.local
+  git -C "$FIX" config user.name up-bot
+  printf '# project\n' > "$FIX/README.md"
+  git -C "$FIX" add README.md
+  git -C "$FIX" commit -qm init
+  git -C "$FIX" checkout -q -b feature
+  printf 'a\nb\nc\nd\ne\n' > "$FIX/feature.txt"
+  git -C "$FIX" add feature.txt
+  git -C "$FIX" commit -qm feature
+  TMPF=$(mktemp)
+  awk '/^boucle_review_diff_size_evidence\(\) \{/,/^}/' "$BOUCLE_HOME/lib/boucle-ci/reviewer.sh" > "$TMPF"
+  run bash -c "cd '$FIX'; source '$BOUCLE_HOME/lib/diff-size.sh'; source '$TMPF'; BOUCLE_MAX_DIFF_LINES=400 boucle_review_diff_size_evidence main feature"
+  assert_success
+  assert_output "5 changed lines (limit configured: 400)"
+  # A disabled limit (0) is not a fact to deliver.
+  run bash -c "cd '$FIX'; source '$BOUCLE_HOME/lib/diff-size.sh'; source '$TMPF'; BOUCLE_MAX_DIFF_LINES=0 boucle_review_diff_size_evidence main feature"
+  assert_success
+  assert_output ""
+  rm -f "$TMPF"
 }

@@ -1390,3 +1390,34 @@ digest_run() {
   refute_output --regexp '^metrics_coverage: unavailable'
   refute_output --partial "1501"
 }
+
+@test "digest: a gated review is told apart from an ungated one (#346)" {
+  # The reviewer health row says which gate status the reviewer was given
+  # (`gate`); the digest carries the count to the retro, which otherwise
+  # could not tell "reviewed behind a gate" from "reviewed ungated".
+  WORK="$TMP/gated-work"
+  printf '%s\n' \
+    '{"schema":3,"timestamp":"2026-10-01T10:00:00Z","issue":"4242","terminal":"done","coverage":"complete","telemetry_gap":[]}' \
+    '{"schema":3,"timestamp":"2026-10-02T10:00:00Z","issue":"777","terminal":"done","coverage":"complete","telemetry_gap":[]}' \
+    > "$TMP/gated-metrics.jsonl"
+  digest_work "$WORK" "$TMP/gated-metrics.jsonl"
+  # 4242: two reviewer runs, both told a gate PASS. 777: one ungated review.
+  printf '%s\n' \
+    '{"timestamp":"2026-10-01T09:00:00Z","role":"worker","iteration":1,"outcome":"committed"}' \
+    '{"timestamp":"2026-10-01T09:10:00Z","role":"reviewer","gate":"pass","outcome":"PASS"}' \
+    '{"timestamp":"2026-10-01T09:20:00Z","role":"reviewer","gate":"pass","outcome":"PASS"}' \
+    > "$WORK/raw/4242.jsonl"
+  printf '%s\n' \
+    '{"timestamp":"2026-10-02T09:00:00Z","role":"worker","iteration":1,"outcome":"committed"}' \
+    '{"timestamp":"2026-10-02T09:10:00Z","role":"reviewer","gate":"none","outcome":"FAIL"}' \
+    > "$WORK/raw/777.jsonl"
+  git -C "$WORK" add -A
+  git -C "$WORK" -c user.email=a@b -c user.name=a commit -q -m raw
+  git -C "$WORK" push -q origin boucle/metrics
+  run digest_run "$WORK" "$TMP/gated.md" \
+    '[{"id":4242,"title":"Gated","closed_at":"2026-10-01T00:00:00Z","labels":["boucle:done"]},{"id":777,"title":"Ungated","closed_at":"2026-10-02T00:00:00Z","labels":["boucle:done"]}]'
+  assert_success
+  run cat "$TMP/gated.md"
+  assert_output --partial '"reviews":2,"gated_reviews":2'
+  assert_output --partial '"reviews":1,"gated_reviews":0'
+}

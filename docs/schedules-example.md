@@ -44,4 +44,29 @@ Acceptance criteria:
 - The page is fully navigable by keyboard.
 ```
 
-Both ship disabled (`enabled: false`): they are examples, not defaults.
+## `fleet-patch-status.md`
+
+```markdown
+---
+cron: "0 6 * * 1"
+title: "audit: fleet patch status"
+labels: "ops"
+enabled: false
+---
+
+Audit the fleet's patch status without changing a host. This is a scheduled
+issue, not a rollout: the agent-free `ops-apply` job remains the only path
+that applies a playbook (see LOOP.md §Apply on release: `ops-apply`).
+
+Acceptance criteria:
+- Every host in `ops/inventory.yml` is reachable with the observe identity.
+- The pending security updates are listed per host, with the package names.
+- The report names any host whose host key no longer matches
+  `ops/known_hosts`; do NOT re-pin it from this issue.
+- No host is modified. A patching rollout needs a release tag, not this audit.
+```
+
+All templates ship disabled (`enabled: false`): they are examples, not
+defaults. A scheduled issue is created only when
+`BOUCLE_SCHEDULES_ENABLED=true`; that opt-in is unrelated to the ops jobs and
+NEVER gates `ops-apply`.
