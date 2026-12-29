@@ -50,6 +50,13 @@ setup() {
 # when sourced) and runs it with glab stubbed. The stub answers the schedule
 # listing from MOCK_SCHEDULES, tells a freshly created schedule apart with
 # MOCK_CREATED_ID, and records every call in SETUP_LOG.
+#
+# The double refuses what the real API refuses. GitLab returns a schedule's
+# variables only in the schedule detail (GET /pipeline_schedules/<id>): the
+# list carries none and GET /pipeline_schedules/<id>/variables is a 404. So
+# each mocked schedule carries its `variables`, like the real detail, and any
+# other GET exits 1 with GitLab's error body on stdout. MOCK_DETAIL_ERROR
+# ("500 Internal Server Error") makes the detail itself unreadable.
 run_ensure_doctor_schedule() {
   export SETUP_LOG="$BATS_TEST_TMPDIR/setup.log"
   : > "$SETUP_LOG"
@@ -65,12 +72,13 @@ run_ensure_doctor_schedule() {
     log_pass() { echo "PASS: $1"; }
     log_fail() { echo "FAIL: $1" >&2; return 1; }
     log_skip() { echo "SKIP: $1"; }
+    # glab prints the error body on stdout, the status on stderr, and exits 1.
+    http_error() { printf "{\"error\":\"%s %s\"}" "$1" "$2"; echo "glab: HTTP $1" >&2; return 1; }
     glab() {
       printf "%s\n" "$*" >> "$SETUP_LOG"
       case "$*" in
         *"-X POST /projects/1/pipeline_schedules -f"*) CREATED=1; printf "{\"id\":%s}\n" "${MOCK_CREATED_ID:-77}" ;;
         *"-X POST /projects/1/pipeline_schedules/"*) printf "{\"key\":\"BOUCLE_DOCTOR_SCHEDULE\",\"value\":\"true\"}\n" ;;
-        *"/variables") printf "%s\n" "${MOCK_SCHEDULE_VARS:-[]}" ;;
         *"/pipeline_schedules?per_page=100")
           if [ -n "${CREATED:-}" ]; then
             printf "[{\"id\":%s,\"description\":\"boucle doctor — orphan recovery\"}]\n" "${MOCK_CREATED_ID:-77}"
@@ -78,7 +86,22 @@ run_ensure_doctor_schedule() {
             printf "%s\n" "${MOCK_SCHEDULES:-[]}"
           fi
           ;;
-        *) printf "[]\n" ;;
+        *"/pipeline_schedules/"*"/variables") http_error 404 "Not Found" ;;
+        *"/pipeline_schedules/"*)
+          call="$*"
+          route="${call##*/pipeline_schedules/}"
+          known="${MOCK_SCHEDULES:-[]}"
+          if [ -n "${CREATED:-}" ] && [ "$route" = "${MOCK_CREATED_ID:-77}" ]; then
+            known="[{\"id\":${MOCK_CREATED_ID:-77},\"description\":\"boucle doctor — orphan recovery\"}]"
+          fi
+          detail=$(printf "%s" "$known" | jq -c --argjson id "$route" ".[] | select(.id == \$id)" 2> /dev/null)
+          if [ -n "$detail" ] && [ -z "${MOCK_DETAIL_ERROR:-}" ]; then
+            printf "%s\n" "$detail"
+          else
+            http_error "${MOCK_DETAIL_ERROR%% *}" "${MOCK_DETAIL_ERROR#* }"
+          fi
+          ;;
+        *) http_error 404 "Not Found" ;;
       esac
     }
     eval "$(awk "/^ensure_doctor_schedule\\(\\) \\{/{p=1} p{print} p&&/^\\}/{exit}" bin/setup)"
@@ -108,10 +131,29 @@ run_ensure_doctor_schedule() {
 
 @test "setup: a schedule that already carries the variable is left alone" {
   run_ensure_doctor_schedule \
-    MOCK_SCHEDULES='[{"id":664,"description":"boucle doctor — orphan recovery","cron":"0 * * * *"}]' \
-    MOCK_SCHEDULE_VARS='[{"key":"BOUCLE_DOCTOR_SCHEDULE","value":"true"}]'
+    MOCK_SCHEDULES='[{"id":664,"description":"boucle doctor — orphan recovery","cron":"0 * * * *","variables":[{"key":"BOUCLE_DOCTOR_SCHEDULE","value":"true"}]}]'
   assert_success
   assert_output --partial "SKIP: doctor schedule (ID: 664) already carries BOUCLE_DOCTOR_SCHEDULE=true"
+  run grep -c -- '-X POST' "$SETUP_LOG"
+  assert_output "0"
+}
+
+@test "setup: the marker is read from the schedule detail, never from a /variables route" {
+  run_ensure_doctor_schedule \
+    MOCK_SCHEDULES='[{"id":664,"description":"boucle doctor — orphan recovery","variables":[{"key":"BOUCLE_DOCTOR_SCHEDULE","value":"true"}]}]'
+  assert_success
+  run grep -c 'api --hostname gitlab.example /projects/1/pipeline_schedules/664$' "$SETUP_LOG"
+  assert_output "1"
+  run grep -c -- '/pipeline_schedules/664/variables' "$SETUP_LOG"
+  assert_output "0"
+}
+
+@test "setup: an unreadable schedule detail is reported, never treated as unmarked" {
+  run_ensure_doctor_schedule \
+    MOCK_SCHEDULES='[{"id":664,"description":"boucle doctor — orphan recovery"}]' \
+    MOCK_DETAIL_ERROR="500 Internal Server Error"
+  assert_failure
+  assert_output --partial "FAIL: doctor schedule (ID: 664) is listed but its detail is unreadable"
   run grep -c -- '-X POST' "$SETUP_LOG"
   assert_output "0"
 }
@@ -137,13 +179,23 @@ run_doctor_schedule_check() {
     pass() { echo "pass: $1" >> "$DOCTOR_LOG"; }
     warn() { echo "warn: $1" >> "$DOCTOR_LOG"; }
     fail() { echo "fail: $1" >> "$DOCTOR_LOG"; }
+    # glab prints the error body on stdout, the status on stderr, and exits 1.
+    http_error() { printf "{\"error\":\"%s %s\"}" "$1" "$2"; echo "glab: HTTP $1" >&2; return 1; }
+    # The double refuses what the real API refuses: the schedule list carries
+    # no variables, GET /pipeline_schedules/<id>/variables is a 404, and the
+    # schedule detail alone returns them (from MOCK_SCHEDULES).
     glab() {
       case "$*" in
         *"/variables/BOUCLE_DOCTOR_STRICT_SCHEDULE") printf "%s\n" "${MOCK_STRICT_VAR:-{\"message\":\"404 Not Found\"}}" ;;
         *"/pipeline_schedules?per_page=100") printf "%s\n" "${MOCK_SCHEDULES:-[]}" ;;
-        *"/pipeline_schedules/664/variables") printf "%s\n" "${MOCK_SCHEDULE_VARS:-[]}" ;;
-        *"/pipeline_schedules/"*"/variables") printf "[]\n" ;;
-        *) printf "[]\n" ;;
+        *"/pipeline_schedules/"*"/variables") http_error 404 "Not Found" ;;
+        *"/pipeline_schedules/"*)
+          call="$*"
+          route="${call##*/pipeline_schedules/}"
+          detail=$(printf "%s" "${MOCK_SCHEDULES:-[]}" | jq -c --argjson id "$route" ".[] | select(.id == \$id)" 2> /dev/null)
+          if [ -n "$detail" ]; then printf "%s\n" "$detail"; else http_error 404 "Not Found"; fi
+          ;;
+        *) http_error 404 "Not Found" ;;
       esac
     }
     eval "$(awk "/^doctor_schedule_check\\(\\) \\{/{p=1} p{print} p&&/^\\}/{exit}" bin/doctor)"
@@ -162,8 +214,7 @@ run_doctor_schedule_check() {
 
 @test "doctor: other active schedules are reported when the strict mode is off" {
   run_doctor_schedule_check \
-    MOCK_SCHEDULES='[{"id":597,"description":"instagram","active":true},{"id":664,"description":"boucle doctor — orphan recovery","active":true}]' \
-    MOCK_SCHEDULE_VARS='[{"key":"BOUCLE_DOCTOR_SCHEDULE","value":"true"}]'
+    MOCK_SCHEDULES='[{"id":597,"description":"instagram","active":true},{"id":664,"description":"boucle doctor — orphan recovery","active":true,"variables":[{"key":"BOUCLE_DOCTOR_SCHEDULE","value":"true"}]}]'
   assert_success
   run grep -c '^pass: doctor schedule marked' "$DOCTOR_LOG"
   assert_output "1"
@@ -171,10 +222,20 @@ run_doctor_schedule_check() {
   assert_output "1"
 }
 
+@test "doctor: strict mode with a marked schedule reports no failure" {
+  run_doctor_schedule_check \
+    MOCK_STRICT_VAR='{"key":"BOUCLE_DOCTOR_STRICT_SCHEDULE","value":"true"}' \
+    MOCK_SCHEDULES='[{"id":597,"description":"instagram","active":true},{"id":664,"description":"boucle doctor — orphan recovery","active":true,"variables":[{"key":"BOUCLE_DOCTOR_SCHEDULE","value":"true"}]}]'
+  assert_success
+  run grep -c '^fail:' "$DOCTOR_LOG"
+  assert_output "0"
+  run grep -c '^pass: doctor schedule marked' "$DOCTOR_LOG"
+  assert_output "1"
+}
+
 @test "doctor: the doctor's own schedule alone is not worth a warning" {
   run_doctor_schedule_check \
-    MOCK_SCHEDULES='[{"id":664,"description":"boucle doctor — orphan recovery","active":true}]' \
-    MOCK_SCHEDULE_VARS='[{"key":"BOUCLE_DOCTOR_SCHEDULE","value":"true"}]'
+    MOCK_SCHEDULES='[{"id":664,"description":"boucle doctor — orphan recovery","active":true,"variables":[{"key":"BOUCLE_DOCTOR_SCHEDULE","value":"true"}]}]'
   assert_success
   run grep -c '^warn:' "$DOCTOR_LOG"
   assert_output "0"
