@@ -6,10 +6,12 @@
 
 ## 1. Identity
 
-Boucle is a **loop engineering** tool for **Product Builders**. It turns a
-forge issue (GitLab or GitHub) into a deployed product, without
-continuous human intervention — the human stays in the loop at decision
-points (spec validation, MR/PR approval).
+Boucle is an AI **product factory** for **Product Builders** — **loop
+engineering** is the name for how it works. It turns a forge issue (GitLab or
+GitHub) into a deployed product, without continuous human intervention — the
+human stays in the loop at decision points (spec validation, MR/PR approval).
+Where most agents stop at a merge request, boucle merges (serially), deploys
+and verifies production.
 
 Boucle **lowers the barrier to entry** for building websites and applications,
 while integrating with **developer CI/CD practices**. Unlike SaaS platforms
