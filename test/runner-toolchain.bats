@@ -179,8 +179,9 @@ import sys, yaml
 d = yaml.safe_load(open(".gitlab-ci.yml"))
 img = d["build-site"].get("image")
 if img is not None:
-    print("build-site pins image=%r; it runs `npm ci && npm run build` and a "
-          "bare node slim image has no make/g++ for node-gyp" % img)
+    print("build-site pins image=%r; it runs the default build "
+          "(`boucle-build`) and a bare node slim image has no make/g++ for "
+          "node-gyp" % img)
     sys.exit(1)
 PY
   assert_success
