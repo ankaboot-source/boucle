@@ -228,3 +228,31 @@ PY
   run grep -q 'moli glab gh jcode merman-cli' "$DOCKERFILE"
   assert_success
 }
+
+# ── node: installed only when a command needs it ────────────────────────
+
+@test "preview: enabling it no longer forces a Node install" {
+  # Rendering runs through Moli (a static binary) + curl + the forge APIs:
+  # nothing on the preview path executes node/npm/npx. The Node gate must
+  # therefore not look at BOUCLE_PREVIEW_DISABLE, or a consumer whose build
+  # and deploy need neither npm nor wrangler still downloads a toolchain.
+  need_yaml
+  local gate="$BATS_TEST_TMPDIR/gate.sh"
+  run python3 - "$gate" <<'PY'
+import sys, yaml
+script = yaml.safe_load(open(".gitlab-ci.yml"))["default"]["before_script"][0]
+gate = script.split("_NEED_NODE=0", 1)[1].split('if [ "$_NEED_NODE" = "1" ]', 1)[0]
+if "BOUCLE_PREVIEW_DISABLE" in gate:
+    print("the Node gate still triggers on BOUCLE_PREVIEW_DISABLE")
+    sys.exit(1)
+with open(sys.argv[1], "w") as fh:
+    fh.write("_NEED_NODE=0\n" + gate + '\nprintf "NEED_NODE=%s\\n" "$_NEED_NODE"\n')
+PY
+  assert_success
+  run env BOUCLE_BUILD_CMD="hugo --minify" \
+    BOUCLE_DEPLOY_CMD="rsync -a public/ host:/srv" \
+    BOUCLE_PREVIEW_DISABLE=false \
+    bash "$gate"
+  assert_success
+  assert_output "NEED_NODE=0"
+}
