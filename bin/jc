@@ -1257,25 +1257,97 @@ trim_notes() {
 # Role instructions live in .jcode/agents/<role>.md (system prompt,
 # loaded via .jcode/prompt-overlay.md).
 # The user prompt below only adds issue-specific context to avoid duplication.
-# select_lessons <file> <keywords> — pull the lessons matching the issue.
-#
-# Returns the matching lesson blocks (number + title + ❌ + ✅), capped so one
-# source cannot crowd out the other. Empty when the file is absent or nothing
-# matches; the caller decides whether to fall back to a default set.
+# select_lessons <file> <body> [max_entries=5] [max_lines=80]
+# Prints the whole entries of <file> a prompt carries. The rule (LOOP.md
+# § "Which lessons a prompt carried"): entries retired by pruned, merged_into
+# or enforced_by are never printed; a keyword is a token of the body, 4
+# characters or more with 4 letters or more, outside the stop list; in a file
+# of 20 injectable entries or more a keyword in more than a fifth of them is
+# dropped; an entry is a candidate when 2 distinct keywords occur in it and
+# 1 of them in its title; entries are ranked by keyword count, ties to the
+# higher number; at most max_entries whole entries within max_lines lines.
+# Empty for a missing file, an empty body or no candidate. Always exits 0.
+# mawk: no IGNORECASE, no word-boundary escapes — lower-casing is explicit
+# and matching is token equality.
 select_lessons() {
-  local file="$1" keywords="$2" cap="${3:-80}"
+  local file="$1" body="$2" maxe="${3:-5}" maxl="${4:-80}"
   [ -f "$file" ] || return 0
-  [ -n "$keywords" ] || return 0
-  grep -iqE "$keywords" "$file" 2> /dev/null || return 0
-  awk -v kw="$keywords" '
-    BEGIN { IGNORECASE=1 }
-    /^[0-9]+:/ {
-      if (buf && buf ~ kw) print buf;
-      buf = $0 "\n"; next
+  [ -n "$body" ] || return 0
+  printf '%s\n' "$body" | awk -v maxe="$maxe" -v maxl="$maxl" '
+    BEGIN {
+      n = 0; m = 0; body = ""
+      split("about above after again against all also although always am an and any are as at be because been before being below between both but by can could did do does doing down else ever every for from further had has have having he her here hers him his how however if in into is it its itself just may me might more most much must my neither never no nor not of off on once only or other ought our ours out over own same shall she should since so some such than that the their theirs them then there these they this those though through to too under until up upon us very was we were what when where which while who whom whose why will with within would you your yours issue issues please thanks thank", s, " ")
+      for (i in s) stop[s[i]] = 1
     }
-    { buf = buf $0 "\n" }
-    END { if (buf && buf ~ kw) print buf }
-  ' "$file" 2> /dev/null | head -"$cap" || true
+    # First input: the lessons file. Second input ("-"): the issue body.
+    FILENAME != "-" && /^[0-9]+:/ {
+      if (n > 0) finish()
+      n++
+      id[n] = $0; sub(/:.*/, "", id[n])
+      text[n] = $0 "\n"; title[n] = ""; skip[n] = 0
+      next
+    }
+    FILENAME != "-" {
+      if (n < 1) next
+      text[n] = text[n] $0 "\n"
+      if ($0 ~ /^[ \t]+(pruned|merged_into|enforced_by):/) skip[n] = 1
+      if (title[n] == "" && $0 ~ /^[ \t]+title:[ \t]*/) {
+        title[n] = $0; sub(/^[ \t]+title:[ \t]*/, "", title[n])
+      }
+      next
+    }
+    { body = body $0 "\n" }
+    function finish() {
+      if (skip[n]) return
+      inj[++m] = n
+      lower = tolower(text[n]); gsub(/[^a-z0-9_]+/, " ", lower)
+      c = split(lower, tk, " ")
+      for (i = 1; i <= c; i++) bt[n, tk[i]] = 1
+      lower = tolower(title[n]); gsub(/[^a-z0-9_]+/, " ", lower)
+      c = split(lower, tk, " ")
+      for (i = 1; i <= c; i++) tt[n, tk[i]] = 1
+      nlines[n] = split(text[n], tl, "\n") - 1
+    }
+    END {
+      if (n > 0) finish()
+      lower = tolower(body); gsub(/[^a-z0-9_]+/, " ", lower)
+      c = split(lower, tk, " ")
+      for (i = 1; i <= c; i++) {
+        t = tk[i]
+        if (length(t) < 4 || t in stop || seen[t]++) continue
+        u = t; if (gsub(/[a-z]/, "", u) < 4) continue
+        kw[++nk] = t
+      }
+      for (i = 1; i <= nk; i++) {
+        cnt = 0
+        for (j = 1; j <= m; j++) if ((inj[j], kw[i]) in bt) cnt++
+        if (m >= 20 && cnt > 0.2 * m) delete keep[kw[i]]; else keep[kw[i]] = 1
+      }
+      for (j = 1; j <= m; j++) {
+        e = inj[j]; hits = 0; thits = 0
+        for (i = 1; i <= nk; i++) if (kw[i] in keep) {
+          if ((e, kw[i]) in bt) hits++
+          if ((e, kw[i]) in tt) thits++
+        }
+        if (hits >= 2 && thits >= 1) { nc++; ce[nc] = e; ch[nc] = hits }
+      }
+      for (i = 1; i <= nc; i++) {
+        best = i
+        for (j = i + 1; j <= nc; j++) {
+          if (ch[j] > ch[best] || (ch[j] == ch[best] && id[ce[j]] + 0 > id[ce[best]] + 0)) best = j
+        }
+        tmp = ce[i]; ce[i] = ce[best]; ce[best] = tmp
+        tmp = ch[i]; ch[i] = ch[best]; ch[best] = tmp
+      }
+      out = 0; total = 0
+      for (i = 1; i <= nc && out < maxe; i++) {
+        e = ce[i]
+        if (total + nlines[e] > maxl) continue
+        printf "%s", text[e]
+        out++; total += nlines[e]
+      }
+    }
+  ' "$file" - 2> /dev/null || true
 }
 
 # select_default_lessons <file> — the critical set, when nothing matched.
@@ -1291,15 +1363,17 @@ select_default_lessons() {
   # principles. Keep the whole entry, header through last body line.
   awk '
     BEGIN { split("1 2 5 6 99", w, " "); for (i in w) want[w[i]] = 1 }
+    /^[[:space:]]+(pruned|merged_into|enforced_by):/ { skip = 1 }
     /^[0-9]+:/ {
-      if (keep && buf) printf "%s", buf
+      if (keep && !skip && buf) printf "%s", buf
       num = $0; sub(/:.*/, "", num)
       keep = (num in want)
       buf = keep ? $0 "\n" : ""
+      skip = 0
       next
     }
     { if (keep) buf = buf $0 "\n" }
-    END { if (keep && buf) printf "%s", buf }
+    END { if (keep && !skip && buf) printf "%s", buf }
   ' "$file" 2> /dev/null | head -40 || true
 }
 
@@ -1307,10 +1381,10 @@ select_default_lessons() {
 #
 # WHICH lessons this prompt carries, written where the health record can read
 # it. Boucle measures the SIZE of its prompt (prompt_chars, the trim ladder)
-# and never the effect of its contents: select_lessons is a keyword grep over
-# a 158k file capped at 80 lines, and nothing recorded what came back. An
-# entry that is never selected is dead weight; one selected on every issue
-# belongs in the system prompt rather than in a retrieval pass; and neither is
+# and never the effect of its contents: select_lessons applies the keyword rule
+# of LOOP.md § "Which lessons a prompt carried", and nothing recorded what came
+# back. An entry that is never selected is dead weight; one selected on every
+# issue belongs in the system prompt rather than in a retrieval pass; and neither is
 # visible without this. health.jsonl is already the join table between what a
 # run was given and how it went — this adds the other half of "was given".
 #
@@ -1329,6 +1403,9 @@ select_default_lessons() {
 # different runs that an empty or short list alone cannot tell apart.
 record_lessons_injected() {
   local source="$1" engine_block="$2" local_block="$3"
+  # No state dir (e.g. a prompt test that does not set STATE_DIR): nowhere to
+  # record, so skip rather than write to a bare "/.lessons-injected".
+  [ -n "${STATE_DIR:-}" ] || return 0
   local ids
   ids=$(
     {
@@ -1543,9 +1620,9 @@ MERGE CONFLICT from a previous iteration: the branch conflicted when rebasing on
 Lesson candidate from the reviewer (emitted at escalation — the loop could not solve this issue automatically). The reviewer believes the failure pattern is a CLASS of mistake worth a LESSONS.yml entry. Validate it:
 
 1. Read the candidate below.
-2. Run the four-point admission test from AGENTS.md (class-not-instance, recurrence-without-the-doc, stable, not-already-covered). State on stdout which tests it passes/fails.
-3. Merge the candidate into a COPY of LESSONS.yml and run \`bin/check-lessons <copy>\`. If it passes (no format errors, no duplicate > 0.6 overlap), commit the entry to LESSONS.yml in the same MR as your code changes. Use the next available number (or reuse a pruned/merged gap if the class is identical).
-4. If it fails the admission test OR bin/check-lessons rejects it, do NOT commit it. State on stdout why (which test failed, or the check-lessons error). Remove the candidate file (\`rm .boucle-state/\${BOUCLE_ISSUE}/lesson-candidate.yml\`).
+2. Check the three conditions from AGENTS.md (a class not an instance, stable, not already covered by a prompt lesson or an \`enforced_by\` entry). State on stdout which conditions hold/fail.
+3. Check the candidate's \`form\`. If \`form: check\`: write the check the candidate names (\`check:\`), prove it fails on the instance in \`fails-on\`, cite \`lesson #<N>\` in it, add the \`enforced_by\` entry, and run \`bin/check-lessons\` on a copy of LESSONS.yml holding the entry. If \`form: prompt\`: merge the candidate into a copy of LESSONS.yml and run \`bin/check-lessons <copy>\`. If it passes (no format errors, no duplicate > 0.6 overlap), commit the entry to LESSONS.yml in the same MR as your code changes. Use the next available number (or reuse a pruned/merged gap if the class is identical).
+4. If a condition fails OR bin/check-lessons rejects it, do NOT commit it. State on stdout why (which condition failed, or the check-lessons error). If bin/check-lessons reports the cap is reached, make room first (enforce a lesson a check can decide, merge two lessons that state the same rule, or prune one that no longer applies) — do NOT remove the candidate for a cap rejection. Otherwise remove the candidate file (\`rm .boucle-state/\${BOUCLE_ISSUE}/lesson-candidate.yml\`).
 5. Never silently drop the candidate — always say what you did with it.
 
 ---
@@ -1573,7 +1650,7 @@ ${LESSON_CANDIDATE_CONTENT}
       # Premature-lesson risk is carried by the MR gate, not by the prompt: if
       # this iteration fails too, its code never merges and neither does the
       # lesson. The reviewer already validates entries against the admission
-      # test and may require removal.
+      # conditions and may require removal.
       if [ "${BOUCLE_ITERATION:-1}" -gt 1 ]; then
         # Which file may this worker write? At a consumer root LESSONS.yml is
         # the consumer's own; in the engine repo both paths are one file.
@@ -1583,10 +1660,12 @@ ${LESSON_CANDIDATE_CONTENT}
           lessons_scope="engine"
         fi
         prompt="${prompt}
-**Refinement (you are recovering a failed iteration).** This is iteration ${BOUCLE_ITERATION}: a previous attempt on this issue did not land. Once your fix is in place, ask whether what went wrong was a CLASS of mistake that would recur without a lesson — the failure trace is in iterations.md and in state.md's \`Tried and rejected\`.
+**Refinement (you are recovering a failed iteration).** This is iteration ${BOUCLE_ITERATION}: a previous attempt on this issue did not land. Once your fix is in place, ask whether what went wrong was a CLASS of mistake (not a one-off) — the failure trace is in iterations.md and in state.md's \`Tried and rejected\`.
 
-- If it was a one-off now fixed in code: emit NOTHING. The code fix prevents recurrence; silence is honest and is the expected outcome most of the time.
-- If it passes the four-point admission test from AGENTS.md (class-not-instance, recurrence-without-the-doc, stable, not-already-covered), record it as described below, in THIS MR, and say on stdout which tests it passes."
+- If it is a one-off now fixed in code: emit NOTHING. The code fix prevents recurrence; silence is honest and is the expected outcome most of the time.
+- If it is a class that is stable and not already covered by a lesson or a check: walk the admission path from AGENTS.md in order and stop at the first step that applies. (1) Code prevents it: fix the code, no lesson. (2) A command detects it: write or extend a deterministic check and record the class as an \`enforced_by\` entry (title, enforced_by, reason). (3) Neither: add a prompt lesson (title, ❌, ✅). Record it in THIS MR and say on stdout which step applies and why. If \`bin/check-lessons\` reports the cap is reached, make room first: enforce a lesson with a check, merge two lessons that state the same rule, or prune one that no longer applies.
+
+If the reviewer's feedback names a lesson as violated although it was in the previous prompt, a text rule did not prevent the mistake: walk the admission path from step 2 (a check), unless no command can decide that \`❌\`. A lesson the reviewer declared violated is named on its verdict's \`Violated lessons:\` line (\`e<N>\` for an engine lesson, \`l<N>\` for a lesson of this repository's own file); \`none\` declares no violation."
         if [ "$lessons_scope" = "repo" ]; then
           prompt="${prompt}
 
@@ -1798,26 +1877,29 @@ The descriptions above may also cover raster images ADDED OR MODIFIED BY THE PR 
       fi
       # Lesson candidate emission at escalation (reviewer-only):
       # At MAX_ITERATION, tell the reviewer to emit a lesson candidate on
-      # stdout if the failure pattern passes the four-point admission test.
+      # stdout if the failure pattern passes the admission conditions.
       # CI scrapes it to .boucle-state/<issue>/lesson-candidate.yml. Never
       # in the verdict comment — the candidate is machine food.
       if [ "${BOUCLE_ITERATION:-1}" -ge "${BOUCLE_MAX_ITERATIONS:-5}" ]; then
         prompt="${prompt}
 
-**Lesson candidate (escalation):** this is the final iteration (BOUCLE_ITERATION=\${BOUCLE_ITERATION} >= BOUCLE_MAX_ITERATIONS=\${BOUCLE_MAX_ITERATIONS}). The loop is about to escalate to boucle:human. If the failure pattern you observed is a CLASS of mistake (not a one-off) that would recur without a lesson, emit a lesson candidate on STDOUT (not in the verdict comment). Print this block:
+**Lesson candidate (escalation):** this is the final iteration (BOUCLE_ITERATION=\${BOUCLE_ITERATION} >= BOUCLE_MAX_ITERATIONS=\${BOUCLE_MAX_ITERATIONS}). The loop is about to escalate to boucle:human. If the failure pattern you observed is a CLASS of mistake (not a one-off), emit a lesson candidate on STDOUT (not in the verdict comment). Set \`form: check\` when a command can detect the class (code cannot prevent it); \`form: prompt\` only when no command can decide the ❌. Print this block:
 
 ## Lesson candidate
-title: <short label>
-❌: DO NOT <anti-pattern>
-✅: DO <correct pattern>
+title: <short label for the class of mistake>
+form: <check|prompt>
+check: <path of the check, relative to the repository root — form: check only>
+fails-on: <the bad instance the check fails on — form: check only>
+❌: DO NOT <anti-pattern — form: prompt only>
+✅: DO <correct pattern — form: prompt only>
+why-no-check: <one sentence: why no command can decide this ❌ — form: prompt only>
 admission:
-  - class-not-instance: <why>
-  - recurrence: <why>
-  - stable: <why>
-  - not-already-covered: <why>
+  - class-not-instance: <why this is a class>
+  - stable: <why it is stable>
+  - not-already-covered: <why no existing lesson or check covers it>
 ## End lesson candidate
 
-Apply the four-point admission test from AGENTS.md. If no candidate passes, emit nothing — silence is honest. Post your verdict FIRST, then emit the candidate."
+Apply the admission conditions from AGENTS.md (a class not an instance, stable, not already covered by a prompt lesson or an \`enforced_by\` entry). If no candidate passes, emit nothing — silence is honest. Post your verdict FIRST, then emit the candidate."
       fi
       ;;
     e2e)
@@ -1921,21 +2003,9 @@ No proposal text was provided (BOUCLE_RETRO_PROPOSAL empty). Abort cleanly: stat
         local_lessons="/nonexistent"
       fi
 
-      # Extract keywords from the issue body (lowercase, alphanumeric,
-      # deduplicated, max 20) and match both sources against them.
-      local keywords=""
-      if [ -n "${BOUCLE_ISSUE_BODY:-}" ]; then
-        keywords=$(printf '%s' "$BOUCLE_ISSUE_BODY" \
-          | tr '[:upper:]' '[:lower:]' \
-          | grep -oE '[a-z]{4,}' \
-          | sort -u \
-          | head -20 \
-          | paste -sd'|' - 2> /dev/null || echo "")
-      fi
-
       local engine_block local_block
-      engine_block=$(select_lessons "$engine_lessons" "$keywords" 80)
-      local_block=$(select_lessons "$local_lessons" "$keywords" 40)
+      engine_block=$(select_lessons "$engine_lessons" "${BOUCLE_ISSUE_BODY:-}" 5 80)
+      local_block=$(select_lessons "$local_lessons" "${BOUCLE_ISSUE_BODY:-}" 5 40)
       # Nothing matched anywhere: fall back to the engine's critical set, so a
       # run is never left with no operating principles at all.
       local lessons_source="matched"

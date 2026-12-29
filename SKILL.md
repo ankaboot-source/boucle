@@ -356,6 +356,7 @@ harness MUST use the markers correctly or dispatch will misroute its writes.
 | `## Depends on` | section header | bin/lib/depends-on.sh:57,61 (awk fallback) | Fallback parsing of dependencies when the `<!-- boucle:depends-on -->` marker is absent. Mirrors the `## Parent issue` pattern. |
 | `## Approach` | section header in `state.md` | worker.sh:482 (sed extraction), :551 (MR description) | The worker's implementation approach, extracted from `state.md` into the MR description. The reviewer reads it to verify doc conformance. |
 | `VERDICT: PASS\|FAIL\|UNCERTAIN` | line-anchored (`^VERDICT:`) | reviewer.sh:299,320,358,363; e2e.sh (same pattern) | The verdict line. MUST be start-of-line anchored in greps (LESSONS.yml lesson #41) — an unanchored grep matches shell traces containing the substring. |
+| `Violated lessons: <ids \| none>` | line-anchored (`^Violated lessons:`), right after the `VERDICT:` line | reviewer agent; reviewer.sh (parse, reviewer outcome row) | The lessons in the reviewer's prompt whose ❌ the work reproduces, as `e<N>` or `l<N>` ids. Written on every verdict; `none` is a declared run, an absent line an undeclared one. Recorded on the reviewer's health row (`violated`, `violations_declared`) and in the metrics row (`violations`, `violations_n`, `runs_violations_declared`, `runs_pass_with_violations`). |
 | `BOT_JUST_ASSIGNED` | assignee-change detection | dispatch.sh:504-539 | The unconditional "re-queue after boucle:human" mechanism (§4.1). Detected from `.changes.assignees` on the `issue update` webhook, not from a comment. A human comment also re-queues, but only to triage when no worker work exists on the issue. |
 | Emoji `thumbsup` `heart` `rocket` `tada` | emoji award on a Note | dispatch.sh (`BOUCLE_SPEC_APPROVAL_EMOJIS="thumbsup heart rocket tada"`) | Spec approval + needs-info re-trigger. Valid on an issue at `boucle:spec-review` (approve spec) or `boucle:needs-info` (re-trigger after action). MR approval is the native Approve button, NOT an emoji. |
 | Emoji `eyes` (👀) | emoji award on an **Issue** | written by triage.sh (`ack_issue_taken`, `BOUCLE_ACK_EMOJI="eyes"`); discarded by dispatch.sh | **Bot → human** acknowledgement: triage has picked the issue up. The only signal boucle writes as a reaction; deliberately outside the spec-approval set so it can never read as approval. Carries no routing meaning in either direction — dispatch skips issue-level 👀 events (§4.8). |
@@ -686,7 +687,7 @@ and may produce conflicts with in-flight MRs.
 - **Dogfood suspended.** The engine repo no longer dogfoods on a consumer
   (the origin site was split out). Dogfooding will resume via a dedicated test
   consumer once the engine/consumer separation is stable. Until then, the
-  73 LESSONS.yml lessons catalog the forward-looking operating principles; new classes of bugs are
+  lessons in `LESSONS.yml` catalog the forward-looking operating principles; new classes of bugs are
   discovered on real consumers. (CONTEXT.md §1.)
 - **Lesson numbering drift.** AGENTS.md has duplicate lesson numbers (#17,
   #22, #23, #24, #27, #28, #29, #41, #42, #47 appear twice). The doc's own rule
@@ -823,7 +824,7 @@ of truth for the format. To produce a boucle-valid message:
 | Template | Purpose |
 |---|---|
 | `templates/triage.md` | Triage comment (marker + unfolded TL;DR, Diagram, Questions and optional Creative proposals and Consequences; then a collapsed "Detailed spec" `<details>` block holding Analysis and one `## Criteria` section — acceptance, must-haves, non-goals; and one collapsed `## Metadata` section: impacts, impacted files, size, validation, disposition) |
-| `templates/verdict-reviewer.md` | Reviewer verdict (marker + VERDICT:) |
+| `templates/verdict-reviewer.md` | Reviewer verdict (marker + VERDICT: + Violated lessons:) |
 | `templates/verdict-e2e.md` | E2e verdict (marker + VERDICT:) |
 | `templates/state.md` | state.md seed (Goal, Approach, Tried and rejected, Awaiting human) |
 | `templates/iterations.md` | iterations.md seed |

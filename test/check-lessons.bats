@@ -371,3 +371,132 @@ EOF
   [[ "$output" == *"duplicate key \"✅\""* ]]
   rm -f "$tmp"
 }
+
+# ── enforced_by entries and the 121 injectable cap ──
+# A lesson a deterministic check enforces has title + enforced_by + reason
+# (no ❌/✅) and is never injected into prompts. Injectable lessons are capped.
+
+# enforced_root <python-mutation> [check-path] [check-content] [wire]
+#   A temp root holding a mutated copy of the real LESSONS.yml and a check.
+#   check-path defaults to bin/check-foo; check-content defaults to a script
+#   citing lesson #18; wire="no" omits the Makefile that wires the check.
+enforced_root() {
+  local mutation="$1"
+  local check_path="${2:-bin/check-foo}"
+  local check_content="${3:-}"
+  local wire="${4:-yes}"
+  local root; root=$(mktemp -d)
+  cp "$LESSONS" "$root/LESSONS.yml"
+  python3 -c "
+import yaml
+with open('$root/LESSONS.yml') as f: d = yaml.safe_load(f)
+$mutation
+with open('$root/LESSONS.yml','w') as f: yaml.dump(d, f, allow_unicode=True, sort_keys=True)
+"
+  if [ "$wire" != "no" ]; then
+    printf 'lint:\n\t@%s\n' "$check_path" > "$root/Makefile"
+  fi
+  mkdir -p "$root/$(dirname "$check_path")"
+  if [ -n "$check_content" ]; then
+    printf '%s\n' "$check_content" > "$root/$check_path"
+  else
+    printf '#!/usr/bin/env bash\n# Enforces lesson #18.\nexit 0\n' > "$root/$check_path"
+  fi
+  printf '%s\n' "$root"
+}
+
+@test "check-lessons accepts an enforced entry wired into make check" {
+  root=$(enforced_root "d[18] = {'title': 'T', 'enforced_by': 'bin/check-foo', 'reason': 'R'}")
+  run bash -c "cd '$root' && python3 '$CHECK' LESSONS.yml"
+  [ "$status" -eq 0 ]
+  rm -rf "$root"
+}
+
+@test "check-lessons fails when an enforced lesson lacks reason" {
+  root=$(enforced_root "d[18] = {'title': 'T', 'enforced_by': 'bin/check-foo'}")
+  run bash -c "cd '$root' && python3 '$CHECK' LESSONS.yml"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'#18: enforced lesson missing "reason"'* ]]
+  rm -rf "$root"
+}
+
+@test "check-lessons fails when an enforced lesson carries ❌ or ✅" {
+  root=$(enforced_root "d[18] = {'title': 'T', 'enforced_by': 'bin/check-foo', 'reason': 'R', '❌': 'DO NOT x'}")
+  run bash -c "cd '$root' && python3 '$CHECK' LESSONS.yml"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"must not carry"* ]]
+  rm -rf "$root"
+}
+
+@test "check-lessons fails when the enforced_by file is missing" {
+  root=$(enforced_root "d[18] = {'title': 'T', 'enforced_by': 'bin/nope', 'reason': 'R'}")
+  run bash -c "cd '$root' && python3 '$CHECK' LESSONS.yml"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"#18: enforced_by path is missing or not a regular file: bin/nope"* ]]
+  rm -rf "$root"
+}
+
+@test "check-lessons fails when the check does not cite the lesson" {
+  root=$(enforced_root "d[18] = {'title': 'T', 'enforced_by': 'bin/check-foo', 'reason': 'R'}" "bin/check-foo" "# no citation")
+  run bash -c "cd '$root' && python3 '$CHECK' LESSONS.yml"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'does not cite "lesson #18"'* ]]
+  rm -rf "$root"
+}
+
+@test "check-lessons fails when the check is not wired" {
+  root=$(enforced_root "d[18] = {'title': 'T', 'enforced_by': 'tools/check-foo', 'reason': 'R'}" "tools/check-foo" "" "no")
+  run bash -c "cd '$root' && python3 '$CHECK' LESSONS.yml"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"is not wired into make check"* ]]
+  rm -rf "$root"
+}
+
+@test "check-lessons --against does not check wiring" {
+  root=$(enforced_root "d[18] = {'title': 'T', 'enforced_by': 'tools/check-foo', 'reason': 'R'}" "tools/check-foo" "" "no")
+  run bash -c "cd '$root' && python3 '$CHECK' LESSONS.yml --against '$LESSONS'"
+  [ "$status" -eq 0 ]
+  rm -rf "$root"
+}
+
+@test "check-lessons rejects an enforced_by path that is not relative" {
+  root=$(enforced_root "d[18] = {'title': 'T', 'enforced_by': '/etc/passwd', 'reason': 'R'}")
+  run bash -c "cd '$root' && python3 '$CHECK' LESSONS.yml"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"must be relative to the repository root"* ]]
+  rm -rf "$root"
+  root=$(enforced_root "d[18] = {'title': 'T', 'enforced_by': '../x', 'reason': 'R'}")
+  run bash -c "cd '$root' && python3 '$CHECK' LESSONS.yml"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"must be relative to the repository root"* ]]
+  rm -rf "$root"
+}
+
+@test "a pruned entry with an enforced_by key is treated as pruned" {
+  root=$(enforced_root "d[18] = {'pruned': True, 'enforced_by': 'bin/nope', 'reason': 'R'}")
+  run bash -c "cd '$root' && python3 '$CHECK' LESSONS.yml"
+  [ "$status" -eq 0 ]
+  rm -rf "$root"
+}
+
+@test "check-lessons fails above 121 injectable lessons" {
+  root=$(enforced_root "d[18] = {'title': 'T', '❌': 'DO NOT x', '✅': 'DO y'}")
+  run bash -c "cd '$root' && python3 '$CHECK' LESSONS.yml"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"122 injectable lessons, cap is 121"* ]]
+  rm -rf "$root"
+}
+
+@test "check-lessons applies the cap with --against" {
+  root=$(enforced_root "d[18] = {'title': 'T', '❌': 'DO NOT x', '✅': 'DO y'}")
+  run bash -c "cd '$root' && python3 '$CHECK' LESSONS.yml --against '$LESSONS'"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"122 injectable lessons, cap is 121"* ]]
+  rm -rf "$root"
+}
+
+@test "check-lessons counts every form" {
+  run bash -c "cd '$REPO_ROOT' && python3 '$CHECK' LESSONS.yml"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"128 lessons (121 injectable, 0 enforced, 3 pruned, 4 merged)"* ]]
+}
