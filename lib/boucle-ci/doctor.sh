@@ -150,6 +150,107 @@ doctor_intake_summary() {
   echo "[boucle:intake] 24h: ${webhook:-?} webhook events, ${role:-?} role pipelines${bound}"
 }
 
+# doctor_cost_summary [month] — keep the monthly cost figure the board shows
+# (#452). [month] defaults to the current UTC calendar month; it is a
+# parameter so a test can pin it.
+#
+# Sums the `boucle/metrics` rows whose timestamp falls in <month> into one
+# compact line and stores it in the forge variable BOUCLE_COST_SUMMARY. Same
+# division of labour as doctor_intake_summary: the doctor computes, a variable
+# carries the value, and boucle_board_cost_line only prints it. A figure
+# recomputed on every render would change the board body on every label
+# transition, and each board edit is a forge write and a doctor wake.
+#
+# Stored form: "<YYYY-MM>|<issues>|<tokens>|<cost>|<unpriced>", with an empty
+# <tokens> or <cost> meaning "not measured".
+#
+# Three deliberate refusals:
+#   - A month with no row stores an EMPTY summary: the board OMITS the line
+#     rather than print a zero for a month nobody measured.
+#   - An unreadable branch stores NOTHING: a transient fetch failure must not
+#     wipe a figure the operator can still trust, nor edit the board on a
+#     fluke. The previous value stands.
+#   - An unchanged summary is not rewritten: one variable read in the steady
+#     state, zero forge writes.
+#
+# Which formula this sums: the HEALTH-ROW one. `boucle_metrics_row` sums the
+# prompt tokens each health row carries, priced at the model's input rate,
+# while `record_cost` prices prompt + completion — so a total built from
+# metrics.jsonl is a LOWER BOUND BY CONSTRUCTION, and it is flagged as one
+# when a counted row carries no number at all (`cost_usd: null`: an unpriced
+# model, or a close with no collected run).
+# shellcheck disable=SC2120 # [month] is a test seam: the doctor sweep passes nothing.
+doctor_cost_summary() {
+  local month="${1:-$(date -u +%Y-%m)}" file="" summary="" current=""
+  local issues="" tokens="" cost="" unpriced="" bound=""
+  command -v jq > /dev/null 2>&1 || return 0
+  type boucle_metrics_fetch_to > /dev/null 2>&1 || return 0
+  file=$(mktemp 2> /dev/null) || file=""
+  [ -n "$file" ] || return 0
+  if ! boucle_metrics_fetch_to "$file" > /dev/null; then
+    rm -f "$file" 2> /dev/null || true
+    echo "[boucle:cost] ${month}: summary not computed — the metrics branch is unreadable, the stored figure stands"
+    return 0
+  fi
+  if ! summary=$(jq -R -s -r --arg month "$month" '
+    split("\n")
+    | map(fromjson? // empty)
+    | map(select(type == "object"))
+    | map(select(.issue != null and .issue != ""))
+    | map(select((.timestamp // "") | startswith($month)))
+    # One row per issue: a re-publish (the terminal hook racing a close-path
+    # collect) must not count one delivery twice. Last row wins.
+    | group_by(.issue | tostring)
+    | map(last) as $rows
+    | ($rows | length) as $n
+    | ([$rows[] | select((.tokens | type) == "number") | .tokens] | add) as $tok
+    | ([$rows[] | select((.cost_usd | type) == "number") | .cost_usd] | add) as $cost
+    | ([$rows[] | select((.cost_usd | type) != "number")] | length) as $unpriced
+    | if $n == 0 then empty
+      else
+        "\($month)|\($n)"
+        + "|\(if $tok == null then "" else ($tok | tostring) end)"
+        + "|\(if $cost == null then "" else ($cost * 10000 | round / 10000 | tostring) end)"
+        + "|\($unpriced)"
+      end
+  ' "$file" 2> /dev/null); then
+    rm -f "$file" 2> /dev/null || true
+    echo "[boucle:cost] ${month}: summary not computed — the metrics rows could not be parsed" >&2
+    return 0
+  fi
+  rm -f "$file" 2> /dev/null || true
+  current=$(forge_ci_var_get BOUCLE_COST_SUMMARY 2> /dev/null || true)
+  if [ -z "$summary" ]; then
+    # A month nobody measured: the board MUST omit the line rather than print
+    # a zero. Clear a previous month's figure; do not create the variable.
+    if [ -n "$current" ]; then
+      forge_ci_var_set BOUCLE_COST_SUMMARY "" false false > /dev/null 2>&1 || true
+    fi
+    echo "[boucle:cost] ${month}: no metrics row yet — the board omits the line"
+    return 0
+  fi
+  if [ "$current" = "$summary" ]; then
+    echo "[boucle:cost] ${month}: summary unchanged — not rewritten"
+    return 0
+  fi
+  forge_ci_var_set BOUCLE_COST_SUMMARY "$summary" false false > /dev/null 2>&1 || true
+  issues=$(printf '%s' "$summary" | cut -d'|' -f2)
+  tokens=$(printf '%s' "$summary" | cut -d'|' -f3)
+  cost=$(printf '%s' "$summary" | cut -d'|' -f4)
+  unpriced=$(printf '%s' "$summary" | cut -d'|' -f5)
+  if [ -n "$cost" ]; then
+    if [ "${unpriced:-0}" -gt 0 ]; then
+      bound=" (lower bound: ${unpriced} unpriced)"
+    fi
+    echo "[boucle:cost] ${month}: ${issues} issue(s), ${tokens:-?} tokens, \$${cost}${bound}"
+  else
+    if [ "${unpriced:-0}" -gt 0 ]; then
+      bound=" (${unpriced} unpriced)"
+    fi
+    echo "[boucle:cost] ${month}: ${issues} issue(s), ${tokens:-?} tokens, cost not measured${bound}"
+  fi
+}
+
 # boucle_doctor_branch_cleanup — post-merge/closed leftovers backstop.
 #
 # The merger and catchup already delete worker branches after merge, but this
@@ -292,6 +393,14 @@ boucle_ci_doctor() {
   # recover and is still the job that keeps the summary fresh. Rate-limited
   # inside the function; one variable read when the summary is fresh.
   doctor_intake_summary || true
+
+  # ── Monthly cost summary (#452) ────────────────────────────────────────
+  # Same split as the intake summary — computed here, carried by a forge
+  # variable, printed by the board — and before the fingerprint early return
+  # because a transition-triggered render (in a webhook job, not here) reads
+  # the variable and would otherwise print a stale month. Skipping the write
+  # when the value is unchanged is what keeps a monitor pass to one read.
+  doctor_cost_summary || true
 
   # ── Adaptive cadence (#38) ─────────────────────────────────────────────
   # The doctor runs on a fixed schedule and always performs the full sweep.
