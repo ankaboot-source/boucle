@@ -86,8 +86,9 @@ fi
 # is what keeps the check correct whichever of two pull requests lands first.
 #
 # NAME_TOOL exceptions: an ARG whose tool name is not its lower-cased name.
-#   MERMAN_VERSION  merman-cli  (the release asset names the binary, not the crate)
-PIN_TOOL_NAME="MERMAN_VERSION:merman-cli"
+#   MERMAN_VERSION                merman-cli          (the release asset names the binary, not the crate)
+#   CODEBASE_MEMORY_MCP_VERSION   codebase-memory-mcp (lower-cased keeps the underscores; the command has dashes)
+PIN_TOOL_NAME="MERMAN_VERSION:merman-cli CODEBASE_MEMORY_MCP_VERSION:codebase-memory-mcp"
 
 PIN_TABLE=$(
   awk -v exceptions="$PIN_TOOL_NAME" '

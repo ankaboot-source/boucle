@@ -8,7 +8,8 @@
 # run (docker runners persist nothing between runs).
 #
 # Toolchain mirror of the global before_script in .gitlab-ci.yml:
-#   - node 22 (base image)          — build/deploy/preview jobs
+#   - node 22 (base image)          — build/deploy jobs (the preview renders
+#                                     through Moli, which needs no node)
 #   - python3 (stdlib only)         — ui-ux-pro-max search.py (worker design skill)
 #   - curl, jq, git, ca-certificates
 #   - make + g++                    — node-gyp (npm ci), and `make check`
@@ -16,7 +17,7 @@
 #   - glab 1.141.0                  — GitLab CLI (API calls)
 #   - gh 2.108.0                    — GitHub CLI (retro upstream posts, B4)
 #   - jcode v1.12.0                 — agent runtime (Rust binary, replaces opencode/pi)
-#   - codebase-memory-mcp           — knowledge-graph MCP server
+#   - codebase-memory-mcp 0.13.0    — knowledge-graph MCP server
 #   - moli 1.1.36                   — Rust browser: bin/render-preview (triage
 #                                     preview, worker screenshots) and
 #                                     bin/nav-assert (functional parcours)
@@ -122,14 +123,22 @@ RUN mkdir -p /tmp/jcode \
     && JCODE_NO_AUTO_UPDATE=1 JCODE_NO_UPDATE=1 JCODE_NO_TELEMETRY=1 jcode --version
 
 # codebase-memory-mcp — knowledge-graph MCP server (static binary).
-# `--dir` is not optional: the installer defaults to $HOME/.local/bin, i.e.
-# /root/.local/bin at build time, which is NOT on this image's PATH. It only
-# ever resolved because the GitLab before_script prepends $HOME/.local/bin AND
-# the job happens to run as root — a non-root runner, or a `USER node` here,
-# would have lost it silently.
-RUN curl -fsSL https://raw.githubusercontent.com/DeusData/codebase-memory-mcp/main/install.sh \
-    | bash -s -- --dir=/usr/local/bin \
-    || echo "codebase-memory-mcp install failed (non-fatal, before_script retries)"
+# Pinned tarball, not the install.sh this used to pipe into bash: that script is
+# fetched from `main` at build time and the install was allowed to fail (`||
+# echo ...`), so the layer could succeed with 0 bytes. It did: every docker job
+# then re-downloaded the tool (32-38 s measured) while the image claimed to
+# ship it. The checksum makes a broken download fail THIS build instead of a
+# job hours later, and `--version` below asserts the binary actually runs.
+# The archive is untrusted input: extract it into a dedicated empty directory,
+# never over anything else.
+ARG CODEBASE_MEMORY_MCP_VERSION=0.13.0
+RUN mkdir -p /tmp/codebase-memory-mcp \
+    && curl -fsSL "https://github.com/DeusData/codebase-memory-mcp/releases/download/v${CODEBASE_MEMORY_MCP_VERSION}/codebase-memory-mcp-linux-amd64-portable.tar.gz" -o /tmp/codebase-memory-mcp.tar.gz \
+    && echo "1d5faa15a19db9237fc5ccba5820f9c8c097b9e5001e28e99df7af98614c7681  /tmp/codebase-memory-mcp.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/codebase-memory-mcp.tar.gz -C /tmp/codebase-memory-mcp \
+    && install -m 0755 /tmp/codebase-memory-mcp/codebase-memory-mcp /usr/local/bin/codebase-memory-mcp \
+    && rm -rf /tmp/codebase-memory-mcp.tar.gz /tmp/codebase-memory-mcp \
+    && codebase-memory-mcp --version
 
 # moli — single Rust binary behind bin/render-preview (triage preview and the
 # worker's screenshots) and bin/nav-assert (functional parcours). Baking it in
@@ -174,7 +183,7 @@ RUN mkdir -p /tmp/merman \
 # and dies on `make: not found` in a log that never names the image.
 RUN set -eu; \
     for t in node npm git jq curl python3 make g++ tar xz pgrep unzip \
-             moli glab gh jcode merman-cli; do \
+             moli glab gh jcode merman-cli codebase-memory-mcp; do \
       command -v "$t" > /dev/null 2>&1 || { echo "MISSING: $t" >&2; exit 1; }; \
     done; \
     [ -x /usr/bin/time ] || { echo "MISSING: /usr/bin/time" >&2; exit 1; }; \

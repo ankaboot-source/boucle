@@ -426,7 +426,10 @@ PY
   for a in "${tools[@]}"; do
     pin="$(sed -n "s/^ARG $a=\(.*\)$/\1/p" "$dockerfile" | head -1)"
     tool="$(printf '%s' "${a%_VERSION}" | tr '[:upper:]' '[:lower:]')"
-    [ "$a" = "MERMAN_VERSION" ] && tool="merman-cli"
+    case "$a" in
+      MERMAN_VERSION) tool="merman-cli" ;;
+      CODEBASE_MEMORY_MCP_VERSION) tool="codebase-memory-mcp" ;;
+    esac
     version "$tool" "$tool $pin"
   done
 
