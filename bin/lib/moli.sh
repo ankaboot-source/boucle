@@ -1,9 +1,9 @@
 # shellcheck shell=sh
 # bin/lib/moli.sh — resolve the Moli binary used for rendering and navigation.
 #
-# Sourced by bin/render-preview (screenshots) and bin/nav-assert (functional
+# Sourced by bin/render-preview (screenshots) and bin/nav-run (functional
 # navigation checks). Single source of truth on purpose: the ladder below
-# lived inline in render-preview until nav-assert needed the same one, and
+# lived inline in render-preview until nav-run needed the same one, and
 # two copies of a browser-resolution ladder drift the day a CI image changes
 # its path.
 #
@@ -20,14 +20,14 @@
 # One Rust binary replaces a Chromium distribution (282 MB on disk) plus a
 # Node daemon. There is NO daemon on the render path: one `moli fetch` per
 # viewport, one process, which is why render-preview has no port allocation,
-# no readiness probe and no teardown trap. nav-assert DOES run `moli serve`,
-# because a parcours holds one WebDriver session across many assertions.
+# no readiness probe and no teardown trap. nav-run DOES run `moli serve`,
+# because a parcours holds one browser session across many assertions.
 #
 # Contract: boucle_moli_setup [tag]
 #   - sets $MOLI to the binary to invoke
 #   - returns 0 on success, 1 when no usable binary could be resolved
 #     (the caller decides whether that is fatal — render-preview exits,
-#     nav-assert reports a FAIL verdict instead of dying silently)
+#     nav-run reports a FAIL verdict instead of dying silently)
 #
 # Resolution order (first hit wins):
 #   1. $BOUCLE_MOLI        — explicit override (also how the bats suite
@@ -46,11 +46,12 @@
 # pointing at an old binary is exactly the mistake worth catching, and a test
 # stub costs one line to comply (`fetch --help` must print `--viewport`).
 #
-# NEVER call `set` here. bin/nav-assert sources this file and is itself
-# sourced by a CONSUMER's parcours script, so a shell option set at this depth
-# lands in code this repo does not own: `set -u` here makes a consumer's
-# parcours die on its own first unset variable, with a message that names
-# neither boucle nor the parcours. Guard every expansion individually instead.
+# NEVER call `set` here. Both callers set their OWN options before sourcing
+# this file — bin/render-preview is `#!/usr/bin/env sh` running under `set -eu`,
+# bin/nav-run runs under `set -uo pipefail` — and an option set at this depth
+# silently overrides the ones the caller chose, from a file neither of them
+# reads as a place where shell behaviour is configured. Guard every expansion
+# individually instead.
 
 # Pin. Keep in sync with MOLI_VERSION in docker/Dockerfile.agents;
 # test/runner-toolchain.bats fails on drift. 1.1.36 is the floor that has

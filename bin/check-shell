@@ -14,7 +14,7 @@
 # quoting class (SC2086) was invisible. This gate closes that hole and adds the
 # definition-order check shellcheck cannot express.
 #
-# Five layers for shell files:
+# Six layers for shell files:
 #   1. `bash -n` over every engine shell file (syntax baseline).
 #   2. shellcheck at `--severity=info` with a documented exclusion list — the
 #      warning threshold alone skips the info-level quoting class (SC2086),
@@ -39,12 +39,21 @@
 #      these names before use or expand them with a default operator.
 #      `require_json_field`/`boucle_skip` in lib/boucle.sh are the read-side
 #      counterpart.
+#   6. A moli-resource check: a `moli serve` or `moli fetch` invocation that
+#      carries none of --resource / -r / --image asks Moli to skip optional
+#      resource families (images first) and report each skipped one as a
+#      successfully loaded resource. Nothing fails: an image answers `complete`
+#      with a zero intrinsic size, so every layout depending on one collapses,
+#      and the screenshot, the click targets and the geometry assertions built
+#      on it are all wrong while the command exits zero (lesson #129). The flag
+#      is a correctness requirement, not a tuning knob, so it is checked here
+#      instead of being stated in a prompt.
 #
 # `.bats` files are bats DSL, not bash: `bash -n` rejects every `@test` block,
 # and shellcheck reports bats idioms as defects (SC2329 "function never
 # invoked", SC2030/SC2031 subshell scoping). When a `.bats` file is passed
 # explicitly — the pre-commit hook classifies `.bats` as `shell`, so a commit
-# that touches one lands here — layers 1-5 are replaced by `bats --count`:
+# that touches one lands here — layers 1-6 are replaced by `bats --count`:
 # bats' gather phase parses the file without running a test, so a malformed
 # file fails and a valid one costs milliseconds. The full suite (`make test`)
 # remains the real behavioural validation. The discovery walk in
@@ -350,6 +359,137 @@ check_payload_expansions() {
   return "$rc"
 }
 
+# check_moli_resource_flags <file>: a `moli serve` or `moli fetch` invocation
+# that carries none of --resource / -r / --image asks Moli to skip optional
+# resource families (images first) and report each skipped one as a
+# successfully loaded resource. Nothing fails: an image answers `complete` with
+# a zero intrinsic size, so every layout depending on one collapses and the
+# screenshot, the click targets and the geometry assertions built on it are
+# all wrong while the command exits zero (lesson #129). The flag is a
+# correctness requirement, not a tuning knob, so the rule lives in this check.
+#
+# The decision is per COMMAND, never per line: the flag is routinely written on
+# a continuation line of a multi-line invocation, so the physical lines are
+# joined (`\` at end of line) before the flags are examined — and the finding
+# is reported on the line the invocation STARTS on. A pure comment line is
+# prose, not an invocation. A `--help`/`--version` query renders nothing and is
+# exempt: the capability probes in bin/lib/*.sh are exactly that shape.
+check_moli_resource_flags() {
+  local file="$1" out
+  out=$(awk '
+    # A word with its surrounding quotes removed, so `"$MOLI"` and $MOLI are
+    # the same word.
+    function strip_q(w,    q) {
+      q = w
+      gsub(/^["\047]+/, "", q)
+      gsub(/["\047]+$/, "", q)
+      return q
+    }
+
+    # Is this word the moli binary? Either the name itself (bare or as a path
+    # component), or a variable known to hold one: $MOLI and $BOUCLE_MOLI by
+    # construction, plus any name this file assigns a moli value to
+    # (`MOLI=moli`, `MOLI="${BOUCLE_MOLI_CACHE}/moli"`).
+    function is_moli_word(w,    q, base, v) {
+      q = strip_q(w)
+      if (q == "") return 0
+      base = q
+      sub(/^.*\//, "", base)
+      if (base == "moli") return 1
+      if (q ~ /^\$\{?[A-Za-z_][A-Za-z0-9_]*/) {
+        v = q
+        sub(/^\$\{?/, "", v)
+        sub(/[^A-Za-z0-9_].*$/, "", v)
+        return (v in moli_var)
+      }
+      return 0
+    }
+
+    # judge(text, start): text is one logical command (continuations already
+    # joined), start is the physical line it begins on.
+    function judge(text, start,    s, nseg, segs, i, n, w, k, j, q, verb, hasres) {
+      if (text ~ /^[[:space:]]*#/) return
+      if (text ~ /(^|[[:space:]])--(help|version)([[:space:]]|$)/) return
+      s = text
+      gsub(/[;|&()]/, "\n", s)
+      nseg = split(s, segs, "\n")
+      for (i = 1; i <= nseg; i++) {
+        # One statement: judge the command word, which is the first word that
+        # is neither a prefix assignment (`VAR=... cmd`) nor a wrapper.
+        s = segs[i]
+        sub(/^[[:space:]]+/, "", s)
+        n = split(s, w, /[[:space:]]+/)
+        k = 1
+        while (k <= n) {
+          q = strip_q(w[k])
+          if (q ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { k++; continue }
+          if (q == "env" || q == "time" || q == "command" || q == "exec" \
+            || q == "nohup" || q == "sudo" || q == "builtin" || q == "!") { k++; continue }
+          break
+        }
+        if (k > n) continue
+        if (!is_moli_word(w[k])) continue
+        # The subcommand is the next word that is not a flag.
+        verb = ""
+        for (j = k + 1; j <= n; j++) {
+          q = strip_q(w[j])
+          if (q ~ /^-/) continue
+          verb = q
+          break
+        }
+        if (verb != "serve" && verb != "fetch") continue
+        hasres = 0
+        for (j = 1; j <= n; j++) {
+          q = strip_q(w[j])
+          if (q == "--resource" || q ~ /^--resource=/) { hasres = 1; break }
+          if (q == "--image" || q ~ /^--image=/) { hasres = 1; break }
+          if (q == "-r" || q ~ /^-[A-Za-z]*r[A-Za-z]*$/) { hasres = 1; break }
+        }
+        if (hasres) continue
+        printf "%s:%d: error: moli %s without --resource/-r/--image asks Moli to skip optional resource families (images first) and report each skipped one as loaded, so the page renders with no images and every layout, click target and geometry assertion measured on it is wrong while the command exits zero [moli-resource]\n", FILENAME, start, verb
+      }
+    }
+
+    {
+      line[NR] = $0
+      # Register every variable this file assigns a moli value to, so the
+      # indirect form is caught too: bin/lib/moli.sh sets MOLI to the resolved
+      # binary and its callers then run `"$MOLI" serve ...`.
+      t = $0
+      while (match(t, /[A-Za-z_][A-Za-z0-9_]*=[^[:space:];&|)]*/)) {
+        assign = substr(t, RSTART, RLENGTH)
+        if (assign ~ /moli/) {
+          eq = index(assign, "=")
+          moli_var[substr(assign, 1, eq - 1)] = 1
+        }
+        t = substr(t, RSTART + RLENGTH)
+      }
+    }
+
+    END {
+      moli_var["MOLI"] = 1
+      moli_var["BOUCLE_MOLI"] = 1
+      i = 1
+      while (i <= NR) {
+        start = i
+        cmd = line[i]
+        while (cmd ~ /\\[[:space:]]*$/ && i < NR) {
+          sub(/\\[[:space:]]*$/, " ", cmd)
+          i++
+          cmd = cmd line[i]
+        }
+        i++
+        judge(cmd, start)
+      }
+    }
+  ' "$file")
+  if [ -n "$out" ]; then
+    printf '%s\n' "$out"
+    return 1
+  fi
+  return 0
+}
+
 run_shellcheck() {
   # `check-unassigned-uppercase` is also enabled in .shellcheckrc, but an
   # explicit-argument run (pre-commit, a fixture outside the repo) does not
@@ -417,6 +557,11 @@ main() {
     echo ">> payload-derived expansion safety (set -u)"
     for f in "${shell_files[@]}"; do
       check_payload_expansions "$f" || rc=1
+    done
+
+    echo ">> moli resource flags (lesson #129)"
+    for f in "${shell_files[@]}"; do
+      check_moli_resource_flags "$f" || rc=1
     done
   fi
 

@@ -136,18 +136,21 @@ Doc updates rules:
 
 ## Functional navigation parcours — ship it with the feature
 
-When the consumer configures `BOUCLE_REVIEW_COMMAND`, a real browser drives the deployed preview before the reviewer is invoked. **The parcours script that browser runs is part of your deliverable, in the same MR as the feature.**
+When the consumer configures `BOUCLE_REVIEW_COMMAND`, a real browser drives the deployed preview before the reviewer is invoked. **The navigation spec that browser runs is part of your deliverable, in the same MR as the feature.**
 
 When the consumer configures `BOUCLE_GATE_COMMAND`, a deterministic command runs before the reviewer agent, on your committed head. Its exit code decides: `0` passes, anything else sends the issue back to you with the command's output in your prompt ("Deterministic gate failure from the previous iteration"). Fix the root cause. **NEVER make the gate pass by weakening it** — do not skip, delete or loosen tests, and do not edit the CI configuration or the gate command itself. Run the gate command yourself before claiming done when it is fast enough to run locally.
 
 You are the right author for a mechanical reason: you just wrote the markup, so you already know the selectors. Do NOT explore the site to discover them, and do NOT navigate to find out what you built.
 
-- **Where:** a bash script under the consumer's parcours directory (`tests/nav/` unless the repo says otherwise), sourcing `$BOUCLE_HOME/bin/nav-assert`. Read that file's header for the available helpers — `nav_open`, `nav_viewport`, `nav_click`, `nav_fill`, `nav_is`, `nav_text`.
-- **One acceptance criterion, one assertion.** Pass the criterion's own text as the assertion label: the reviewer builds its verdict checklist from those labels, so a label that does not name a criterion breaks the traceability.
-- **Mobile first.** Open with `nav_viewport 390 844` unless the criterion is about desktop layout.
-- **Assert the change, not the page.** An assertion that would already pass on the base branch proves nothing. If a criterion cannot be asserted through the browser (a build-time concern, a doc change), leave it out — an empty parcours is honest, a padded one is not.
-- **Never assert element state by whether the call succeeded.** A `display:none` element answers `{"value": false}` with HTTP 200 — only an absent element is an error — so a check on the call's success reports PASS on a broken UI. `nav_is` compares the value to the literal `true` and is the only correct way to assert element state.
-- **The file stays after merge.** It becomes the regression parcours for that feature and runs again post-merge against production via `BOUCLE_E2E_COMMAND`. When your change breaks an existing parcours, fix the parcours in the same MR — a UI change that invalidates a test must be visible in the diff, never silently repaired later.
+- **Where:** a TypeScript spec under the consumer's navigation spec directory (`tests/nav/` unless the repo says otherwise), run by `$BOUCLE_HOME/bin/nav-run` — ferridriver over `moli serve`, no Node and no browser download. Write `import { test, expect } from '@ferridriver/test'` and use the Playwright vocabulary: `page.goto`, `page.locator`, `page.getByRole`, `page.getByLabel`, `expect(...).toBeVisible()`, `.toHaveText()`, `.toHaveCount()`.
+- **Relative URLs only.** `page.goto('/contact')` — `$BASE` (the preview URL at review, the production URL post-merge) is injected as `baseURL` by the runner and is NOT readable from inside a spec. An absolute URL hard-codes one environment and silently skips the other.
+- **One acceptance criterion, one `expect`.** Use the criterion's own text as the test title: the reviewer builds its verdict checklist from those titles, so a title that does not name a criterion breaks the traceability.
+- **Mobile first.** Open with `await page.setViewportSize({ width: 390, height: 844 })` unless the criterion is about desktop layout.
+- **Assert the change, not the page.** An assertion that would already pass on the base branch proves nothing. If a criterion cannot be asserted through the browser (a build-time concern, a doc change), leave it out — an empty spec directory is honest, a padded one is not.
+- **Never assert element state by whether the call succeeded.** A `display:none` element answers `{"value": false}` with HTTP 200 — only an absent element is an error — so a check on the call's success reports PASS on a broken UI. `expect(locator).toBeVisible()` is the only correct way to assert element state: it compares the value to the expected state and auto-waits for it.
+- **A spec with no `expect` passes.** ferridriver refuses a file with no `test()`, but a `test()` whose body asserts nothing exits `0` and the runner does NOT catch it. Every `test()` MUST carry at least one `expect` on the state the criterion names.
+- **Never weaken an assertion to make a spec green.** If the expected state cannot be reached, record why in `state.md`'s *Tried and rejected* and let the iteration fail — a loosened `expect` hides the regression it was written to catch.
+- **The file stays after merge.** It becomes the regression spec for that feature and runs again post-merge against production via `BOUCLE_E2E_COMMAND`. When your change breaks an existing spec, fix the spec in the same MR — a UI change that invalidates a test must be visible in the diff, never silently repaired later.
 
 ## Non-goals are binding
 

@@ -368,6 +368,7 @@ PY
   assert_output --partial "docker/Dockerfile.agents"
   assert_output --partial ".gitlab-ci.yml"
   assert_output --partial "bin/lib/moli.sh"
+  assert_output --partial "bin/lib/ferridriver.sh"
   assert_output --partial "bin/check-mermaid"
 }
 

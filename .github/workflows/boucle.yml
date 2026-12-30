@@ -1889,7 +1889,7 @@ jobs:
           fi
           # The Dockerfile, and every file whose pin it must match (see the
           # comment at the top of docker/Dockerfile.agents).
-          inputs='docker/Dockerfile.agents .gitlab-ci.yml bin/lib/moli.sh bin/check-mermaid'
+          inputs='docker/Dockerfile.agents .gitlab-ci.yml bin/lib/moli.sh bin/lib/ferridriver.sh bin/check-mermaid'
           if [ -z "${BEFORE}" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] \
             || ! git cat-file -e "${BEFORE}^{commit}" 2> /dev/null; then
             echo "changed=true" >> "$GITHUB_OUTPUT"

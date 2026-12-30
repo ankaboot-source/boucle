@@ -43,7 +43,7 @@
 # at DPR 1 and a 720x19200 PNG at 0.5. Tiling was the first plan and is NOT
 # used: `moli fetch` has no `clip`, so a tile would cost one page load each.
 #
-# Moli resolution lives in bin/lib/moli.sh — shared with bin/nav-assert,
+# Moli resolution lives in bin/lib/moli.sh — shared with bin/nav-run,
 # which needs the same ladder. Documented there, once.
 set -eu
 

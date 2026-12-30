@@ -20,17 +20,21 @@
 #   - codebase-memory-mcp 0.13.0    — knowledge-graph MCP server
 #   - moli 1.1.36                   — Rust browser: bin/render-preview (triage
 #                                     preview, worker screenshots) and
-#                                     bin/nav-assert (functional parcours)
+#                                     bin/nav-run (functional parcours)
+#   - ferridriver 0.9.0             — static musl runner executing the
+#                                     tests/nav/ parcours specs
 #   - merman-cli 0.14.0             — bin/check-mermaid (diagram syntax gate)
 #
 # The glab and jcode pins MUST match JCODE_VER / GLAB_VER in .gitlab-ci.yml's
 # before_script, MOLI_VERSION MUST match the BOUCLE_MOLI_VERSION default in
-# bin/lib/moli.sh, and MERMAN_VERSION / MERMAN_SHA256 MUST match the pins in
-# bin/check-mermaid: that script downloads the same release when the binary is
-# not on PATH. Those guards reinstall on a version mismatch, so a stale pin
-# here does not break the job — it silently re-downloads the binary on EVERY
-# run and the image stops paying for itself. test/runner-toolchain.bats fails
-# on drift.
+# bin/lib/moli.sh, FERRIDRIVER_VERSION / FERRIDRIVER_SHA256 MUST match the
+# BOUCLE_FERRIDRIVER_VERSION / BOUCLE_FERRIDRIVER_SHA256 defaults in
+# bin/lib/ferridriver.sh, and MERMAN_VERSION / MERMAN_SHA256 MUST match the
+# pins in bin/check-mermaid: that script downloads the same release when the
+# binary is not on PATH. Those guards reinstall on a version mismatch, so a
+# stale pin here does not break the job — it silently re-downloads the binary
+# on EVERY run and the image stops paying for itself.
+# test/runner-toolchain.bats fails on drift.
 #
 # NOTE: lib/boucle.sh is sourced from ${CI_PROJECT_DIR} at job runtime,
 # it is NOT baked into the image (it ships with each consumer repo).
@@ -149,7 +153,7 @@ RUN mkdir -p /tmp/codebase-memory-mcp \
     && codebase-memory-mcp --version
 
 # moli — single Rust binary behind bin/render-preview (triage preview and the
-# worker's screenshots) and bin/nav-assert (functional parcours). Baking it in
+# worker's screenshots) and bin/nav-run (functional parcours). Baking it in
 # is what lets those steps download nothing at job time. Keep in sync with the
 # BOUCLE_MOLI_VERSION default in bin/lib/moli.sh: test/runner-toolchain.bats
 # fails on drift.
@@ -164,6 +168,30 @@ RUN mkdir -p /tmp/moli \
     && chmod +x /usr/local/bin/moli \
     && rm -rf /tmp/moli \
     && moli --version
+
+# ferridriver — the spec runner bin/nav-run drives: a statically linked musl
+# Rust binary with a Playwright-compatible API. It bundles the consumer's
+# Playwright-shaped TypeScript specs and runs them on an embedded QuickJS
+# engine, so a parcours needs neither Node nor a Chromium. Baking it in lets a
+# nav-run step download nothing at job time. Keep in sync with the
+# BOUCLE_FERRIDRIVER_VERSION / BOUCLE_FERRIDRIVER_SHA256 defaults in
+# bin/lib/ferridriver.sh: test/runner-toolchain.bats fails on drift.
+# The archive is checked against its published sha256 BEFORE anything in it is
+# extracted, and extracted into a dedicated empty directory — a release archive
+# is untrusted input. The binary is located by NAME, not by an assumed path:
+# a tarball's layout is not a contract, and the resolver in
+# bin/lib/ferridriver.sh matches the same way. `ferridriver --version` makes the
+# build fail HERE, not at job time, if the release layout or its runtime
+# dependencies are broken.
+ARG FERRIDRIVER_VERSION=0.9.0
+ARG FERRIDRIVER_SHA256=290f3bfe006eb249ce2725c24c38796eca48cb52d2cdb487b0ed090f19911776
+RUN mkdir -p /tmp/ferridriver \
+    && curl -fsSL "https://github.com/salamaashoush/ferridriver/releases/download/v${FERRIDRIVER_VERSION}/ferridriver-${FERRIDRIVER_VERSION}-x86_64-unknown-linux-musl.tar.gz" -o /tmp/ferridriver/ferridriver.tar.gz \
+    && echo "${FERRIDRIVER_SHA256}  /tmp/ferridriver/ferridriver.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/ferridriver/ferridriver.tar.gz -C /tmp/ferridriver \
+    && install -m 0755 "$(find /tmp/ferridriver -type f -name ferridriver | head -1)" /usr/local/bin/ferridriver \
+    && rm -rf /tmp/ferridriver \
+    && ferridriver --version
 
 # merman-cli — the Mermaid parser bin/check-mermaid runs the spec's `## Diagram`
 # section through (the diagram syntax gate). One static binary replaces the
@@ -191,7 +219,7 @@ RUN mkdir -p /tmp/merman \
 # and dies on `make: not found` in a log that never names the image.
 RUN set -eu; \
     for t in node npm git jq curl python3 make g++ tar xz pgrep unzip \
-             moli glab gh jcode merman-cli codebase-memory-mcp; do \
+             moli glab gh jcode merman-cli codebase-memory-mcp ferridriver; do \
       command -v "$t" > /dev/null 2>&1 || { echo "MISSING: $t" >&2; exit 1; }; \
     done; \
     [ -x /usr/bin/time ] || { echo "MISSING: /usr/bin/time" >&2; exit 1; }; \

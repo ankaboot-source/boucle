@@ -536,7 +536,7 @@ fi
 #   * non-secret BOUCLE_* config: bin/jc's own role/model/workspace/state and
 #     prompt-context reads, the forge identity read by bin/forge/common.sh and
 #     the backends, bin/retro-post → lib/boucle-ci/retro.sh, and the
-#     bin/nav-assert / bin/render-preview / bin/check-* tools the `.jcode/`
+#     bin/nav-run / bin/render-preview / bin/check-* tools the `.jcode/`
 #     prompts tell the agent to run. The `$BOUCLE_…` names referenced by
 #     `.jcode/agents/*.md` and `.jcode/skills/boucle/SKILL.md` are all here.
 # The consumer contract and the migration note live in LOOP.md § "Agent
@@ -644,7 +644,7 @@ JC_BOUCLE_CONFIG_ENV_NAMES=(
   BOUCLE_SIBLINGS
   BOUCLE_RECURRING_REFS
   BOUCLE_EVIDENCE_PACK
-  # bin/nav-assert, bin/lib/agent-browser.sh, bin/render-preview,
+  # bin/nav-run, bin/lib/agent-browser.sh, bin/render-preview,
   # bin/check-design-charter and bin/check-mermaid (agent tool shell).
   BOUCLE_E2E_COMMAND
   BOUCLE_REVIEW_COMMAND

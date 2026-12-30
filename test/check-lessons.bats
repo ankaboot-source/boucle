@@ -378,6 +378,8 @@ EOF
 
 # enforced_root <python-mutation> [check-path] [check-content] [wire]
 #   A temp root holding a mutated copy of the real LESSONS.yml and a check.
+#   The real file's enforced_by entries are pruned in the copy: their checks
+#   do not exist in the temp root, and a test must own the only enforced entry.
 #   check-path defaults to bin/check-foo; check-content defaults to a script
 #   citing lesson #18; wire="no" omits the Makefile that wires the check.
 enforced_root() {
@@ -390,6 +392,10 @@ enforced_root() {
   python3 -c "
 import yaml
 with open('$root/LESSONS.yml') as f: d = yaml.safe_load(f)
+for _k, _v in list(d.items()):
+    if isinstance(_v, dict) and 'enforced_by' in _v:
+        d[_k] = {'title': _v.get('title', 'pruned'), 'pruned': True,
+                 'reason': 'pruned in the fixture: its check does not exist in the temp root'}
 $mutation
 with open('$root/LESSONS.yml','w') as f: yaml.dump(d, f, allow_unicode=True, sort_keys=True)
 "
@@ -498,5 +504,5 @@ with open('$root/LESSONS.yml','w') as f: yaml.dump(d, f, allow_unicode=True, sor
 @test "check-lessons counts every form" {
   run bash -c "cd '$REPO_ROOT' && python3 '$CHECK' LESSONS.yml"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"128 lessons (121 injectable, 0 enforced, 3 pruned, 4 merged)"* ]]
+  [[ "$output" == *"129 lessons (121 injectable, 1 enforced, 3 pruned, 4 merged)"* ]]
 }

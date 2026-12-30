@@ -471,53 +471,110 @@ Two properties are deliberate:
 | `BOUCLE_MOLI_VERSION` | `1.1.36` | Release downloaded when no binary is on PATH and none is cached. MUST match `ARG MOLI_VERSION` in `docker/Dockerfile.agents`; `test/runner-toolchain.bats` fails on drift. |
 | `BOUCLE_MOLI_CACHE` | `/tmp/boucle-moli` | Where a downloaded binary is cached for the rest of the job. |
 | `BOUCLE_MOLI_DOWNLOAD` | `true` | `false` forbids the download fallback — the lane then reports "moli unavailable" instead of reaching the network. |
-| `BOUCLE_NAV_PORT_BASE` | `9400` | Base port for `moli serve`. The actual port is derived from the PID inside a 500-port window and retried on collision, so concurrent issues on one shell executor never share a browser. |
+| `BOUCLE_NAV_PORT_BASE` | `9400` | Base port for the `moli serve` started by `bin/nav-run`. The actual port is derived from the PID inside a 500-port window and retried on collision, so concurrent issues on one shell executor never share a browser. |
+| `BOUCLE_NAV_READY_PROBES` | `40` | Max readiness probes before `bin/nav-run` gives up on `moli serve`. |
+| `BOUCLE_NAV_SPEC_DIR` | `tests/nav` | Directory holding the consumer's navigation specs, relative to the consumer root. Missing directory = `NAV: no spec directory … — nothing to run`, exit `0`. |
+| `BOUCLE_FERRIDRIVER` | *(empty)* | Explicit path to the ferridriver binary, bypassing PATH discovery. The capability probe still runs — a ferridriver without `test --connect` is rejected, because connecting to `moli serve` is what the runner is built on. |
+| `BOUCLE_FERRIDRIVER_VERSION` | `0.9.0` | Release downloaded when no binary is on PATH and none is cached. MUST match `ARG FERRIDRIVER_VERSION` in `docker/Dockerfile.agents`; `test/runner-toolchain.bats` fails on drift. |
+| `BOUCLE_FERRIDRIVER_SHA256` | *(digest of 0.9.0)* | Expected SHA-256 of the downloaded archive. MUST match `ARG FERRIDRIVER_SHA256` in the Dockerfile; the digest is what stops a swapped release from running. |
+| `BOUCLE_FERRIDRIVER_CACHE` | `/tmp/boucle-ferridriver` | Where a downloaded binary is cached for the rest of the job. |
+| `BOUCLE_FERRIDRIVER_DOWNLOAD` | `true` | `false` forbids the download fallback — the lane then reports "ferridriver unavailable" instead of reaching the network. |
 
-The parcours scripts themselves live in the consumer repo and are written by
-the **worker**, in the same MR as the feature — it already knows the selectors
-it just wrote, so nothing has to explore the site. `bin/nav-assert` is the
-helper they source:
+The navigation specs themselves live in the consumer repo under `tests/nav/`
+(`BOUCLE_NAV_SPEC_DIR`) and are written by the **worker**, in the same MR as the
+feature — it already knows the selectors it just wrote, so nothing has to
+explore the site. They are ordinary Playwright-shaped TypeScript, executed by
+**ferridriver** — a static `musl` binary, so no Node and no browser download —
+over the CDP endpoint `moli serve` exposes. `bin/nav-run` is the runner:
 
-```bash
-#!/usr/bin/env bash
-source "${BOUCLE_HOME:?}/bin/nav-assert"
-nav_viewport 390 844
-nav_open "/contact"                       "La page contact s'ouvre"
-nav_is visible "form[name=contact]"       "Le formulaire de contact s'affiche"
-nav_fill "#email" "test@example.com"      "Le champ email accepte une saisie"
-nav_click "button[type=submit]"           "Le bouton envoie le formulaire"
-nav_is visible ".confirmation"            "Une confirmation s'affiche"
+```ts
+import { test, expect } from '@ferridriver/test'
+
+test("La page contact s'ouvre", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/contact')
+  await expect(page.locator('form[name=contact]')).toBeVisible()
+  await page.getByLabel('Email').fill('test@example.com')
+  await page.getByRole('button', { name: 'Envoyer' }).click()
+  await expect(page.locator('.confirmation')).toBeVisible()
+})
 ```
 
 ```
-BOUCLE_REVIEW_COMMAND="for f in tests/nav/*.sh; do bash \"\$f\" || exit 1; done"
+BOUCLE_REVIEW_COMMAND="$BOUCLE_HOME/bin/nav-run"
 ```
 
-One acceptance criterion, one assertion, the criterion's text as the label —
-the reviewer builds its verdict checklist from those labels. The same scripts
-run again post-merge through `BOUCLE_E2E_COMMAND`; only `$BASE` changes.
+`bin/nav-run` forwards every argument it receives to `ferridriver test`
+unchanged, after its own fixed options, so a consumer can narrow a run without
+editing the runner — `ferridriver test --help` lists the accepted options. One
+acceptance criterion, one `expect`, the criterion's text as the test title — the
+reviewer builds its verdict checklist from those titles. The
+same command runs again post-merge through `BOUCLE_E2E_COMMAND`; only `$BASE`
+changes.
 
-**Why `bin/nav-assert` exists rather than driving the browser directly:**
-element-state endpoints are **queries, not assertions**, and that is a
-property of the protocol rather than of one client. Under WebDriver,
+**How `$BASE` reaches a spec.** Measured on ferridriver 0.9.0: inside the test
+runtime `process.env` is `undefined`, and `${BASE}` is not substituted in the
+config file either — a spec CANNOT read `$BASE` directly. The path that works
+is `[test.use] baseURL` plus relative `page.goto('/…')`, which is also how
+Playwright's own corpus is written. `bin/nav-run` writes that key into a
+throwaway overlay under `$TMPDIR` and passes it with `--config`. The overlay
+MERGES with the consumer's own `ferridriver.toml` rather than replacing it, so
+the consumer keeps full ownership of its config (`testMatch` survives) and
+the overlay never writes into the repo it is testing. On a **failing** run
+ferridriver itself leaves a `test-results/` directory (the screenshot and the
+error context of each failing test) at the consumer root, so a consumer MUST
+ignore `test-results/` in its `.gitignore`, exactly as it would for Playwright.
+
+**Why an assertion library rather than driving the browser directly:**
+element-state endpoints are **queries, not assertions**, and that is a property
+of the protocol rather than of one client. Under WebDriver,
 `GET element/<display:none>/displayed` answers `{"value": false}` with
-**HTTP 200**; only an absent element is an error. Under the `agent-browser`
-CLI this file was first written against, `is visible` printed `false` and
-**exited 0** for the same element. Either way, a parcours built on "did the
-call succeed" reports PASS on a broken UI. `nav_is` compares the value to the
-literal `true` instead. A parcours that runs zero assertions also exits
-non-zero — an empty script must never read as PASS.
+**HTTP 200**; only an absent element is an error. A parcours built on "did the
+call succeed" therefore reports PASS on a broken UI. `expect(locator)`
+compares the value to the expected state and **auto-waits** for it, which is
+what keeps a spec stable without a fixed sleep.
 
-The transport is WebDriver Classic over plain HTTP, which `moli serve`
-exposes, so the assertion layer needs only `curl` and `jq` — no WebSocket,
-therefore no CDP client and no Node. Unlike `bin/render-preview`, which
-spawns one short-lived `moli fetch` per viewport and holds nothing, a
-parcours keeps ONE session across many assertions, so this path does run a
-server: unique port, readiness probe on `/status`, session `DELETE` then
-server kill in the `EXIT` trap. `moli serve` runs with `--realtime`, which is
-load-bearing and not a tuning knob — without it a viewport change after load
-leaves computed styles stale (a 3-column grid still reports as 1 column) and
-an off-screen element is "not interactable".
+**Known gap, stated on purpose.** ferridriver fails when no spec file matches
+(`Error: No tests found`, exit `1`), and `bin/nav-run` adds `--forbid-only` so
+a spec left as `test.only` cannot hide the rest of the suite. But a `test()`
+whose body asserts nothing passes with exit `0`. Nothing enforces the rule
+"assert the change, not the page" — the worker prompt states it. The old
+`bin/nav-assert` closed that hole with an assertion counter; closing it here
+needs one inside the runner and is not done.
+
+The spec **dialect** is Playwright's, and that is where the substitution ends.
+Measured on 2026-12-30 with Playwright 1.66.1 against the `moli serve` that
+`bin/nav-run` starts (1.1.36):
+
+- An unedited spec does **not** load under `playwright test`: `@ferridriver/test`
+  is resolved inside the ferridriver binary and is not an npm package, so the
+  runner reports `No tests found` and exits `1`.
+- With that import aliased to `@playwright/test` in `package.json`, the same
+  file loads, but the runner's own CDP connection to Moli fails
+  (`browserType.connect: Cannot find object to "undefined"`).
+- The `playwright-core` **library** does work against the same WebSocket:
+  `chromium.connectOverCDP(ws)`, then `goto`, `getByLabel`, `getByRole` and a
+  `locator` waiting for visibility all passed — after a connection that took
+  more than three minutes to return while the machine ran the test suite.
+
+A consumer that already has Node therefore drives `moli serve` with the
+library, never with `playwright test`; it MUST NOT point
+`BOUCLE_REVIEW_COMMAND` at Playwright. Playwright is not an engine dependency:
+it stays where the consumer already has it.
+
+Unlike `bin/render-preview`, which spawns one short-lived `moli fetch` per
+viewport and holds nothing, a navigation run keeps ONE session across every
+assertion, so this path does run a server: unique port, readiness probe, server
+kill in the `EXIT` trap. `moli serve` runs with `--realtime` AND `--resource`;
+both are load-bearing and neither is a tuning knob. Without `--realtime`, a
+viewport change after load leaves computed styles stale (a 3-column grid still
+reports as 1 column) and an off-screen element is "not interactable". Without
+`--resource`, Moli marks image resources `PolicySkipped` and completes them
+locally as successful, so an `<img>` reports `complete: true` with
+`naturalWidth: 0` and EVERY layout that depends on one collapses with no error
+(moli#2080). `bin/check-shell` rejects any Moli invocation in this repository
+missing that flag (lesson #129) — the failure is silent, so it needs a command,
+not a rule.
 
 ### Build gate (`BOUCLE_BUILD_CMD`)
 
@@ -1476,7 +1533,14 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_MOLI_VERSION` | `1.1.36` | Release downloaded when no binary is on PATH and none is cached. MUST match `ARG MOLI_VERSION` in `docker/Dockerfile.agents`. |
 | `BOUCLE_MOLI_CACHE` | `/tmp/boucle-moli` | Where a downloaded binary is cached for the rest of the job. |
 | `BOUCLE_MOLI_DOWNLOAD` | `true` | `false` forbids the download fallback; the lane reports "moli unavailable" instead of reaching the network. |
-| `BOUCLE_NAV_PORT_BASE` | `9400` | Base port for `moli serve` in `bin/nav-assert`. The port is derived from the PID and retried on collision. |
+| `BOUCLE_NAV_PORT_BASE` | `9400` | Base port for the `moli serve` started by `bin/nav-run`. The port is derived from the PID and retried on collision. |
+| `BOUCLE_NAV_READY_PROBES` | `40` | Max readiness probes before `bin/nav-run` gives up on `moli serve`. |
+| `BOUCLE_NAV_SPEC_DIR` | `tests/nav` | Directory holding the consumer's navigation specs, relative to the consumer root. A missing directory is "nothing to run", exit `0`. |
+| `BOUCLE_FERRIDRIVER` | *(empty)* | Explicit path to the ferridriver binary, bypassing PATH discovery. The capability probe still runs — a ferridriver without `test --connect` is rejected. |
+| `BOUCLE_FERRIDRIVER_VERSION` | `0.9.0` | Release downloaded when no binary is on PATH and none is cached. MUST match `ARG FERRIDRIVER_VERSION` in `docker/Dockerfile.agents`; `test/runner-toolchain.bats` fails on drift. |
+| `BOUCLE_FERRIDRIVER_SHA256` | *(digest of 0.9.0)* | Expected SHA-256 of the downloaded archive. MUST match `ARG FERRIDRIVER_SHA256` in the Dockerfile — the digest is what stops a swapped release from running. |
+| `BOUCLE_FERRIDRIVER_CACHE` | `/tmp/boucle-ferridriver` | Where a downloaded binary is cached for the rest of the job. |
+| `BOUCLE_FERRIDRIVER_DOWNLOAD` | `true` | `false` forbids the download fallback; the lane then reports "ferridriver unavailable" instead of reaching the network. |
 | `BOUCLE_BUILD_CMD` | `boucle-build` | Build command, evaluated verbatim by the worker build gate and by `build-site` — it MUST install its own dependencies. The default helper runs `npm ci` only when `node_modules` no longer matches the lockfile hash and Node major, then always runs `npm run build`. Empty = no build gate. See §Build gate. |
 | `BOUCLE_BUILD_OUTPUT` | `public` | Build output directory. |
 | `BOUCLE_BUILD_FEEDBACK` | *(empty)* | Build error tail from the previous failed `BOUCLE_BUILD_CMD` run, injected into the next worker iteration's prompt. Auto-managed — do not set manually. |

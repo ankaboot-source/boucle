@@ -118,6 +118,26 @@ PY
   assert_equal "$docker_pin" "$script_pin"
 }
 
+@test "ferridriver: Dockerfile pins match bin/lib/ferridriver.sh defaults" {
+  # Two pins, not one, for the same reason as merman-cli: the version selects
+  # the release asset and the digest is what stops a swapped or corrupted
+  # archive from running. bin/nav-run executes this binary against a preview,
+  # so a drifted digest would not fail loudly — the resolver would just
+  # re-download on every job, or worse, run what the URL served.
+  local docker_version docker_sha script_version script_sha
+  docker_version="$(arg_of FERRIDRIVER_VERSION)"
+  docker_sha="$(arg_of FERRIDRIVER_SHA256)"
+  script_version="$(sed -n 's/^BOUCLE_FERRIDRIVER_VERSION="${BOUCLE_FERRIDRIVER_VERSION:-\([^}]*\)}".*/\1/p' bin/lib/ferridriver.sh)"
+  script_sha="$(sed -n 's/^BOUCLE_FERRIDRIVER_SHA256="${BOUCLE_FERRIDRIVER_SHA256:-\([^}]*\)}".*/\1/p' bin/lib/ferridriver.sh)"
+
+  [ -n "$docker_version" ] || fail "no ARG FERRIDRIVER_VERSION in $DOCKERFILE"
+  [ -n "$docker_sha" ] || fail "no ARG FERRIDRIVER_SHA256 in $DOCKERFILE"
+  [ -n "$script_version" ] || fail "no BOUCLE_FERRIDRIVER_VERSION default in bin/lib/ferridriver.sh"
+  [ -n "$script_sha" ] || fail "no BOUCLE_FERRIDRIVER_SHA256 default in bin/lib/ferridriver.sh"
+  assert_equal "$docker_version" "$script_version"
+  assert_equal "$docker_sha" "$script_sha"
+}
+
 # ── 3. the image carries what the scripts actually invoke ─────────────
 
 @test "image: apt installs every non-slim binary the scripts call" {

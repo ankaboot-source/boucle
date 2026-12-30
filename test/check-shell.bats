@@ -3,8 +3,9 @@
 #
 # The gate exists because five unset-variable / inherited-environment defects
 # reached a consumer in one window. These tests pin the detection classes:
-# unquoted expansion, unbound variables, syntax errors, and an EXIT trap armed
-# before its handler is defined.
+# unquoted expansion, unbound variables, syntax errors, an EXIT trap armed
+# before its handler is defined, and a browser invocation that drops the
+# resource flag its image-dependent assertions rest on.
 
 setup() {
   load 'test_helper/bats-support/load'
@@ -253,5 +254,60 @@ MR_NOTE_SOURCE_BRANCH=""
 echo "$MR_NOTE_SOURCE_BRANCH"')
   run bin/check-shell "$file"
   assert_success
+  rm -rf "$tmp"
+}
+
+@test "check-shell rejects a moli invocation with no resource flag" {
+  # lesson #129: without --resource Moli skips optional resource families
+  # (images first) and reports each skipped one as a loaded resource, so the
+  # page renders with no images and nothing fails. The invocation spans
+  # continuation lines, so the finding must land on the line it STARTS on —
+  # not on the line that happens to carry the other flags.
+  tmp=$(mktemp -d)
+  file=$(write_fixture "$tmp" moli-continued.sh '#!/usr/bin/env bash
+set -uo pipefail
+URL=http://127.0.0.1/
+port=9400
+moli serve \
+  --realtime \
+  --port "$port" \
+  --lazy
+echo "$URL"')
+  run bin/check-shell "$file"
+  assert_failure
+  assert_output --partial "moli-continued.sh:5:"
+  assert_output --partial "[moli-resource]"
+  assert_output --partial "--resource"
+  rm -rf "$tmp"
+}
+
+@test "check-shell accepts a moli invocation carrying --resource" {
+  tmp=$(mktemp -d)
+  file=$(write_fixture "$tmp" moli-resource.sh '#!/usr/bin/env bash
+set -uo pipefail
+URL=http://127.0.0.1/
+moli fetch --resource --dump screenshot_full "$URL" > /dev/null')
+  run bin/check-shell "$file"
+  assert_success
+  assert_output --partial "OK: shell safety gate"
+  rm -rf "$tmp"
+}
+
+@test "check-shell accepts a resource flag on a continuation line" {
+  # The flag is routinely written below the invocation, and the binary is
+  # routinely reached through a variable: the check must decide on the WHOLE
+  # command and still recognise "$MOLI" as the browser.
+  tmp=$(mktemp -d)
+  file=$(write_fixture "$tmp" moli-flag-late.sh '#!/usr/bin/env bash
+set -uo pipefail
+URL=http://127.0.0.1/
+MOLI=moli
+"$MOLI" fetch \
+  --dump screenshot_full \
+  --resource \
+  "$URL" > /dev/null')
+  run bin/check-shell "$file"
+  assert_success
+  assert_output --partial "OK: shell safety gate"
   rm -rf "$tmp"
 }

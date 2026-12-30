@@ -73,11 +73,11 @@ setup() {
   assert_output --partial "base=https://preview.example.test"
 }
 
-@test "the command receives BOUCLE_HOME so it can source bin/nav-assert" {
-  BOUCLE_REVIEW_COMMAND='test -r "$BOUCLE_HOME/bin/nav-assert" && echo "nav-assert reachable"'
+@test "the command receives BOUCLE_HOME so it can execute bin/nav-run" {
+  BOUCLE_REVIEW_COMMAND='test -r "$BOUCLE_HOME/bin/nav-run" && echo "nav-run reachable"'
   run boucle_review_command_evidence "https://preview.example.test"
   assert_success
-  assert_output --partial "nav-assert reachable"
+  assert_output --partial "nav-run reachable"
 }
 
 # ── Output hygiene ────────────────────────────────────────────────────
