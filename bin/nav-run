@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# bin/nav-run — run a consumer's functional navigation specs against $BASE.
+#
+# EXECUTED, not sourced (unlike bin/nav-assert, which it replaces). A consumer
+# points a stage at it:
+#
+#   BOUCLE_REVIEW_COMMAND="$BOUCLE_HOME/bin/nav-run"
+#   BOUCLE_E2E_COMMAND="$BOUCLE_HOME/bin/nav-run"
+#
+# Only $BASE changes between the two: the preview URL at review, the production
+# URL post-merge. That contract is inherited from bin/nav-assert unchanged.
+#
+# The specs themselves live in the consumer repo under tests/nav/, are written
+# by the worker in the same MR as the feature, and are ordinary Playwright-shaped
+# TypeScript:
+#
+#   import { test, expect } from '@ferridriver/test'
+#
+#   test("La page contact s'ouvre", async ({ page }) => {
+#     await page.setViewportSize({ width: 390, height: 844 })
+#     await page.goto('/contact')
+#     await expect(page.locator('form[name=contact]')).toBeVisible()
+#     await page.getByLabel('Email').fill('test@example.com')
+#     await page.getByRole('button', { name: 'Envoyer' }).click()
+#     await expect(page.locator('.confirmation')).toBeVisible()
+#   })
+#
+# ── How $BASE reaches the spec, and why it is not an env var ──────────────
+# Measured on 2026-12-29: inside ferridriver's test runtime `process.env` is
+# `undefined` (`process` itself is an object, `env` is not). A spec therefore
+# CANNOT read $BASE directly, and `${BASE}` is not substituted in the config
+# file either — both were tested and both fail.
+#
+# The path that works is `[test.use] baseURL` plus relative `page.goto('/…')`,
+# which is also how Playwright's own corpus is written. This script writes that
+# key into a THROWAWAY overlay under $TMPDIR and passes it with `--config`.
+# Measured: the overlay MERGES rather than replaces —
+#
+#   KEY                       VALUE                    FROM
+#   test.browser.use.baseURL  "http://127.0.0.1:8891"  base.toml      ← overlay
+#   test.testMatch            ["tests/**/*.spec.ts"]   ferridriver.toml ← consumer
+#
+# so a consumer keeps full ownership of its own ferridriver.toml and boucle
+# never writes into the repo it is testing.
+#
+# ── The browser ──────────────────────────────────────────────────────────
+# One `moli serve` per run, holding one session across the whole suite, exactly
+# as bin/nav-assert did. Two flags are load-bearing and neither is a tuning
+# knob:
+#
+#   --realtime   without it a viewport change after load leaves computed
+#                styles stale (a 3-column grid still reports as 1 column) and
+#                an off-screen element is "not interactable"
+#   --resource   without it Moli marks image resources PolicySkipped and
+#                completes them locally as successful, so an <img> reports
+#                `complete: true` with `naturalWidth: 0` and EVERY layout that
+#                depends on an image collapses with no error (moli#2080).
+#                Measured on one fixture: 358x0 without, 358x239 with,
+#                against Chromium's 358x239.
+#
+# bin/check-shell enforces that flag on every Moli invocation in this repo
+# (lesson #129): the failure is silent, so it needs a command, not a rule.
+#
+# ── What this script does NOT inherit from bin/nav-assert ─────────────────
+# nav-assert made "a parcours that runs ZERO assertions exits non-zero" an
+# invariant of its own summary. ferridriver covers the file-level half of that
+# — no matching file, or a file declaring no `test()`, is `Error: No tests
+# found` with exit 1, measured — but a `test()` whose BODY asserts nothing
+# passes with exit 0. That hole is real and is not closed here: closing it
+# needs an assertion counter inside the runner. The worker prompt states the
+# rule; nothing enforces it.
+set -uo pipefail
+
+_NAV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=bin/lib/moli.sh
+. "$_NAV_DIR/lib/moli.sh"
+# shellcheck source=bin/lib/ferridriver.sh
+. "$_NAV_DIR/lib/ferridriver.sh"
+
+_NAV_PID=""
+_NAV_LOG=""
+_NAV_OVERLAY=""
+_NAV_SPEC_DIR="${BOUCLE_NAV_SPEC_DIR:-tests/nav}"
+
+# ── teardown ─────────────────────────────────────────────────────────────
+# Defined BEFORE the trap is armed: a handler armed first and defined later
+# silently does nothing (bin/check-shell rejects that ordering).
+_nav_cleanup() {
+  if [ -n "$_NAV_PID" ]; then
+    kill "$_NAV_PID" 2> /dev/null || true
+    wait "$_NAV_PID" 2> /dev/null || true
+    _NAV_PID=""
+  fi
+  [ -n "$_NAV_LOG" ] && rm -f "$_NAV_LOG"
+  [ -n "$_NAV_OVERLAY" ] && rm -f "$_NAV_OVERLAY"
+  return 0
+}
+trap _nav_cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+_nav_die() {
+  echo "NAV: BROKEN — $1" >&2
+  echo "NAV SUMMARY: 0 passed, 1 failed (${1})"
+  exit 1
+}
+
+# ── server lifecycle ─────────────────────────────────────────────────────
+# Executors are shared between jobs and issues, so the port must not be a
+# fixed handle. It is derived from the PID inside a 500-port window and
+# retried on collision: `moli serve` fails fast and loudly on a taken port,
+# so a collision costs one attempt rather than a silent attach to another
+# issue's browser.
+#
+# Started as a DIRECT child, deliberately: the EXIT trap must be able to kill
+# it. `setsid` would detach it and leave an orphan holding the port for the
+# rest of the executor's life.
+#
+# Readiness is the CDP endpoint, not /status: what the runner needs is the
+# webSocketDebuggerUrl, so the probe asks for the thing it is about to use.
+_nav_start_server() {
+  local base attempt port probe body
+
+  base="${BOUCLE_NAV_PORT_BASE:-9400}"
+  for attempt in 1 2 3 4 5 6 7 8; do
+    port=$((base + (($$ + attempt * 97) % 500)))
+    _NAV_LOG="${TMPDIR:-/tmp}/boucle-nav-$$-${port}.log"
+
+    "$MOLI" serve --lazy --realtime --resource --port "$port" > "$_NAV_LOG" 2>&1 &
+    _NAV_PID=$!
+
+    for probe in $(seq 1 "${BOUCLE_NAV_READY_PROBES:-40}"); do
+      if ! kill -0 "$_NAV_PID" 2> /dev/null; then
+        break # died — almost always the port was taken
+      fi
+      body="$(curl -sS --max-time 2 "http://127.0.0.1:${port}/json/version" 2> /dev/null)"
+      NAV_WS="$(printf '%s' "$body" | jq -r '.webSocketDebuggerUrl // empty' 2> /dev/null)"
+      if [ -n "$NAV_WS" ]; then
+        return 0
+      fi
+      sleep 0.25
+    done
+
+    kill "$_NAV_PID" 2> /dev/null || true
+    wait "$_NAV_PID" 2> /dev/null || true
+    _NAV_PID=""
+  done
+  return 1
+}
+
+# ── the overlay carrying $BASE ───────────────────────────────────────────
+# A TOML basic string: only `"` and `\` need escaping, and a URL carrying
+# either is malformed anyway — escaping them is cheaper than trusting that.
+_nav_write_overlay() {
+  local escaped
+  escaped="${BASE//\\/\\\\}"
+  escaped="${escaped//\"/\\\"}"
+  _NAV_OVERLAY="${TMPDIR:-/tmp}/boucle-nav-$$-base.toml"
+  cat > "$_NAV_OVERLAY" << TOML || return 1
+# Written by bin/nav-run for one run, then deleted. Overlaid on the consumer's
+# own ferridriver.toml with --config, which MERGES: every other key the
+# consumer set survives.
+[test.use]
+baseURL = "${escaped}"
+TOML
+  return 0
+}
+
+# ── preflight ────────────────────────────────────────────────────────────
+# Each failure is reported as a FAIL verdict rather than a crash: a run that
+# dies before printing a line leaves the reviewer with no evidence at all.
+[ -n "${BASE:-}" ] || _nav_die "BASE is unset — no URL to navigate"
+command -v curl > /dev/null 2>&1 || _nav_die "curl is required to probe the browser endpoint"
+command -v jq > /dev/null 2>&1 || _nav_die "jq is required to read the browser endpoint"
+
+if [ ! -d "$_NAV_SPEC_DIR" ]; then
+  # Not an error: a consumer with no parcours yet is the normal state. Say so
+  # and exit 0 — a missing directory must not read as a broken browser.
+  echo "NAV: no spec directory '$_NAV_SPEC_DIR' — nothing to run"
+  echo "NAV SUMMARY: 0 passed, 0 failed (no specs)"
+  exit 0
+fi
+
+boucle_moli_setup nav-run || _nav_die "browser unavailable"
+boucle_ferridriver_setup nav-run || _nav_die "test runner unavailable"
+_nav_start_server || _nav_die "moli serve did not become ready$([ -n "$_NAV_LOG" ] && [ -s "$_NAV_LOG" ] && printf ' (%s)' "$(tr '\n' ' ' < "$_NAV_LOG" | cut -c1-160)")"
+_nav_write_overlay || _nav_die "could not write the baseURL overlay"
+
+# ── run ──────────────────────────────────────────────────────────────────
+# Positional arguments are passed through as ferridriver's file filters, so a
+# consumer or a lane can narrow the suite without a second entry point.
+echo "NAV: running $_NAV_SPEC_DIR against $BASE"
+"$FERRIDRIVER" test \
+  --config "$_NAV_OVERLAY" \
+  --connect "$NAV_WS" \
+  --forbid-only \
+  "$@"
+exit $?

@@ -622,12 +622,14 @@ protection (`bin/setup --profile ops`, #203).
 ## 🗺️ Roadmap
 
 - [x] **Rust-native rendering** — preview rendering and the functional
-      parcours run on [Moli](https://github.com/lexmount/moli) (V8 +
+      navigation specs run on [Moli](https://github.com/lexmount/moli) (V8 +
       Servo/Stylo + Taffy + Parley in one binary). No Chromium, no Node on
       the browser path: one `moli fetch` per viewport for a capture, and
-      WebDriver Classic over `curl` + `jq` for the parcours. Measured at
-      11.05 s / 89 MB / 2 processes against 20.35 s / 909 MB / 13 for the
-      Chromium + `agent-browser` path it replaced (#391).
+      for the navigation specs one `moli serve` driven over CDP by
+      [ferridriver](https://github.com/ferri-land/ferridriver), a static
+      Rust binary that runs Playwright-shaped specs (`bin/nav-run`, #458).
+      Measured at 11.05 s / 89 MB / 2 processes against 20.35 s / 909 MB /
+      13 for the Chromium + `agent-browser` path it replaced (#391).
 - [ ] **cost estimate** — per-issue token-cost estimate and tracking
 
 ## ⚖️ License

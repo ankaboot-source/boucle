@@ -687,7 +687,18 @@ default:
           echo "$1: MISSING — $2"
         fi
       }
-      _probe moli           "bin/render-preview (triage preview, worker screenshots), bin/nav-assert (functional parcours)"
+      _probe moli           "bin/render-preview (triage preview, worker screenshots), bin/nav-run (functional parcours)"
+      # ferridriver rides that same parcours: bin/nav-run drives
+      # `ferridriver test --connect <ws>` against the Moli server, and a binary
+      # that dropped `--connect` still answers `--version` while every spec
+      # dies on an unknown option. bin/lib/ferridriver.sh gates a resolved
+      # binary on the same flag, so probe the capability here too instead of
+      # letting the failure surface mid-run.
+      _probe ferridriver    "bin/nav-run (functional parcours: runs the tests/nav/ specs)"
+      if command -v ferridriver >/dev/null 2>&1 \
+        && ! ferridriver test --help 2>/dev/null | grep -q -- '--connect'; then
+        echo "ferridriver: --connect MISSING — bin/nav-run drives the browser through it; rebuild the image at the pinned version"
+      fi
       _probe python3        "worker screenshot server, bin/check-lessons"
       _probe make           "npm ci native modules (node-gyp), make check"
       _probe git            "every forge operation"

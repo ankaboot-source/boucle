@@ -1233,3 +1233,7 @@
   - 'DO verify the durable artifact the action itself leaves (a body marker, a label) on the forge before acting, in any state, and skip when it exists — the marker outlives a lost state write.'
   - 'DO fail CLOSED on that verification: a failed lookup creates nothing for that item and leaves the state untouched so a later pass retries, because a duplicate side effect is worse than a delayed one. Give the lookup a distinct failure status (non-zero) so "found nothing" and "could not ask" never collapse.'
   - 'DO read the state back after every write and name the likely cause (missing role or permission) in the WARN, so a cache that never persists is visible instead of silent.'
+129:
+  title: A browser invocation must ask for the resources its assertions depend on
+  enforced_by: bin/check-shell
+  reason: 'A `moli serve` or `moli fetch` run without --resource, -r or --image marks every optional resource family (images first) as skipped and reports each one as a successful load. The page then renders without images and nothing fails: an image answers complete with a zero intrinsic size, so every layout that depends on one collapses, and the screenshot, the click targets and the geometry assertions built on it are all wrong while the command exits zero. The check rejects any such invocation in the repository; the flag is a correctness requirement, not a tuning knob.'
