@@ -80,10 +80,13 @@ boucle_ci_post_merge() {
     echo "External deploy complete. Target URL: $live_url"
   else
     # ── Self mode: build + deploy directly ─────────────────────────
-    # The merge commit carries [skip ci] (inherited from the worker commits),
-    # so the push-triggered deploy job never fires. Post-merge performs the
-    # deploy itself via boucle_do_deploy instead of polling for a pipeline
-    # that can never be observed.
+    # No push-triggered deploy job ever fires for the merge: every loop job
+    # requires CI_PIPELINE_SOURCE == "trigger" (.gitlab-ci.yml), so the push
+    # of the merge commit starts nothing. Post-merge performs the deploy
+    # itself via boucle_do_deploy instead of polling for a pipeline that can
+    # never be observed. (The reason used to be the [skip ci] marker the
+    # worker commits carried; that convention is gone and the job rules are
+    # what makes the poll dead code — see lesson #110.)
     echo "Self deploy mode — building and deploying..."
     local deploy_url
     deploy_url=$(boucle_do_deploy) || {

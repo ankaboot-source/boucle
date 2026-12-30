@@ -54,6 +54,13 @@ lint: check-shell
 	printf '%s\n' $$files | xargs shfmt -d $(SHFMT_FLAGS)
 	@echo ">> check-lessons"; \
 	python3 bin/check-lessons LESSONS.yml
+# Commit-message policy (lesson #130): a CI-skip marker disables the check job
+# that would grade the commit. The commit-msg hook is the gate (make
+# install-hooks); this is the backstop for a marked commit that is not the head
+# of a pull request. It passes with a stated reason when the context offers no
+# range (shallow clone, first commit).
+	@echo ">> check-commit-msg"; \
+	bin/check-commit-msg
 
 # Apply formatting in place (local use only).
 fix:

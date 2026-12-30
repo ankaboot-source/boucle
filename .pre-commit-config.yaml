@@ -65,6 +65,20 @@ repos:
         args: ["-i", "2", "-bn", "-ci", "-sr"]
         exclude: ^\.jcode/
 
+  # ── commit message policy (local hook, commit-msg stage) ──
+  # A CI-skip marker in a commit message disables the check job that would
+  # grade that very commit, on both forges (lesson #130). This hook is the
+  # only place the commit can still be refused: once it is pushed, the job
+  # that would judge it is the job it turned off. Commit-msg stage, so the
+  # author is told while the message is still in the editor's buffer.
+  - repo: local
+    hooks:
+      - id: check-commit-msg
+        name: commit message policy (no CI-skip marker)
+        entry: bin/check-commit-msg --message
+        language: system
+        stages: [commit-msg]
+
   # ── bats unit tests (local hook, pre-push so commits stay fast) ──
   - repo: local
     hooks:
@@ -75,4 +89,4 @@ repos:
         pass_filenames: false
         stages: [pre-push]
 
-default_install_hook_types: [pre-commit, pre-push]
+default_install_hook_types: [pre-commit, pre-push, commit-msg]

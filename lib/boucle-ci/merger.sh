@@ -199,9 +199,9 @@ boucle_ci_merger() {
   # so the next approved MR can start merging instead of waiting 2+ min
   # for the deploy to finish.
   #
-  # Chain to post-merge so it builds + deploys + triggers e2e. The merge
-  # commit carries [skip ci] (inherited from the worker commits), so the
-  # push-triggered deploy job never fires — post-merge performs the deploy
-  # itself in self mode (calls boucle_do_deploy directly).
+  # Chain to post-merge so it builds + deploys + triggers e2e. The push of the
+  # merge commit starts no deploy job — every loop job requires
+  # CI_PIPELINE_SOURCE == "trigger" — so post-merge performs the deploy itself
+  # in self mode (calls boucle_do_deploy directly).
   chain_to_role "$BOUCLE_ISSUE" "post-merge"
 }

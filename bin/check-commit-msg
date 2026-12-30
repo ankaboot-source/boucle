@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+# bin/check-commit-msg — reject CI-skip markers in commit messages (lesson #130)
+#
+# A commit message that carries a CI-skip marker disables the very job that
+# would grade it. On GitHub, `[skip ci]`, `[ci skip]`, `[no ci]`,
+# `[skip actions]`, `[actions skip]` and the `skip-checks: true` trailer
+# suppress the workflow runs a push or a pull request would trigger — the
+# `check` job restates that in its own `if`. On GitLab, `[ci skip]` and
+# `[skip ci]` in any capitalization (optionally spelled with `-` or `_`) skip
+# the pipeline. Either way the result is the same: no shellcheck, no shfmt, no
+# bats, and nothing red — the forge simply reports no checks at all.
+#
+# Two ways the marker gets written:
+#   * by convention — worker commits once carried it, and 37 of 40 consecutive
+#     commits reached the default branch unlinted and untested;
+#   * by inadvertence — a commit whose subject NAMES the marker, because the
+#     change is about the marker, suppresses its own run. Naming it is the
+#     natural thing to write whenever a change touches it. Write "CI-skip
+#     marker" in prose instead of the literal.
+#
+# ── Two modes ───────────────────────────────────────────────────────────
+#   bin/check-commit-msg --message FILE...   grade commit-message files.
+#       This is the `commit-msg` hook mode: prek/pre-commit passes
+#       .git/COMMIT_EDITMSG. Git's own comment lines (`#`) are stripped first —
+#       git removes them before the message is stored, so a `--verbose` diff
+#       quoting the marker is not a violation.
+#   bin/check-commit-msg [--range BASE..HEAD]  grade every commit message the
+#       range introduces. An explicit range that cannot be resolved FAILS
+#       CLOSED (exit 2) — a range given by a caller is a promise.
+#   bin/check-commit-msg                      range mode with a resolved
+#       default: the merge-request target branch, else the push before-SHA,
+#       else the trunk-relative merge base, else HEAD~1..HEAD. When none
+#       resolves (shallow clone, first commit, no git context) it prints the
+#       reason and passes — the hook is the gate, this is the backstop.
+#
+# ── What CI can and cannot catch ────────────────────────────────────────
+# The `commit-msg` hook is the only point where the commit can still be
+# refused: once it is pushed, the job that would judge it is the job it turned
+# off. The range mode catches a marked commit that is NOT the head of a pull
+# request (GitHub consults only the head commit for `pull_request` events, so
+# the run still happens). It canNOT catch a marked head commit, nor a marked
+# push straight to the trunk — from CI, nothing can. That is the limit of this
+# check, not an omission in it.
+#
+# Exit codes:
+#   0 — no marker found, or no range to check (reason printed)
+#   1 — at least one commit message carries a marker
+#   2 — usage error, unreadable message file, or an unresolvable explicit range
+#
+# Read-only and idempotent. Passes shellcheck and shfmt.
+set -euo pipefail
+
+default_branch="${CI_DEFAULT_BRANCH:-${GITHUB_BASE_REF:-main}}"
+
+# ── The rule ────────────────────────────────────────────────────────────
+# One bracketed marker family, matched case-insensitively, with the space
+# spelled as a space, a dash or an underscore (GitLab accepts all three).
+# `[skip ci]` is matched anywhere in the message, exactly as the forges match
+# it — a marker inside a quoted block still skips the run.
+MARKER_RE='\[[[:space:]]*(skip[[:space:]_-]+ci|ci[[:space:]_-]+skip|no[[:space:]_-]+ci|skip[[:space:]_-]+actions|actions[[:space:]_-]+skip)[[:space:]]*\]'
+# The documented trailer form: a `skip-checks: true` line in the trailer block.
+TRAILER_RE='^[[:space:]]*skip-checks:[[:space:]]*true[[:space:]]*$'
+
+FOUND=0
+
+usage() {
+  cat >&2 << 'EOF'
+Usage:
+  bin/check-commit-msg --message FILE...     grade commit-message files (commit-msg hook)
+  bin/check-commit-msg --range BASE..HEAD    grade the commit messages a range introduces
+  bin/check-commit-msg                       range mode with a resolved default
+EOF
+  exit 2
+}
+
+# remediation: printed once, after every finding, so the author knows what to
+# write instead. A rejected commit is not lost — `git commit` keeps the message
+# in .git/COMMIT_EDITMSG; reword it and commit again.
+remediation() {
+  cat >&2 << 'EOF'
+
+A CI-skip marker disables the check job (shellcheck, shfmt, bats) for this
+commit on both forges. The loop writes almost all of this repository's code, so
+its commits meet the same bar as a human's: the gate is not optional.
+
+Write the marker's NAME, never the literal:
+  bad : fix(ci): drop the stale [skip ci] convention
+  good: fix(ci): drop the stale CI-skip convention
+
+The message you just wrote is kept in .git/COMMIT_EDITMSG — reword and re-run
+`git commit`. If a commit genuinely must skip CI (an engine-generated deploy or
+re-sync commit in another repository), it is created with --no-verify at the
+call site, not exempted here.
+EOF
+}
+
+# strip_comments: read a commit-message file on stdin and drop git's own
+# comment lines. `git stripspace --strip-comments` is the same code git runs
+# before storing the message, so the check grades what will actually be
+# committed. Fall back to the raw text when git is unavailable.
+strip_comments() {
+  local raw
+  raw=$(cat)
+  printf '%s\n' "$raw" | git stripspace --strip-comments 2> /dev/null \
+    || printf '%s\n' "$raw"
+}
+
+# scan_message <label> <text>: print every offending line of one message.
+# Returns 0 always; sets FOUND on a hit (the caller keeps scanning so an
+# author sees every violation at once, not one per re-run).
+scan_message() {
+  local label="$1" text="$2" hits=""
+  hits=$(printf '%s\n' "$text" | grep -nEi -e "$MARKER_RE" -e "$TRAILER_RE" || true)
+  [ -n "$hits" ] || return 0
+  FOUND=1
+  echo "ERROR: ${label} carries a CI-skip marker:" >&2
+  printf '%s\n' "$hits" | sed 's/^/    /' >&2
+}
+
+# ── Mode: --message FILE... ─────────────────────────────────────────────
+check_message_files() {
+  local file text
+  [ "$#" -gt 0 ] || usage
+  for file in "$@"; do
+    if [ ! -r "$file" ]; then
+      echo "check-commit-msg: ERROR: cannot read commit-message file: ${file}" >&2
+      exit 2
+    fi
+    text=$(strip_comments < "$file")
+    scan_message "commit message (${file})" "$text"
+  done
+}
+
+# ── Range resolution ────────────────────────────────────────────────────
+rev_resolves() {
+  [ -n "${1:-}" ] && git rev-parse --verify --quiet "${1}^{commit}" > /dev/null 2>&1
+}
+
+merge_base_of() {
+  git merge-base "$1" "$2" 2> /dev/null || true
+}
+
+# trunk_ref: the trunk as this clone can name it, or nothing.
+trunk_ref() {
+  if rev_resolves "origin/${default_branch}"; then
+    printf '%s\n' "origin/${default_branch}"
+  elif rev_resolves "${default_branch}"; then
+    printf '%s\n' "${default_branch}"
+  fi
+}
+
+# resolve_default_range: print "BASE HEAD" for the best range this context
+# offers, or nothing when none resolves. Order: merge-request target branch
+# (GitLab MR, GitHub pull request), push before-SHA (GitLab), trunk-relative
+# merge base, HEAD~1.
+resolve_default_range() {
+  local after="HEAD" target base trunk
+  target="${CI_MERGE_REQUEST_TARGET_BRANCH_NAME:-${GITHUB_BASE_REF:-}}"
+  if [ -n "$target" ]; then
+    local target_ref="origin/${target}"
+    rev_resolves "$target_ref" || target_ref="$target"
+    if rev_resolves "$target_ref"; then
+      base=$(merge_base_of "$target_ref" "$after")
+      [ -n "$base" ] || base="$target_ref"
+      printf '%s %s\n' "$base" "$after"
+      return 0
+    fi
+  fi
+  local before="${CI_COMMIT_BEFORE_SHA:-}"
+  if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ] && rev_resolves "$before"; then
+    rev_resolves "${CI_COMMIT_SHA:-}" && after="${CI_COMMIT_SHA}"
+    base=$(merge_base_of "$before" "$after")
+    [ -n "$base" ] || base="$before"
+    printf '%s %s\n' "$base" "$after"
+    return 0
+  fi
+  trunk=$(trunk_ref)
+  if [ -n "$trunk" ]; then
+    base=$(merge_base_of "$trunk" "$after")
+    # A trunk base that already IS the head says nothing about this push: fall
+    # through to HEAD~1 rather than reporting an empty range as a pass.
+    if [ -n "$base" ] && [ "$base" != "$(git rev-parse "$after" 2> /dev/null)" ]; then
+      printf '%s %s\n' "$base" "$after"
+      return 0
+    fi
+  fi
+  if rev_resolves 'HEAD~1'; then
+    printf '%s %s\n' 'HEAD~1' "$after"
+    return 0
+  fi
+  return 1
+}
+
+# ── Mode: range ─────────────────────────────────────────────────────────
+# check_range <base> <after>
+check_range() {
+  local base="$1" after="$2" sha subject
+  echo "check-commit-msg: range ${base}..${after}"
+  for sha in $(git log --format=%H "${base}..${after}"); do
+    subject=$(git log -1 --format=%s "$sha")
+    scan_message "commit ${sha:0:12} (${subject})" "$(git log -1 --format=%B "$sha")"
+  done
+}
+
+check_explicit_range() {
+  local spec="$1" base after
+  case "$spec" in
+    *...*)
+      echo "check-commit-msg: ERROR: use BASE..HEAD (two dots), not a symmetric difference: ${spec}" >&2
+      exit 2
+      ;;
+    *..*)
+      base="${spec%%..*}"
+      after="${spec##*..}"
+      ;;
+    *)
+      echo "check-commit-msg: ERROR: --range expects BASE..HEAD, got: ${spec}" >&2
+      exit 2
+      ;;
+  esac
+  [ -n "$after" ] || after="HEAD"
+  if ! rev_resolves "$base" || ! rev_resolves "$after"; then
+    cat >&2 << EOF
+check-commit-msg: cannot resolve the range ${spec} — FAILING CLOSED.
+
+  base : ${base:-<empty>}
+  head : ${after}
+
+A range a caller asked for is a promise, and an unverifiable range must never
+become a pass. The usual cause is a shallow clone (fetch-depth / GIT_DEPTH)
+that never fetched the base. Deepen the clone, or drop --range to use the
+resolved default.
+EOF
+    exit 2
+  fi
+  check_range "$base" "$after"
+}
+
+check_default_range() {
+  local range base after
+  if ! range=$(resolve_default_range); then
+    echo "check-commit-msg: no commit range to check (first commit, shallow clone, or no git context) — pass"
+    echo "check-commit-msg: the commit-msg hook is the gate; this range check is a backstop. Install it with: make install-hooks"
+    exit 0
+  fi
+  base="${range%% *}"
+  after="${range##* }"
+  check_range "$base" "$after"
+}
+
+# ── Dispatch ────────────────────────────────────────────────────────────
+case "${1:-}" in
+  --message)
+    shift
+    check_message_files "$@"
+    ;;
+  --range)
+    shift
+    [ "$#" -eq 1 ] || usage
+    check_explicit_range "$1"
+    ;;
+  -h | --help)
+    usage
+    ;;
+  '')
+    check_default_range
+    ;;
+  *)
+    echo "check-commit-msg: ERROR: unknown argument: $1" >&2
+    usage
+    ;;
+esac
+
+if [ "$FOUND" -eq 1 ]; then
+  remediation
+  echo "check-commit-msg FAILED — CI-skip marker in a commit message" >&2
+  exit 1
+fi
+
+echo "check-commit-msg OK — no CI-skip marker"
+exit 0
