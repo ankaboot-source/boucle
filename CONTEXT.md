@@ -202,6 +202,10 @@ Contributions to boucle must align with this line.
   37 of 40 consecutive commits reach the default branch unlinted and
   untested (issue #51). Do not reintroduce it "to be safe": the safety is
   elsewhere, and the marker only removes the quality gate.
+  `bin/check-commit-msg` now rejects the marker in a commit message — in the
+  `commit-msg` hook (the only point where the commit can still be refused) and
+  over the push or pull-request range in `make check` (a partial backstop: a
+  marked head commit produces no run to fail).
 - **The loop's own commits meet the same bar**: boucle writes almost all of
   its own code, so a worker commit must pass `check` (shellcheck, shfmt,
   bats) exactly like a human's. A rule that exempts the agent from the gate

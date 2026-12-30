@@ -361,7 +361,10 @@ jobs:
       && github.ref_type != 'tag'
       && github.repository == 'ankaboot-source/boucle'
       && (github.event_name == 'push' || github.event_name == 'pull_request')
-      && !contains(github.event.head_commit.message, '[skip ci]')
+    # No CI-skip condition here, deliberately. GitHub already suppresses a
+    # marked push or pull request natively, so restating it bought nothing and
+    # read as an endorsement of the marker. The project rejects it at write
+    # time instead — bin/check-commit-msg in the commit-msg hook (lesson #130).
     steps:
       # test/*.bats load bats-support/bats-assert from test/test_helper/, which
       # are git submodules. Without them every test aborts in setup() with
@@ -369,6 +372,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
+          # Full history: `make check` runs bin/check-commit-msg, whose range
+          # mode grades the commit messages a push or a pull request
+          # introduces (lesson #130). A depth-1 checkout has no range to grade,
+          # so the backstop would pass on an unexamined push — and
+          # bin/check-boucle-sync, which resolves its own range here, would
+          # skip for the same reason. 1500 commits cost seconds to clone.
+          fetch-depth: 0
       - uses: actions/setup-node@v7
         with:
           node-version: '22'

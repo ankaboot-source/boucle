@@ -1293,8 +1293,8 @@ HELPER
 }
 
 @test "post-merge self mode calls boucle_do_deploy and chains to e2e with the URL" {
-  # The merge commit carries [skip ci], so the push-triggered deploy job never
-  # fires. Post-merge self mode must build + deploy directly via
+  # The push of the merge commit starts no deploy job (every loop job requires
+  # a trigger pipeline). Post-merge self mode must build + deploy directly via
   # boucle_do_deploy (NOT poll for a pipeline) and chain to e2e with the URL.
   local helper_script
   helper_script=$(mktemp)
@@ -1401,8 +1401,8 @@ HELPER
 
 @test "post-merge self mode no longer polls for a push pipeline" {
   # The 60-iteration polling loop over forge_pipeline_status_for_ref is dead
-  # code — the merge commit carries [skip ci], so the push-triggered deploy
-  # pipeline never fires. It must be gone from post-merge.sh.
+  # code — the push of the merge commit starts no deploy pipeline, because
+  # every loop job requires a trigger. It must be gone from post-merge.sh.
   run grep -q 'forge_pipeline_status_for_ref' lib/boucle-ci/post-merge.sh
   assert_failure
   run grep -q 'waiting for deploy pipeline' lib/boucle-ci/post-merge.sh

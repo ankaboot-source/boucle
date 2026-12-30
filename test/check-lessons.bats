@@ -504,5 +504,5 @@ with open('$root/LESSONS.yml','w') as f: yaml.dump(d, f, allow_unicode=True, sor
 @test "check-lessons counts every form" {
   run bash -c "cd '$REPO_ROOT' && python3 '$CHECK' LESSONS.yml"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"129 lessons (121 injectable, 1 enforced, 3 pruned, 4 merged)"* ]]
+  [[ "$output" == *"130 lessons (121 injectable, 2 enforced, 3 pruned, 4 merged)"* ]]
 }
