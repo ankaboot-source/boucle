@@ -520,7 +520,10 @@ Playwright's own corpus is written. `bin/nav-run` writes that key into a
 throwaway overlay under `$TMPDIR` and passes it with `--config`. The overlay
 MERGES with the consumer's own `ferridriver.toml` rather than replacing it, so
 the consumer keeps full ownership of its config (`testMatch` survives) and
-boucle never writes into the repo it is testing.
+the overlay never writes into the repo it is testing. On a **failing** run
+ferridriver itself leaves a `test-results/` directory (the screenshot and the
+error context of each failing test) at the consumer root, so a consumer MUST
+ignore `test-results/` in its `.gitignore`, exactly as it would for Playwright.
 
 **Why an assertion library rather than driving the browser directly:**
 element-state endpoints are **queries, not assertions**, and that is a property
@@ -539,10 +542,25 @@ whose body asserts nothing passes with exit `0`. Nothing enforces the rule
 `bin/nav-assert` closed that hole with an assertion counter; closing it here
 needs one inside the runner and is not done.
 
-A consumer that **already has Node** MAY substitute `playwright-core`
-(`connectOverCDP` on the same `moli serve` WebSocket, measured working)
-without editing a single spec — the dialect is Playwright's. Playwright is not
-an engine dependency: it stays where the consumer already has it.
+The spec **dialect** is Playwright's, and that is where the substitution ends.
+Measured on 2026-12-30 with Playwright 1.66.1 against the `moli serve` that
+`bin/nav-run` starts (1.1.36):
+
+- An unedited spec does **not** load under `playwright test`: `@ferridriver/test`
+  is resolved inside the ferridriver binary and is not an npm package, so the
+  runner reports `No tests found` and exits `1`.
+- With that import aliased to `@playwright/test` in `package.json`, the same
+  file loads, but the runner's own CDP connection to Moli fails
+  (`browserType.connect: Cannot find object to "undefined"`).
+- The `playwright-core` **library** does work against the same WebSocket:
+  `chromium.connectOverCDP(ws)`, then `goto`, `getByLabel`, `getByRole` and a
+  `locator` waiting for visibility all passed — after a connection that took
+  more than three minutes to return while the machine ran the test suite.
+
+A consumer that already has Node therefore drives `moli serve` with the
+library, never with `playwright test`; it MUST NOT point
+`BOUCLE_REVIEW_COMMAND` at Playwright. Playwright is not an engine dependency:
+it stays where the consumer already has it.
 
 Unlike `bin/render-preview`, which spawns one short-lived `moli fetch` per
 viewport and holds nothing, a navigation run keeps ONE session across every

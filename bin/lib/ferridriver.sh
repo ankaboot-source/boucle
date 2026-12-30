@@ -24,9 +24,12 @@
 #
 # `ldd` reports `statically linked`. The `node_modules/*.d.ts` files
 # `ferridriver init` writes are editor completion only — the run resolves
-# `@ferridriver/test` inside the binary. A consumer that already has Node may
-# point BOUCLE_REVIEW_COMMAND at `playwright-core` against the same
-# `moli serve` endpoint instead: the spec source is identical, measured.
+# `@ferridriver/test` inside the binary. The spec DIALECT is Playwright's, which
+# is where the resemblance stops: an unedited spec does not load under
+# `playwright test` (that import resolves nowhere on npm) and the runner's CDP
+# connection to `moli serve` fails. Only the `playwright-core` library drives
+# the same endpoint (`chromium.connectOverCDP`, measured). Measured 2026-12-30
+# with Playwright 1.66.1 — see LOOP.md §Functional navigation checks.
 #
 # Contract: boucle_ferridriver_setup [tag]
 #   - sets $FERRIDRIVER to the binary to invoke
