@@ -1207,3 +1207,4 @@ x
 {"schema":1,"timestamp":"2026-12-30T06:45:48Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"doctor"}
 {"schema":1,"timestamp":"2026-12-30T14:44:01Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"doctor"}
 {"schema":1,"timestamp":"2026-12-30T20:55:25Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"doctor"}
+{"schema":1,"timestamp":"2026-12-30T21:12:25Z","project":"ankaboot-source/boucle","event":"heartbeat","source":"doctor-opportunistic"}
