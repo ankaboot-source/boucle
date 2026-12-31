@@ -1612,8 +1612,10 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_LYCHEE_SHA256` | `740b9737c542a8fb3f78e1c56542b72963b510c7183c2af15730d6f050d6481f` | sha256 of the lychee release archive, checked against the release's published `.sha256` before extraction. |
 | `BOUCLE_LYCHEE_CACHE` | `/tmp/boucle-lychee` | Where a downloaded lychee binary is cached for the rest of the job. |
 | `BOUCLE_LYCHEE_DOWNLOAD` | `true` | `false` forbids the download fallback; link integrity is then reported unavailable (one informational line), never silently skipped. |
-| `BOUCLE_PAGE_CHECK_EVIDENCE` | *(empty)* | Auto-managed — the page-check outcome (pass/advisory/unavailable) merged into `BOUCLE_REVIEW_EVIDENCE`. Do not set manually. |
+| `BOUCLE_PAGE_CHECK_EVIDENCE` | *(empty)* | Auto-managed — the page-check outcome (pass/advisory/unavailable) injected into the reviewer prompt next to the gate fact. Do not set manually. |
 | `BOUCLE_PAGE_CHECK_FEEDBACK` | *(empty)* | Auto-managed — the latest blocking page-check note (marker + `PAGE: new` lines) injected into the worker prompt. Do not set manually. |
+| `BOUCLE_PAGE_CHECK_PORT_BASE` | `9500` | Base port for the static server that serves a rebuilt head or base tree to `bin/page-check`. Derived from the PID and retried on collision — never the hard-coded 8099 the worker's screenshot server uses. |
+| `BOUCLE_PAGE_CHECK_READY_PROBES` | `40` | Readiness probes (0.25 s apart) before the rebuilt tree is declared unavailable. |
 | `BOUCLE_DIFF_SIZE_EVIDENCE` | *(empty)* | Auto-managed — the diff-size fact injected into a gated reviewer prompt (`BOUCLE_MAX_DIFF_LINES` > 0 and gate PASS: the count and the configured limit). Do not set manually. |
 | `BOUCLE_GATE_FEEDBACK` | *(empty)* | Auto-managed — the latest gate block note (marker + log tail) injected into the worker prompt. Do not set manually. |
 | `BOUCLE_MOLI` | *(empty)* | Explicit path to the Moli binary, bypassing PATH discovery (used by the test suite to inject a stub). The capability probe still runs: a Moli older than 1.1.29 has no `fetch --viewport` and is rejected. |
