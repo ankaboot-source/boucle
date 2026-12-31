@@ -364,6 +364,363 @@ boucle_gate_escalate() {
   fi
 }
 
+# ══ Page-check battery (issue #459) ═══════════════════════════════════════
+# bin/page-check decides two whole classes of defect with exit codes: an
+# accessible name / duplicate id / broken internal link is a property of the
+# rendered DOM, not an opinion, and it must not cost a reviewer step or wait
+# for a human. This stage runs it BEFORE the reviewer agent, at the MR head,
+# against the base build, and turns the result into a machine note the worker
+# can act on.
+#
+# The marker is DELIBERATELY not `boucle:gate`:
+#   - boucle_review_gate's cap counts `boucle:gate` notes, so a second source
+#     sharing the marker would double-count iterations;
+#   - boucle_gate_feedback hands the worker the NEWEST gate note, so a
+#     page-check note carrying that marker would hide the gate's own feedback.
+# A distinct marker gives the page-check its own reader (below) and its own
+# feedback channel, with no cross-talk.
+
+# boucle_page_check_blocked_count <notes_json>
+#   Number of blocking page-check notes (status=fail) in a forge_issue_notes
+#   array. Prints 0 on an unparsable input. The page-check counterpart of
+#   boucle_gate_blocked_count, and the reason the marker must be distinct.
+boucle_page_check_blocked_count() {
+  local n
+  n=$(echo "${1:-[]}" \
+    | jq -r '[.[] | select((.body // "") | test("<!-- boucle:page-check v=1 status=fail"))] | length' 2> /dev/null || echo 0)
+  printf '%s' "${n:-0}"
+}
+
+# boucle_page_check_feedback <notes_json>
+#   The body of the LATEST page-check note when it is a block, else empty.
+#   Reaches the worker as BOUCLE_PAGE_CHECK_FEEDBACK, exactly like
+#   BOUCLE_GATE_FEEDBACK: the note is the channel, because the state cache dies
+#   with an ephemeral runner.
+boucle_page_check_feedback() {
+  echo "${1:-[]}" \
+    | jq -r '([.[] | select((.body // "") | contains("<!-- boucle:page-check v=1"))] | first) as $n
+             | if (($n.body // "") | test("status=fail")) then $n.body else empty end' 2> /dev/null || echo ""
+}
+
+# _boucle_page_check_tree_run <sha> <label> <prefix> [page-check args...]
+#   Rebuild <sha> in a throwaway worktree, serve it, run bin/page-check against
+#   it, and write the outcome next to <prefix>:
+#     <prefix>.rc        page-check's exit code (the file is written only when
+#                        page-check itself ran)
+#     <prefix>.out/.err  its stdout and stderr
+#     <prefix>.reason    why the tree could not be produced (return 1)
+#   Returns 0 when page-check ran, 1 when the tree was unavailable.
+#
+#   MUST be called inside a SUBSHELL. It arms EXIT/INT/TERM traps, and
+#   bin/jc already owns the process-wide EXIT trap (the health record):
+#   replacing it would drop the health row on every reviewer run.
+#   The trap handler is defined BEFORE it is armed (bin/check-shell rejects the
+#   other order, and the failure it prevents is a handler that silently does
+#   nothing).
+_boucle_page_check_tree_run() {
+  local sha="$1" label="$2" prefix="$3"
+  shift 3
+  local rel="${BOUCLE_BUILD_OUTPUT:-public}"
+  local build_cmd="${BOUCLE_BUILD_CMD:-boucle-build}"
+  local port_base="${BOUCLE_PAGE_CHECK_PORT_BASE:-9500}"
+  local out port attempt ready=0 probe max_probe
+  max_probe="${BOUCLE_PAGE_CHECK_READY_PROBES:-40}"
+
+  # The cleanup state is GLOBAL on purpose. The trap fires at SUBSHELL exit, by
+  # which point this function has returned and its `local`s are gone: a handler
+  # reading a local dies under `set -u` on its first line and cleans up NOTHING
+  # (observed: a leaked static server and a worktree registration left behind).
+  # Globals are safe here because the whole function runs in a dedicated
+  # subshell — nothing outside it can see them.
+  _bpc_dir="${CI_PROJECT_DIR:-$(pwd)}"
+  _bpc_wt="${BOUCLE_PAGE_CHECK_TMP:?BOUCLE_PAGE_CHECK_TMP must be set}/tree-${label}"
+  _bpc_pid=""
+
+  case "$rel" in
+    /*) out="$rel" ;;
+    *) out="${_bpc_wt}/${rel}" ;;
+  esac
+
+  _boucle_page_check_cleanup() {
+    if [ -n "${_bpc_pid:-}" ]; then
+      kill "$_bpc_pid" 2> /dev/null || true
+      wait "$_bpc_pid" 2> /dev/null || true
+      _bpc_pid=""
+    fi
+    # A worktree that git still knows about is a leak the doctor would later
+    # read as a stale branch lane. `--expire=now` is not cosmetic: a plain
+    # `prune` honours gc.worktreePruneExpire (one hour) and therefore keeps an
+    # entry whose directory has just been removed.
+    git -C "${_bpc_dir:-.}" worktree remove --force "${_bpc_wt:-}" > /dev/null 2>&1 || true
+    rm -rf "${_bpc_wt:-}"
+    git -C "${_bpc_dir:-.}" worktree prune --expire=now > /dev/null 2>&1 || true
+    return 0
+  }
+  trap _boucle_page_check_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  if ! git -C "$_bpc_dir" rev-parse --git-dir > /dev/null 2>&1; then
+    printf '%s is not a git checkout\n' "$_bpc_dir" > "$prefix.reason"
+    return 1
+  fi
+  # The review job may already hold the head object (the gate checked it out),
+  # and the base is usually the merge base. Try the local object store first;
+  # a fetch by SHA is refused by most forges unless it was explicitly enabled.
+  if ! git -C "$_bpc_dir" cat-file -e "${sha}^{commit}" 2> /dev/null; then
+    git -C "$_bpc_dir" fetch -q --depth 1 origin "$sha" > "$prefix.fetch.log" 2>&1 || true
+  fi
+  if ! git -C "$_bpc_dir" cat-file -e "${sha}^{commit}" 2> /dev/null; then
+    printf 'commit %s cannot be fetched or found locally\n' "$sha" > "$prefix.reason"
+    return 1
+  fi
+
+  rm -rf "$_bpc_wt"
+  if ! git -C "$_bpc_dir" worktree add --detach "$_bpc_wt" "$sha" > "$prefix.worktree.log" 2>&1; then
+    printf 'git worktree add failed for %s\n' "$sha" > "$prefix.reason"
+    return 1
+  fi
+  # Build INSIDE the throwaway tree, never in the review job's own checkout:
+  # that one may be detached at the MR head (the gate leaves it there), so
+  # building "here" would serve the wrong tree or dirty it for the next stage.
+  if ! (
+    cd "$_bpc_wt" || exit 1
+    export BOUCLE_BUILD_OUTPUT="$out"
+    eval "$build_cmd"
+  ) > "$prefix.build.log" 2>&1; then
+    printf 'BOUCLE_BUILD_CMD (%s) failed for %s\n' "$build_cmd" "$sha" > "$prefix.reason"
+    return 1
+  fi
+  if [ ! -d "$out" ]; then
+    printf 'the build produced no directory at %s\n' "$out" > "$prefix.reason"
+    return 1
+  fi
+
+  # Port derivation, same scheme as bin/nav-run: PID-derived, bounded, and
+  # never the hard-coded 8099 the worker's screenshot server uses — two
+  # processes in one job must not race for a port. Readiness is POLLED, not
+  # slept on: a fixed delay is either too short (flake) or too long (budget).
+  for attempt in 1 2 3 4 5 6 7 8; do
+    port=$((port_base + (($$ + attempt * 97) % 500)))
+    python3 -m http.server "$port" --directory "$out" > "$prefix.server.log" 2>&1 &
+    _bpc_pid=$!
+    ready=0
+    probe=0
+    while [ "$probe" -lt "$max_probe" ]; do
+      probe=$((probe + 1))
+      kill -0 "$_bpc_pid" 2> /dev/null || break
+      if curl -s -o /dev/null --max-time 2 "http://127.0.0.1:${port}/"; then
+        ready=1
+        break
+      fi
+      sleep 0.25
+    done
+    [ "$ready" = "1" ] && break
+    kill "$_bpc_pid" 2> /dev/null || true
+    wait "$_bpc_pid" 2> /dev/null || true
+    _bpc_pid=""
+  done
+  if [ "$ready" != "1" ]; then
+    printf 'the static server did not come up for %s\n' "$out" > "$prefix.reason"
+    return 1
+  fi
+
+  BASE="http://127.0.0.1:${port}" "${BOUCLE_HOME:?BOUCLE_HOME must be set}/bin/page-check" "$@" \
+    > "$prefix.out" 2> "$prefix.err"
+  echo "$?" > "$prefix.rc"
+  return 0
+}
+
+# boucle_review_page_check <mr_iid> <mr_head> <mr_base>
+#   Run the page-check battery for this MR and act on it. Returns 0 when the
+#   review may proceed (not armed, pass, advisory or unavailable — the last
+#   three carry an evidence line so the reviewer knows the battery's state),
+#   and 1 after re-routing the issue when the battery finds a NEW defect:
+#   worker re-trigger under the iteration cap, boucle:human at the cap. The
+#   reviewer agent never runs on a blocking page-check, exactly like a blocked
+#   gate.
+boucle_review_page_check() {
+  local mr_iid="$1" mr_head="$2" mr_base="$3"
+  export BOUCLE_PAGE_CHECK_EVIDENCE=""
+
+  # Acceptance criterion 5: a change with no front impact is not armed at all.
+  # No scan, no note, no health row — the marker already says so in the MR body.
+  if [ -n "${BOUCLE_FRONT_IMPACT_NONE:-}" ]; then
+    echo "[boucle] page-check: not armed (the change has no front impact)."
+    return 0
+  fi
+
+  local runner="${BOUCLE_HOME:?BOUCLE_HOME must be set}/bin/page-check"
+  if [ ! -x "$runner" ]; then
+    echo "[boucle] page-check: $runner is missing — the battery cannot run." >&2
+    boucle_page_check_report "$mr_iid" "$mr_head" "unavailable" 2 0 0 0 \
+      "bin/page-check is not executable in this engine checkout"
+    return 0
+  fi
+
+  local tmp="${TMPDIR:-/tmp}/boucle-page-check-$$"
+  rm -rf "$tmp"
+  if ! mkdir -p "$tmp"; then
+    echo "[boucle] page-check: could not create $tmp — the battery cannot run." >&2
+    boucle_page_check_report "$mr_iid" "$mr_head" "unavailable" 2 0 0 0 \
+      "could not create a temporary directory"
+    return 0
+  fi
+  export BOUCLE_PAGE_CHECK_TMP="$tmp"
+
+  # Head: the deployed preview when the worker published one, else a rebuild of
+  # the MR head. Base: always a rebuild — the base commit is by definition not
+  # deployed anywhere, and comparing against prod would compare against a site
+  # the MR never touched.
+  local head_url="${PREVIEW_URL:-${BOUCLE_PREVIEW_URL:-}}"
+  local base_rc="" base_reason=""
+  local -a base_args=()
+  if [ -n "$mr_base" ]; then
+    if (_boucle_page_check_tree_run "$mr_base" base "$tmp/base" --dump-findings "$tmp/base.json"); then
+      base_rc="$(cat "$tmp/base.rc" 2> /dev/null || echo 127)"
+      case "$base_rc" in
+        0 | 1)
+          # A base run with findings is normal: the dump is the comparison set.
+          base_args=(--base-findings "$tmp/base.json")
+          ;;
+        *)
+          base_reason="the base build could not be scanned (bin/page-check exited $base_rc)"
+          ;;
+      esac
+    else
+      base_reason="$(head -1 "$tmp/base.reason" 2> /dev/null || true)"
+    fi
+  else
+    base_reason="the MR carries no base SHA"
+  fi
+
+  local rc=0
+  if [ -n "$head_url" ]; then
+    BASE="$head_url" "$runner" "${base_args[@]+"${base_args[@]}"}" > "$tmp/head.out" 2> "$tmp/head.err"
+    rc=$?
+  elif (_boucle_page_check_tree_run "$mr_head" head "$tmp/head" "${base_args[@]+"${base_args[@]}"}"); then
+    rc="$(cat "$tmp/head.rc" 2> /dev/null || echo 127)"
+  else
+    local head_reason
+    head_reason="$(head -1 "$tmp/head.reason" 2> /dev/null || true)"
+    boucle_page_check_report "$mr_iid" "$mr_head" "unavailable" 2 0 0 0 \
+      "no preview URL and the head rebuild failed: ${head_reason:-unknown reason}"
+    return 0
+  fi
+  cat "$tmp/head.err" >> "$tmp/head.out" 2> /dev/null || true
+
+  # Counts: the battery prints exactly one summary line. A missing line means
+  # it never got that far, which the exit code already classifies.
+  local n_new=0 n_pre=0 n_info=0 summary
+  summary="$(grep -E '^PAGE SUMMARY: ' "$tmp/head.out" 2> /dev/null | tail -1 || true)"
+  if [ -n "$summary" ]; then
+    n_new="$(printf '%s' "$summary" | sed -n 's/^PAGE SUMMARY: \([0-9][0-9]*\) new.*/\1/p')"
+    n_pre="$(printf '%s' "$summary" | sed -n 's/.*, \([0-9][0-9]*\) pre-existing.*/\1/p')"
+    n_info="$(printf '%s' "$summary" | sed -n 's/.*, \([0-9][0-9]*\) informational.*/\1/p')"
+  fi
+  n_new="${n_new:-0}"
+  n_pre="${n_pre:-0}"
+  n_info="${n_info:-0}"
+
+  # An uncompared head run (no base) is ADVISORY by contract, and the battery
+  # already exits 0 in that mode — but say so, so the reviewer is not left to
+  # infer whether 12 findings were compared or merely listed.
+  local status reason=""
+  case "$rc" in
+    0)
+      if [ "${#base_args[@]}" -gt 0 ]; then
+        status="pass"
+      else
+        status="advisory"
+        reason="${base_reason:-no base findings to compare with}"
+      fi
+      ;;
+    1) status="fail" ;;
+    *)
+      status="unavailable"
+      reason="$(tail -n 2 "$tmp/head.err" 2> /dev/null | tr '\n' ' ' | sed 's/  */ /g')"
+      reason="${reason:-bin/page-check exited $rc}"
+      ;;
+  esac
+
+  boucle_page_check_report "$mr_iid" "$mr_head" "$status" "$rc" "$n_new" "$n_pre" "$n_info" \
+    "$reason" "$tmp/head.out"
+
+  case "$status" in
+    pass | advisory | unavailable) return 0 ;;
+  esac
+
+  # ── blocking path: mirror boucle_review_gate exactly ──────────────────
+  local issue_state
+  issue_state=$(forge_issue_get "$BOUCLE_ISSUE" 2> /dev/null | jq -r '.state // "unknown"' 2> /dev/null || echo "unknown")
+  if [ "$issue_state" = "closed" ]; then
+    echo "[boucle] page-check: issue #$BOUCLE_ISSUE is closed — not re-triggering the worker." >&2
+    return 1
+  fi
+  local iteration="${BOUCLE_ITERATION:-1}" max_iter="${BOUCLE_MAX_ITERATIONS:-5}"
+  if [ "$iteration" -lt "$max_iter" ]; then
+    set_boucle_label "$BOUCLE_ISSUE" "boucle:todo" "boucle::status::bot"
+    boucle_board_upsert || true
+    forge_issue_note "$BOUCLE_ISSUE" "🔄 Re-running the worker with the page-check findings in the feedback channel (iteration $((iteration + 1))/$max_iter). The reviewer did not run: a deterministic battery decides before any agent does.$(job_link)" || true
+    chain_to_role "$BOUCLE_ISSUE" "worker" "BOUCLE_ITERATION=$((iteration + 1))"
+    return 1
+  fi
+  boucle_gate_escalate "$mr_iid" "page-check"
+  return 1
+}
+
+# boucle_page_check_report <mr_iid> <mr_head> <status> <exit> <new> <pre> <info> <reason> [<output-file>]
+#   The single place the marker note, the health row and the reviewer evidence
+#   are written, so the three can never disagree. Note FIRST, then the health
+#   row (same order as the gate: never a muted escalation).
+boucle_page_check_report() {
+  local mr_iid="$1" mr_head="$2" status="$3" rc="$4"
+  local n_new="$5" n_pre="$6" n_info="$7" reason="${8:-}" out_file="${9:-}"
+  local marker headline details=""
+
+  marker="<!-- boucle:page-check v=1 status=${status} sha=${mr_head} exit=${rc} new=${n_new} pre-existing=${n_pre} informational=${n_info} -->"
+  case "$status" in
+    pass)
+      headline="Page-check battery (axe-core accessibility + internal link integrity) — **PASS**: ${n_new} new, ${n_pre} pre-existing, ${n_info} informational."
+      ;;
+    fail)
+      headline="Page-check battery (axe-core accessibility + internal link integrity) — **FAIL**: ${n_new} new, ${n_pre} pre-existing, ${n_info} informational. The reviewer did not run."
+      ;;
+    advisory)
+      headline="Page-check battery — **ADVISORY**: ${n_new} new, ${n_pre} pre-existing, ${n_info} informational. No base build to compare with (${reason}), so the head was scanned without a comparison."
+      ;;
+    *)
+      headline="Page-check battery — **UNAVAILABLE**: ${reason}. Nothing was decided; the reviewer proceeds without it."
+      ;;
+  esac
+  if [ -n "$out_file" ] && [ -f "$out_file" ]; then
+    details="$(tail -c 4000 "$out_file" 2> /dev/null | sed 's/\x1b\[[0-9;]*m//g' || true)"
+    if [ -n "$details" ]; then
+      details=$(printf '\n\n<details><summary>Battery output (last 4 KB)</summary>\n\n```\n%s\n```\n\n</details>' "$details")
+    fi
+  fi
+  forge_issue_note "$BOUCLE_ISSUE" "$(printf '%s\n%s%s' "$marker" "$headline" "$details")" || true
+
+  local health_detail="page-check ${status} sha=${mr_head:0:7} new ${n_new} pre ${n_pre} info ${n_info}"
+  if [ "$status" = "advisory" ] || [ "$status" = "unavailable" ]; then
+    health_detail="${health_detail} ${reason}"
+  fi
+  boucle_health_outcome "$BOUCLE_ISSUE" "gate" "$status" "$health_detail" || true
+
+  case "$status" in
+    pass)
+      export BOUCLE_PAGE_CHECK_EVIDENCE="Page-check battery (bin/page-check: axe-core 4.x accessibility scan + internal link integrity, run by CI on sha ${mr_head:0:7} and diffed against the MR base): PASS — ${n_new} new, ${n_pre} pre-existing, ${n_info} informational (colour-contrast and link-in-text-block excluded: Moli's paint path is incomplete and a computed colour is not trustworthy). This is an ESTABLISHED FACT: the reviewer MUST NOT re-run the battery, MUST NOT repeat the accessibility or link audit itself, and MUST NOT ask for it to be re-run."
+      ;;
+    advisory)
+      export BOUCLE_PAGE_CHECK_EVIDENCE="Page-check battery (bin/page-check: axe-core 4.x accessibility scan + internal link integrity, run by CI on sha ${mr_head:0:7}): ADVISORY, findings UNCOMPARED — no base build was available (${reason}), so the ${n_new} new / ${n_pre} pre-existing split does not mean what it says; the battery lists ${n_info} informational item(s). This is an ESTABLISHED FACT about the run: the reviewer MUST NOT re-run the battery or substitute its own accessibility/link audit, and MUST NOT treat an uncompared finding as a regression on its own."
+      ;;
+    unavailable)
+      export BOUCLE_PAGE_CHECK_EVIDENCE="Page-check battery (bin/page-check: axe-core 4.x accessibility scan + internal link integrity, run by CI on sha ${mr_head:0:7}): UNAVAILABLE — ${reason}. This is an ESTABLISHED FACT about the run: the battery did not decide anything. The reviewer MUST NOT re-run the battery to obtain a verdict, and MUST NOT fail the MR for its absence."
+      ;;
+  esac
+  return 0
+}
+
 boucle_ci_reviewer() {
   # Disable pipefail: grep in $(...) exits 1 on no-match, killing the script
   # under set -eo pipefail. Without pipefail, the var is just empty (which
@@ -638,6 +995,14 @@ boucle_ci_reviewer() {
     unset BOUCLE_FRONT_IMPACT_NONE
   fi
 
+  # ── Default page-check battery (#459) ─────────────────────────────
+  # Decided BEFORE the agent, on the same principle as the gate: an
+  # accessible name, a duplicate id and a broken internal link are mechanical,
+  # so they must not consume a reviewer step or wait for a human. A blocking
+  # result re-routes the issue to the worker and this function returns 1, so
+  # the reviewer agent is never invoked (see boucle_review_page_check).
+  boucle_review_page_check "$MR_IID" "$MR_HEAD" "$MR_BASE" || exit 1
+
   # ── Functional navigation checks (BOUCLE_REVIEW_COMMAND) ─────────
   # The reviewer-side analog of BOUCLE_E2E_COMMAND: a consumer-supplied
   # command run against the preview BEFORE the agent, whose output is
@@ -660,6 +1025,16 @@ boucle_ci_reviewer() {
       BOUCLE_REVIEW_EVIDENCE=$(boucle_review_command_evidence "$PREVIEW_URL")
       export BOUCLE_REVIEW_EVIDENCE
     fi
+  fi
+
+  # The page-check battery ran BEFORE this block (a blocking result already
+  # exited). Its evidence is a fact the reviewer must not re-derive, so it
+  # rides the same channel as the gate's and the functional checks' — the
+  # reviewer prompt builder reads BOUCLE_REVIEW_EVIDENCE only.
+  if [ -n "${BOUCLE_PAGE_CHECK_EVIDENCE:-}" ]; then
+    BOUCLE_REVIEW_EVIDENCE="${BOUCLE_PAGE_CHECK_EVIDENCE}
+${BOUCLE_REVIEW_EVIDENCE}"
+    export BOUCLE_REVIEW_EVIDENCE
   fi
 
   # ── Ops fleet snapshot evidence (#204) ────────────────────────────────

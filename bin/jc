@@ -637,6 +637,8 @@ JC_BOUCLE_CONFIG_ENV_NAMES=(
   BOUCLE_REVIEW_EVIDENCE
   BOUCLE_GATE_EVIDENCE
   BOUCLE_GATE_FEEDBACK
+  BOUCLE_PAGE_CHECK_EVIDENCE
+  BOUCLE_PAGE_CHECK_FEEDBACK
   BOUCLE_GATE_COMMAND
   BOUCLE_BUILD_FEEDBACK
   BOUCLE_CONFLICT_FEEDBACK
@@ -1567,6 +1569,14 @@ ${BOUCLE_BUILD_FEEDBACK}
 Deterministic gate failure from the previous iteration (BOUCLE_GATE_COMMAND — a consumer-supplied command run by CI before any review; it did not exit 0, so the reviewer never ran). Fix the ROOT CAUSE before claiming done. NEVER make it pass by weakening the check: do not skip, delete or loosen tests, and do not edit CI configuration or the gate command itself:
 ---
 ${BOUCLE_GATE_FEEDBACK}
+---
+"
+      fi
+      if [ -n "${BOUCLE_PAGE_CHECK_FEEDBACK:-}" ]; then
+        prompt="${prompt}
+Page-check findings from the previous iteration (the default page-check battery — axe-core accessibility and internal link integrity, run by CI on the rendered page before any review; it found NEW defects relative to the MR base, so the reviewer never ran). Fix every \`PAGE: new\` line before claiming done. NEVER make it pass by weakening the battery: do not delete the offending element's functionality, do not disable a rule, and do not edit bin/page-check or its pins:
+---
+${BOUCLE_PAGE_CHECK_FEEDBACK}
 ---
 "
       fi

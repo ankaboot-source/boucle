@@ -459,6 +459,22 @@ EOF
   export BOUCLE_GATE_FEEDBACK
   BOUCLE_GATE_FEEDBACK=$(boucle_gate_feedback "$notes_json")
 
+  # ── Page-check feedback channel (#459) ────────────────────────────
+  # The same shape as the gate's, for the same reason: a blocking page-check
+  # note (`<!-- boucle:page-check v=1 status=fail -->`) consumed an iteration
+  # without a verdict, so the verdict-count derivation undercounts. Two
+  # readers over two DISTINCT markers: sharing `boucle:gate` would make each
+  # stage read the other's notes as its own.
+  local page_check_blocked_count
+  page_check_blocked_count=$(boucle_page_check_blocked_count "$notes_json")
+  if [ "$page_check_blocked_count" -gt 0 ] \
+    && [ "${BOUCLE_ITERATION:-1}" -lt "$((verdict_count + gate_blocked_count + page_check_blocked_count + 1))" ]; then
+    echo "[boucle] BOUCLE_ITERATION raised ${BOUCLE_ITERATION:-1} → $((verdict_count + gate_blocked_count + page_check_blocked_count + 1)) ($verdict_count reviewer verdict(s) on the MR, $gate_blocked_count gate block(s), $page_check_blocked_count page-check block(s))"
+    export BOUCLE_ITERATION=$((verdict_count + gate_blocked_count + page_check_blocked_count + 1))
+  fi
+  export BOUCLE_PAGE_CHECK_FEEDBACK
+  BOUCLE_PAGE_CHECK_FEEDBACK=$(boucle_page_check_feedback "$notes_json")
+
   # Highest note id at job start — the terminal amend-recheck compares
   # against this (see the "Direct amend recheck" block near the
   # boucle:review transition): a NON-boucle note with a higher id at the
