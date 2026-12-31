@@ -8,6 +8,13 @@
 # this config. Everything else (src/ content, docs/, .jcode/ vendored
 # skills) is either upstream-synced or project content — not ours to reformat.
 # EXCLUDE re-anchors the hooks onto harness files only.
+#
+# bin/vendor/ holds files that MUST stay byte-identical to an upstream
+# release: bin/vendor/axe-core/axe.min.js is pinned by sha256 in
+# bin/lib/axe.sh and injected, unmodified, into a scanned page (MPL-2.0).
+# A trailing newline added by end-of-file-fixer would break the pin and, with
+# it, every page-check verdict — so the byte-mutating hooks and the size limit
+# skip that directory, and no other file is exempted from them.
 repos:
   # ── Hygiene (pre-commit-hooks; prek auto-replaces with builtin Rust impl) ──
   - repo: https://github.com/pre-commit/pre-commit-hooks
@@ -18,15 +25,15 @@ repos:
       - id: check-shebang-scripts-are-executable
         exclude: ^\.jcode/
       - id: end-of-file-fixer
-        exclude: ^(src/|docs/|\.jcode/|\.boucle-version$)
+        exclude: ^(src/|docs/|\.jcode/|\.boucle-version$|bin/vendor/)
       - id: trailing-whitespace
         args: [--markdown-linebreak-ext=md]
-        exclude: ^(src/|docs/|\.jcode/)
+        exclude: ^(src/|docs/|\.jcode/|bin/vendor/)
       - id: mixed-line-ending
         args: [--fix=lf]
       - id: check-added-large-files
         args: [--maxkb=512]
-        exclude: ^\.jcode/
+        exclude: ^(\.jcode/|bin/vendor/)
       - id: check-yaml
         # .gitlab-ci.yml contains shell heredocs (cat << EOF ... EOF) whose
         # body text is NOT valid YAML (lines without colons, `---` separators

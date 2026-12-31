@@ -214,12 +214,36 @@ RUN mkdir -p /tmp/merman \
     && rm -rf /tmp/merman \
     && merman-cli --version
 
+# lychee — the link checker bin/page-check drives. One static Rust binary; it
+# reports per-link status in one JSON document, which is what lets the
+# page-check battery tell a broken link from a rate-limited one (the 429
+# rule). Baking it in means a review job downloads nothing at job time. Keep in
+# sync with the BOUCLE_LYCHEE_VERSION / BOUCLE_LYCHEE_SHA256 defaults in
+# bin/lib/lychee.sh: test/runner-toolchain.bats fails on drift.
+# The release TAG is per-crate (`lychee-v${LYCHEE_VERSION}`): a bare `vX.Y.Z`
+# release does not exist and the URL answers 404.
+# The archive is checked against its published sha256 BEFORE anything in it is
+# extracted, and extracted into a dedicated empty directory — a release archive
+# is untrusted input. The binary is located by NAME, not by an assumed path: a
+# tarball's layout is not a contract, and the resolver in bin/lib/lychee.sh
+# matches the same way. `lychee --version` makes the build fail HERE, not at job
+# time, if the release layout or its runtime dependencies are broken.
+ARG LYCHEE_VERSION=0.25.0
+ARG LYCHEE_SHA256=740b9737c542a8fb3f78e1c56542b72963b510c7183c2af15730d6f050d6481f
+RUN mkdir -p /tmp/lychee \
+    && curl -fsSL "https://github.com/lycheeverse/lychee/releases/download/lychee-v${LYCHEE_VERSION}/lychee-x86_64-unknown-linux-gnu.tar.gz" -o /tmp/lychee/lychee.tar.gz \
+    && echo "${LYCHEE_SHA256}  /tmp/lychee/lychee.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/lychee/lychee.tar.gz -C /tmp/lychee \
+    && install -m 0755 "$(find /tmp/lychee -type f -name lychee | head -1)" /usr/local/bin/lychee \
+    && rm -rf /tmp/lychee \
+    && lychee --version
+
 # Every tool a job expects from this image, asserted once. The failure this
 # prevents is not a missing package — it is a job that runs for ten minutes
 # and dies on `make: not found` in a log that never names the image.
 RUN set -eu; \
     for t in node npm git jq curl python3 make g++ tar xz pgrep unzip \
-             moli glab gh jcode merman-cli codebase-memory-mcp ferridriver; do \
+             moli glab gh jcode merman-cli codebase-memory-mcp ferridriver lychee; do \
       command -v "$t" > /dev/null 2>&1 || { echo "MISSING: $t" >&2; exit 1; }; \
     done; \
     [ -x /usr/bin/time ] || { echo "MISSING: /usr/bin/time" >&2; exit 1; }; \

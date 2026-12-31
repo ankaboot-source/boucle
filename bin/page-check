@@ -1,0 +1,588 @@
+#!/usr/bin/env bash
+# bin/page-check — the default page-check battery: an a11y scan and internal
+# link integrity, run against a served build, with a base-vs-head diff.
+#
+#   BASE=<url> bin/page-check [--dump-findings <file>] [--base-findings <file>]
+#
+#   BASE                           the served site root to check (required)
+#   BOUCLE_PAGE_CHECK_PATHS        space-separated paths, default "/"
+#
+# ── Why this exists ──────────────────────────────────────────────────────
+# The reviewer stage used to grade a deployed preview by reading HTML with
+# `curl` and a model. Two whole classes of defect are invisible that way and
+# are mechanical: a control with no accessible name, a duplicate `id`, an
+# internal link that answers 404. None of them needs a judgement, so none of
+# them should cost a paid step or wait for a human to notice. This battery
+# decides them with exit codes, before the reviewer is invoked.
+#
+# ── Why axe INSIDE the page and not a static parse ────────────────────────
+# Accessible names, computed roles and duplicate ids are properties of the
+# RENDERED DOM, not of the source: a template that renders a `<button>` with
+# an icon and no text is invisible to a parser and obvious to the DOM.
+# `moli fetch --document-start-script-file` injects the axe bundle BEFORE the
+# page's own scripts run (Page.addScriptToEvaluateOnNewDocument semantics),
+# `--eval-file` runs the scan after readiness, and `--layout` gives the page a
+# real layout. Measured end to end at 130 ms per page on 2026-12-31.
+#
+# ── Rules deliberately disabled ──────────────────────────────────────────
+#   color-contrast   — evaluates COMPUTED colours, which Moli's paint path
+#                      does not produce faithfully: the rasterizer is
+#                      incomplete by design and a wrong colour yields a
+#                      confident, unactionable finding. Contrast is a human
+#                      judgement until a fidelity measurement exists.
+#   link-in-text-block — same family: it compares a link's computed colour
+#                      with its surrounding text's.
+# Neither is a "we do not care" — both are excluded with a reason, and the
+# exclusion is visible in this file rather than in a config nobody reads.
+#
+# ── The 429 rule (why "unverified" is a category) ─────────────────────────
+# A rate-limited host answers 429 to a CI runner and 200 to a human. Calling
+# that a broken link makes the battery cry wolf on every consumer behind a
+# CDN, so a 429 is reported as `unverified` and never blocks. Every other
+# integer status does block: a 404 on an internal link is a defect regardless
+# of who asked. A link lychee excluded, or never reported at all, is
+# `unverified` too — silence is never read as a pass.
+#
+# ── Exit codes ────────────────────────────────────────────────────────────
+#   0  no new finding (single-run and advisory modes always exit 0)
+#   1  at least one new finding
+#   2  unavailable: the axe bundle, the browser, or every page unreachable
+# Every non-zero exit carries a `[boucle]` line on stderr naming the cause.
+#
+# ── Known limits ──────────────────────────────────────────────────────────
+#   - colour rules are excluded (see above);
+#   - a fragment (`#section`) target is NOT validated: the fragment is
+#     stripped before the URL reaches lychee, so a dead anchor is invisible;
+#   - a rule violation REPLACED by another violation of the same rule on the
+#     same page is not reported as new: the diff compares counts per
+#     (rule, page), which is what keeps a DOM shift from becoming a false
+#     finding.
+set -uo pipefail
+
+_PC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=bin/lib/moli.sh
+. "$_PC_DIR/lib/moli.sh"
+# shellcheck source=bin/lib/axe.sh
+. "$_PC_DIR/lib/axe.sh"
+# shellcheck source=bin/lib/lychee.sh
+. "$_PC_DIR/lib/lychee.sh"
+
+BASE="${BASE:?BASE must be set to the served site root (e.g. BASE=https://preview.example)}"
+BOUCLE_PAGE_CHECK_PATHS="${BOUCLE_PAGE_CHECK_PATHS:-/}"
+
+# How many lines a category may print before it is summarised. The cap is a
+# token budget, not a verdict: the summary line always carries the totals.
+_PC_MAX_LINES="${BOUCLE_PAGE_CHECK_MAX_LINES:-20}"
+
+_PC_TMP=""
+_PC_AXE=""
+_PC_ERR_TEXT=""
+
+# Teardown. Defined BEFORE the trap is armed: a handler armed first and defined
+# later silently does nothing (bin/check-shell rejects that ordering).
+_pc_cleanup() {
+  if [ -n "$_PC_TMP" ]; then
+    rm -rf "$_PC_TMP"
+  fi
+  return 0
+}
+trap _pc_cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+_pc_usage() {
+  cat << 'USAGE'
+Usage: BASE=<url> bin/page-check [--dump-findings <file>] [--base-findings <file>]
+
+  BASE                     served site root to check (required)
+  BOUCLE_PAGE_CHECK_PATHS  space-separated paths under BASE (default "/")
+  --dump-findings <file>   write the normalised findings as JSON
+  --base-findings <file>   compare against a base run's --dump-findings file;
+                           only findings absent from the base are reported new
+USAGE
+}
+
+_pc_die() {
+  echo "[boucle] page-check: $1" >&2
+  exit 2
+}
+
+# _pc_origin — scheme://host[:port] of $BASE, with the default port stripped
+# the way `new URL(...).href` strips it inside the page (so the origin
+# comparison in the links filter cannot fail on `https://host:443`).
+_pc_origin() {
+  local o
+  o="${BASE%%\?*}"
+  o="${o%%#*}"
+  o="${o#*://}"
+  o="${o%%/*}"
+  case "$BASE" in
+    http://*) o="http://$o" ;;
+    https://*) o="https://$o" ;;
+  esac
+  case "$o" in
+    https://*:443) o="${o%:443}" ;;
+    http://*:80) o="${o%:80}" ;;
+  esac
+  printf '%s' "$o"
+}
+
+# _pc_base_path — path component of $BASE without a trailing slash ("/" stays
+# "/"), used to make link keys comparable across two different origins (a
+# localhost base build and a deployed head preview).
+_pc_base_path() {
+  local pq
+  pq="${BASE%%\?*}"
+  pq="${pq%%#*}"
+  pq="${pq#*://}"
+  case "$pq" in
+    */*) pq="/${pq#*/}" ;;
+    *) pq="/" ;;
+  esac
+  case "$pq" in
+    /) ;;
+    */) pq="${pq%/}" ;;
+  esac
+  printf '%s' "$pq"
+}
+
+# _pc_print_category <label> <tsv-file>
+#   `PAGE: <label>  <rule> <page> <detail>` per line, capped at
+#   _PC_MAX_LINES, then one `… and N more` line. Never silent: an empty file
+#   prints nothing.
+_pc_print_category() {
+  local label="$1" file="$2" total shown
+  total="$(wc -l < "$file" | tr -d ' ')"
+  [ "${total:-0}" -gt 0 ] || return 0
+  shown="$total"
+  if [ "$total" -gt "$_PC_MAX_LINES" ]; then
+    shown="$_PC_MAX_LINES"
+  fi
+  head -n "$shown" "$file" | while IFS=$'\t' read -r rule page detail; do
+    printf 'PAGE: %s  %s %s %s\n' "$label" "$rule" "$page" "$detail"
+  done
+  if [ "$total" -gt "$shown" ]; then
+    printf 'PAGE: %s  … and %s more\n' "$label" "$((total - shown))"
+  fi
+}
+
+# ── arguments ─────────────────────────────────────────────────────────────
+_pc_dump=""
+_pc_base_file=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dump-findings)
+      _pc_dump="${2:-}"
+      shift 2
+      ;;
+    --base-findings)
+      _pc_base_file="${2:-}"
+      shift 2
+      ;;
+    -h | --help)
+      _pc_usage
+      exit 0
+      ;;
+    *)
+      echo "[boucle] page-check: unknown argument '$1' (see --help)" >&2
+      exit 2
+      ;;
+  esac
+done
+if [ -n "${_pc_dump}" ] && [ ! -d "$(dirname "$_pc_dump")" ]; then
+  _pc_die "--dump-findings: directory of '$_pc_dump' does not exist"
+fi
+if [ -n "$_pc_base_file" ] && [ ! -f "$_pc_base_file" ]; then
+  # A caller that expected a comparison must not get a silent single run.
+  echo "[boucle] page-check: --base-findings '$_pc_base_file' does not exist — findings will be reported uncompared" >&2
+  _pc_base_file=""
+fi
+
+case "$BASE" in
+  http://?* | https://?*) ;;
+  *) _pc_die "BASE must be an absolute http(s) URL (got '$BASE')." ;;
+esac
+
+_PC_ORIGIN="$(_pc_origin)"
+_PC_BASE_PATH="$(_pc_base_path)"
+
+_PC_TMP="$(mktemp -d "${TMPDIR:-/tmp}/boucle-page-check.XXXXXX")" \
+  || _pc_die "could not create a temporary directory"
+
+_PC_FINDINGS="$_PC_TMP/findings.ndjson"
+_PC_INFO="$_PC_TMP/info.ndjson"
+_PC_LINKS="$_PC_TMP/links.ndjson"
+: > "$_PC_FINDINGS"
+: > "$_PC_INFO"
+: > "$_PC_LINKS"
+
+# ── the eval the page runs ────────────────────────────────────────────────
+# ONE async IIFE returning ONE JSON string. It never throws: `axe.run` may
+# reject (an injection that lost its bundle, a page that navigated away), and
+# a rejection printed as the eval value exits 0 — so the shape is validated
+# below instead of trusting the exit code.
+cat > "$_PC_TMP/eval.js" << 'PC_EVAL'
+(async () => {
+  const out = { axe: null, links: [], dupIds: [] };
+  try {
+    const r = await axe.run(document, {
+      runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'best-practice'] },
+      rules: {
+        'color-contrast': { enabled: false },
+        'link-in-text-block': { enabled: false }
+      }
+    });
+    const reduce = (arr) => (arr || []).map((v) => ({
+      id: v.id,
+      nodes: (v.nodes || []).map((n) => ({
+        target: n.target || [],
+        html: (n.html || '').slice(0, 240)
+      }))
+    }));
+    out.axe = {
+      violations: reduce(r.violations),
+      incomplete: reduce(r.incomplete),
+      counts: {
+        violations: (r.violations || []).length,
+        incomplete: (r.incomplete || []).length,
+        passes: (r.passes || []).length,
+        inapplicable: (r.inapplicable || []).length
+      },
+      version: (r.testEngine && r.testEngine.version) || axe.version || ''
+    };
+  } catch (e) {
+    out.axe = { error: String((e && e.message) || e) };
+  }
+  try {
+    const seen = {};
+    document.querySelectorAll('[id]').forEach((el) => {
+      const id = el.getAttribute('id');
+      if (id) seen[id] = (seen[id] || 0) + 1;
+    });
+    out.dupIds = Object.keys(seen)
+      .filter((id) => seen[id] > 1)
+      .map((id) => ({ id: id, count: seen[id] }));
+  } catch (e) {
+    out.dupIdsError = String((e && e.message) || e);
+  }
+  try {
+    const set = {};
+    document.querySelectorAll('a[href], area[href]').forEach((el) => {
+      let u;
+      try {
+        u = new URL(el.href, document.baseURI);
+      } catch (e) {
+        return;
+      }
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
+      u.hash = '';
+      set[u.href] = true;
+    });
+    out.links = Object.keys(set);
+  } catch (e) {
+    out.linksError = String((e && e.message) || e);
+  }
+  return JSON.stringify(out);
+})()
+PC_EVAL
+
+# ── toolchain ─────────────────────────────────────────────────────────────
+if ! _PC_AXE="$(boucle_axe_setup page-check)"; then
+  _pc_die "axe-core ${BOUCLE_AXE_VERSION} is unavailable — the accessibility scan cannot run."
+fi
+if ! boucle_moli_setup page-check; then
+  _pc_die "no usable moli binary — there is no browser, so the scan cannot run."
+fi
+_PC_LYCHEE_OK=0
+if boucle_lychee_setup page-check; then
+  _PC_LYCHEE_OK=1
+fi
+
+# ── per-page scan ─────────────────────────────────────────────────────────
+# _pc_scan_page <page-path> <url> <raw> <err>
+#   0 = scanned; 1 = the page could not be loaded; 2 = the axe run itself
+#   failed (a hard unavailable: the oracle is broken, not the page).
+_pc_scan_page() {
+  local page="$1" url="$2" raw="$3" err="$4"
+  _PC_ERR_TEXT=""
+  if ! "$MOLI" fetch --resource --document-start-script-file "$_PC_AXE" \
+    --eval-file "$_PC_TMP/eval.js" --layout "$url" > "$raw" 2> "$err"; then
+    _PC_ERR_TEXT="$(tail -n 2 "$err" 2> /dev/null | tr '\n' ' ' | sed 's/  */ /g')"
+    return 1
+  fi
+  if ! jq -e '.axe.violations | type == "array"' "$raw" > /dev/null 2>&1; then
+    _PC_ERR_TEXT="$(jq -r '.axe.error // empty' "$raw" 2> /dev/null || true)"
+    if [ -z "$_PC_ERR_TEXT" ]; then
+      _PC_ERR_TEXT="$(head -c 300 "$raw" 2> /dev/null | tr '\n' ' ')"
+    fi
+    return 2
+  fi
+
+  # axe violations. The key is stable across runs of the same page: the rule
+  # id, the node's target selectors joined with " >> ", and the occurrence
+  # index among the nodes of that rule sharing the same selector. That last
+  # part is what stops two identical violations on one page from colliding.
+  jq -c --arg page "$page" '
+    [ .axe.violations[] as $v
+      | ($v.nodes | group_by(.target)[] | to_entries[])
+      | { rule: $v.id,
+          page: $page,
+          key: ($v.id + " >> " + (.value.target | join(" >> ")) + " >> " + (.key | tostring)),
+          detail: ("target: " + (.value.target | join(" >> ")) + " — "
+                   + (((.value.html // "") | gsub("\\s+"; " ") | .[0:160]))) } ]
+    | .[]' "$raw" >> "$_PC_FINDINGS"
+
+  # axe `incomplete`: axe could not decide. Informational — a check that did
+  # not decide is not a defect, and pretending otherwise makes the battery
+  # unusable on any page with a custom widget.
+  jq -c --arg page "$page" '
+    [ .axe.incomplete[] as $v
+      | $v.nodes[]
+      | { rule: "axe-incomplete",
+          page: $page,
+          detail: ("axe rule " + $v.id + " needs review: " + (.target | join(" >> "))) } ]
+    | .[]' "$raw" >> "$_PC_INFO"
+
+  # Duplicate ids: our own DOM check. axe's `duplicate-id` rule is
+  # enabled:false, deprecated and tagged obsolete in 4.14.1 — enabling it
+  # would report nothing at all. Cited to HTML §3.2.6.1 (an id MUST be unique
+  # in a document), html-validate `no-dup-id`, and the Nu Html Checker.
+  jq -c --arg page "$page" '
+    [ .dupIds[]?
+      | { rule: "dup-id",
+          page: $page,
+          key: .id,
+          detail: ("id \"" + .id + "\" borne by " + (.count | tostring)
+                   + " elements — HTML §3.2.6.1 requires uniqueness") } ]
+    | .[]' "$raw" >> "$_PC_FINDINGS"
+
+  jq -c --arg page "$page" '[ (.links // [])[] | { url: ., page: $page } ] | .[]' "$raw" >> "$_PC_LINKS"
+  return 0
+}
+
+_pc_pages_total=0
+_pc_pages_usable=0
+printf '%s\n' "$BOUCLE_PAGE_CHECK_PATHS" | tr -s '[:space:]' '\n' > "$_PC_TMP/paths"
+while IFS= read -r _pc_path; do
+  [ -n "$_pc_path" ] || continue
+  case "$_pc_path" in
+    /*) ;;
+    *) _pc_path="/$_pc_path" ;;
+  esac
+  _pc_pages_total=$((_pc_pages_total + 1))
+  _pc_url="${BASE%/}${_pc_path}"
+  _pc_scan_page "$_pc_path" "$_pc_url" "$_PC_TMP/page.raw" "$_PC_TMP/page.err"
+  case "$?" in
+    0) _pc_pages_usable=$((_pc_pages_usable + 1)) ;;
+    1)
+      jq -nc --arg path "$_pc_path" --arg url "$_pc_url" --arg why "${_PC_ERR_TEXT:-no output}" \
+        '{ rule: "page-unreachable", page: $path, detail: ($url + " — " + $why) }' >> "$_PC_INFO"
+      ;;
+    *)
+      _pc_die "axe.run did not return a result on ${_pc_url} (${_PC_ERR_TEXT:-no reason given}) — an unverified oracle is never a pass."
+      ;;
+  esac
+done < "$_PC_TMP/paths"
+
+if [ "$_pc_pages_total" -eq 0 ]; then
+  _pc_die "BOUCLE_PAGE_CHECK_PATHS names no page — nothing to check."
+fi
+
+# ── link integrity ───────────────────────────────────────────────────────
+# Only same-origin http(s) links: an external URL is someone else's uptime,
+# and a mailto:/tel:/javascript: link is not a fetchable resource.
+_pc_unverified() {
+  local page="$1" url="$2" why="$3"
+  jq -nc --arg page "$page" --arg url "$url" --arg why "$why" \
+    '{ rule: "link-unverified", page: $page, detail: ($url + " (" + $why + ")") }' >> "$_PC_INFO"
+}
+
+if [ "$_pc_pages_usable" -gt 0 ]; then
+  if [ "$_PC_LYCHEE_OK" -eq 1 ]; then
+    jq -s --arg origin "$_PC_ORIGIN" '
+      map(select(.url == $origin or (.url | startswith($origin + "/"))))
+      | group_by(.url)
+      | map({ url: .[0].url, page: .[0].page })' "$_PC_LINKS" > "$_PC_TMP/links.json"
+    _pc_n_links="$(jq 'length' "$_PC_TMP/links.json" 2> /dev/null || echo 0)"
+    if [ "${_pc_n_links:-0}" -gt 0 ]; then
+      # ── how the URLs reach lychee ──────────────────────────────────────
+      # Measured on 0.25.0: `[inputs]` are DOCUMENTS to extract links from,
+      # not URLs to check. Passing the URLs as arguments makes lychee fetch
+      # each one as a source page and ABORT the whole run — with no JSON at
+      # all — the moment one answers 404 ("Cannot read input content from
+      # URL: status code 404"), which is precisely the defect this battery
+      # must report. stdin is not an option either (it is parsed as Markdown,
+      # so a list of bare URLs yields zero links). Hence: one generated HTML
+      # document whose only links ARE the targets, passed as the single
+      # argument. lychee then extracts and checks them, and reports each
+      # target with its own status.
+      # `-v` is what populates success_map, without which "lychee said
+      # nothing about this link" would be indistinguishable from "the link
+      # succeeded" — and the contract's defensive `unverified` bucket would
+      # fire on every healthy page.
+      jq -r '.[] | "<a href=\"\(.url | @html)\">link</a>"' "$_PC_TMP/links.json" \
+        > "$_PC_TMP/links-body.html"
+      {
+        printf '<!doctype html>\n<html><body>\n'
+        cat "$_PC_TMP/links-body.html"
+        printf '</body></html>\n'
+      } > "$_PC_TMP/links.html"
+      "$LYCHEE" --no-progress --format json -v --max-retries 2 --retry-wait-time 1 \
+        "$_PC_TMP/links.html" > "$_PC_TMP/lychee.json" 2> "$_PC_TMP/lychee.err"
+      _pc_lychee_rc=$?
+      if ! jq -e '.error_map | type == "object"' "$_PC_TMP/lychee.json" > /dev/null 2>&1; then
+        _pc_unverified "-" "link integrity unavailable" \
+          "lychee exited $_pc_lychee_rc without a JSON report: $(tail -n 1 "$_PC_TMP/lychee.err" 2> /dev/null | tr -d '\r')"
+      else
+        jq -c --slurpfile links "$_PC_TMP/links.json" --arg base_path "$_PC_BASE_PATH" '
+          def linkkey($u; $bp):
+            ($u | sub("^[A-Za-z][A-Za-z0-9+.-]*://[^/]*"; "")) as $pq
+            | if $bp != "" and $bp != "/" and ($pq | startswith($bp))
+              then $pq[($bp | length):]
+              elif $bp == "/" then ($pq | ltrimstr("/"))
+              else $pq end;
+          # The maps are keyed by INPUT (the generated document), and each
+          # value is a list of per-link results. Flatten both shapes: a map
+          # keyed by target URL (older layouts) and one keyed by input.
+          def urls_of($m):
+            [ ($m // {}) | to_entries[] | .value
+              | if type == "array" then .[] else . end
+              | if type == "object" then (.url // empty) else . end
+              | select(type == "string") ];
+          def entries_of($m):
+            [ ($m // {}) | to_entries[] | .value
+              | if type == "array" then .[] else . end
+              | select(type == "object") ];
+          ($links[0]) as $L
+          | ($L | map({ key: .url, value: .page }) | from_entries) as $pageof
+          | (entries_of(.error_map)) as $E
+          | (urls_of(.success_map)) as $S
+          | (urls_of(.excluded_map)) as $X
+          | ( [ $E[]
+                | (.status // {}) as $st
+                | (($st.code // null) | if type == "number" then . else null end) as $c
+                | { url: .url,
+                    page: ($pageof[.url] // "-"),
+                    code: $c,
+                    bucket: (if $c == null then "unverified"
+                             elif $c == 429 then "unverified"
+                             else "finding" end),
+                    why: (if $c == null
+                          then ("network error: " + (($st.text // $st.details // "no status") | tostring))
+                          elif $c == 429 then "HTTP 429 — rate limited, no verdict"
+                          else "" end) } ]
+              + [ $L[] | .url as $u
+                  | select(($X | index($u)) != null)
+                  | { url: $u, page: .page, code: null, bucket: "unverified",
+                      why: "excluded by lychee configuration" } ]
+              + [ $L[] | .url as $u
+                  | select(($S | index($u)) == null)
+                  | select(($E | map(.url) | index($u)) == null)
+                  | select(($X | index($u)) == null)
+                  | { url: $u, page: .page, code: null, bucket: "unverified",
+                      why: "not reported by lychee" } ] )
+          | .[]
+          | if .bucket == "finding" then
+              { bucket: "finding", rule: "link-status", page: .page,
+                key: linkkey(.url; $base_path),
+                detail: ("HTTP " + (.code | tostring) + " " + .url) }
+            else
+              { bucket: "unverified", rule: "link-unverified", page: .page,
+                key: linkkey(.url; $base_path),
+                detail: (.url + " (" + .why + ")") }
+            end
+        ' "$_PC_TMP/lychee.json" > "$_PC_TMP/links-classified.ndjson"
+        jq -c 'select(.bucket == "finding") | { rule, page, key, detail }' \
+          "$_PC_TMP/links-classified.ndjson" >> "$_PC_FINDINGS"
+        jq -c 'select(.bucket == "unverified") | { rule, page, detail }' \
+          "$_PC_TMP/links-classified.ndjson" >> "$_PC_INFO"
+      fi
+    fi
+  else
+    _pc_unverified "-" "link integrity unavailable" \
+      "no lychee binary could be resolved (see the message above)"
+  fi
+fi
+
+# ── comparison ───────────────────────────────────────────────────────────
+jq -s '.' "$_PC_FINDINGS" > "$_PC_TMP/findings.json" 2> /dev/null \
+  || _pc_die "could not assemble the findings (jq failed)"
+
+: > "$_PC_TMP/out-new.tsv"
+: > "$_PC_TMP/out-pre.tsv"
+: > "$_PC_TMP/out-info.tsv"
+: > "$_PC_TMP/out-unverified.tsv"
+
+jq -r 'select(.rule == "link-unverified") | [.rule, .page, .detail] | @tsv' \
+  "$_PC_INFO" > "$_PC_TMP/out-unverified.tsv"
+jq -r 'select(.rule != "link-unverified") | [.rule, .page, .detail] | @tsv' \
+  "$_PC_INFO" >> "$_PC_TMP/out-info.tsv"
+
+if [ -n "$_pc_base_file" ]; then
+  jq -r -n --slurpfile head "$_PC_TMP/findings.json" --slurpfile base "$_pc_base_file" '
+    def gk: [.rule, .page];
+    def findings_of($doc):
+      ($doc // [])
+      | if type == "array" then .
+        elif type == "object" and (.findings | type) == "array" then .findings
+        else [] end;
+    (findings_of($head[0])) as $H
+    | (findings_of($base[0])) as $B
+    | ([ $H[] | . + { gk: gk } ]) as $hh
+    | ([ $B[] | . + { gk: gk } ]) as $bb
+    | [
+        $hh | group_by(.gk)[]
+        | . as $g
+        | ($g[0].gk) as $k
+        | ($bb | map(select(.gk == $k))) as $bg
+        | ($g | map(.key)) as $hk
+        | ($bg | map(.key)) as $bk
+        | ($hk | map(select(. as $x | ($bk | index($x)) == null))) as $unmatched
+        | ([ (($g | length) - ($bg | length)), 0 ] | max) as $nnew
+        | ($unmatched | sort | .[0:$nnew]) as $newkeys
+        | $g[]
+        | . + { status: (if (.key as $x | ($newkeys | index($x))) != null
+                          then "new" else "pre-existing" end) }
+      ]
+    | .[]
+    | [.status, .rule, .page, .detail] | @tsv
+  ' > "$_PC_TMP/diff.tsv" 2> /dev/null \
+    || _pc_die "could not compare against '$_pc_base_file' (jq failed)"
+  awk -F '\t' '$1 == "new" { print }' "$_PC_TMP/diff.tsv" | cut -f 2- > "$_PC_TMP/out-new.tsv"
+  awk -F '\t' '$1 == "pre-existing" { print }' "$_PC_TMP/diff.tsv" | cut -f 2- > "$_PC_TMP/out-pre.tsv"
+  _pc_mode="compared with $_pc_base_file"
+else
+  # No base to compare with: a finding is REPORTED, never blocking. This is
+  # also the base run's own mode — it dumps findings and never fails.
+  jq -r '.[] | [.rule, .page, .detail] | @tsv' \
+    "$_PC_TMP/findings.json" >> "$_PC_TMP/out-info.tsv"
+  _pc_mode="uncompared (no base findings)"
+fi
+
+if [ -n "$_pc_dump" ]; then
+  jq -n --arg base "$BASE" --arg mode "$_pc_mode" --slurpfile findings "$_PC_TMP/findings.json" \
+    '{ version: 1, base: $base, mode: $mode, findings: $findings[0] }' > "$_pc_dump" \
+    || _pc_die "could not write --dump-findings '$_pc_dump'"
+fi
+
+# ── report ───────────────────────────────────────────────────────────────
+_pc_n_new="$(wc -l < "$_PC_TMP/out-new.tsv" | tr -d ' ')"
+_pc_n_pre="$(wc -l < "$_PC_TMP/out-pre.tsv" | tr -d ' ')"
+_pc_n_info="$(cat "$_PC_TMP/out-info.tsv" "$_PC_TMP/out-unverified.tsv" | wc -l | tr -d ' ')"
+
+_pc_print_category "new" "$_PC_TMP/out-new.tsv"
+_pc_print_category "pre-existing" "$_PC_TMP/out-pre.tsv"
+_pc_print_category "informational" "$_PC_TMP/out-info.tsv"
+_pc_print_category "unverified" "$_PC_TMP/out-unverified.tsv"
+printf 'PAGE SUMMARY: %s new, %s pre-existing, %s informational\n' \
+  "$_pc_n_new" "$_pc_n_pre" "$_pc_n_info"
+
+if [ "$_pc_pages_usable" -eq 0 ]; then
+  echo "[boucle] page-check: every page was unreachable (${_pc_pages_total} tried under ${BASE}) — nothing was checked." >&2
+  exit 2
+fi
+if [ "$_pc_n_new" -gt 0 ]; then
+  echo "[boucle] page-check: $_pc_n_new new finding(s) on ${BASE} (${_pc_mode})." >&2
+  exit 1
+fi
+exit 0
