@@ -67,7 +67,9 @@ _PC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=bin/lib/lychee.sh
 . "$_PC_DIR/lib/lychee.sh"
 
-BASE="${BASE:?BASE must be set to the served site root (e.g. BASE=https://preview.example)}"
+# BASE is validated after the argument parse, so `--help` works without it and
+# a typo in an option is reported as a typo, not as a missing BASE.
+BASE="${BASE:-}"
 BOUCLE_PAGE_CHECK_PATHS="${BOUCLE_PAGE_CHECK_PATHS:-/}"
 
 # How many lines a category may print before it is summarised. The cap is a
@@ -199,6 +201,7 @@ if [ -n "$_pc_base_file" ] && [ ! -f "$_pc_base_file" ]; then
 fi
 
 case "$BASE" in
+  '') _pc_die "BASE is required (the served site root, e.g. BASE=https://preview.example)." ;;
   http://?* | https://?*) ;;
   *) _pc_die "BASE must be an absolute http(s) URL (got '$BASE')." ;;
 esac

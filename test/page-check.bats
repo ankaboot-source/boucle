@@ -392,6 +392,22 @@ pc() {
   assert_output --partial "PAGE: informational  button-name /"
 }
 
+# ── the CLI contract ─────────────────────────────────────────────────────
+
+@test "page-check: --help works without BASE, and a missing BASE is exit 2" {
+  run "$ROOT/bin/page-check" --help
+  assert_success
+  assert_output --partial "Usage: BASE=<url> bin/page-check"
+
+  run env -u BASE "$ROOT/bin/page-check"
+  assert_failure 2
+  assert_output --partial "[boucle] page-check: BASE is required"
+
+  run env BASE="not-a-url" "$ROOT/bin/page-check"
+  assert_failure 2
+  assert_output --partial "must be an absolute http(s) URL"
+}
+
 # ── real tools ───────────────────────────────────────────────────────────
 
 @test "page-check: real moli + lychee against a served fixture" {

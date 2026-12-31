@@ -267,6 +267,42 @@ HARNESS
   assert_failure
 }
 
+@test "page-check: a failing battery does not abort the reviewer stage under set -e" {
+  # bin/jc runs this stage with `set -e`. A bare `page-check` invocation whose
+  # exit code is captured afterwards would kill the job BEFORE the note and the
+  # worker re-trigger — the issue would sit with no verdict and no explanation.
+  # This test runs the exact wiring under set -e and demands the note anyway.
+  cat > "$BATS_TEST_TMPDIR/sete.sh" << HARNESS
+#!/usr/bin/env bash
+set -euo pipefail
+rec() { printf '%s\n' "\$*" >> "\$LOG"; }
+forge_issue_note() { rec "note \$1"; printf '%s\n---\n' "\$2" >> "\$NOTES"; return 0; }
+forge_issue_get() { printf '{"state":"opened"}\n'; }
+set_boucle_label() { rec "label \$2 \$3"; }
+boucle_board_upsert() { rec "board"; }
+chain_to_role() { rec "chain \$2 \$3"; }
+job_link() { printf ' (job)'; }
+boucle_escalation_diagnostic() { printf 'DIAG trigger=%s\n' "\$2"; }
+resolve_reporter_id() { printf '42'; }
+forge_mr_assign() { rec "assign \$1 \$2"; }
+boucle_health_outcome() { rec "health \$2 \$3"; }
+export BOUCLE_ISSUE=459 BOUCLE_HOME="\$FAKE_HOME" BOUCLE_ITERATION=1 BOUCLE_MAX_ITERATIONS=5
+export BOUCLE_PREVIEW_URL="https://preview.example.test/" PC_HEAD_MODE=fail
+# shellcheck source=/dev/null
+source "\$REAL_HOME/lib/boucle-ci/reviewer.sh"
+boucle_review_page_check 7 abcdef1234567890 fedcba0987654321 || rc=\$?
+exit "\${rc:-0}"
+HARNESS
+  run env REAL_HOME="$REAL_HOME" FAKE_HOME="$FAKE_HOME" LOG="$LOG" NOTES="$NOTES" \
+    PC_CALLS="$PC_CALLS" PC_HEAD_MODE=fail \
+    bash "$BATS_TEST_TMPDIR/sete.sh"
+  assert_failure 1
+  run grep -F '<!-- boucle:page-check v=1 status=fail' "$NOTES"
+  assert_success
+  run grep -F 'chain worker BOUCLE_ITERATION=2' "$LOG"
+  assert_success
+}
+
 # ── the marker contract ────────────────────────────────────────────────
 
 @test "page-check: the note never carries the boucle:gate marker" {

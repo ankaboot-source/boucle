@@ -525,9 +525,10 @@ _boucle_page_check_tree_run() {
     return 1
   fi
 
+  local pc_rc=0
   BASE="http://127.0.0.1:${port}" "${BOUCLE_HOME:?BOUCLE_HOME must be set}/bin/page-check" "$@" \
-    > "$prefix.out" 2> "$prefix.err"
-  echo "$?" > "$prefix.rc"
+    > "$prefix.out" 2> "$prefix.err" || pc_rc=$?
+  echo "$pc_rc" > "$prefix.rc"
   return 0
 }
 
@@ -596,8 +597,11 @@ boucle_review_page_check() {
 
   local rc=0
   if [ -n "$head_url" ]; then
-    BASE="$head_url" "$runner" "${base_args[@]+"${base_args[@]}"}" > "$tmp/head.out" 2> "$tmp/head.err"
-    rc=$?
+    # `|| rc=$?` is not cosmetic: bin/jc runs this stage under `set -e`, and a
+    # bare failing command would kill the job HERE — before the note, before
+    # the worker re-trigger — leaving the issue stranded with no verdict and no
+    # explanation. Same trap the worker's build gate documents.
+    BASE="$head_url" "$runner" "${base_args[@]+"${base_args[@]}"}" > "$tmp/head.out" 2> "$tmp/head.err" || rc=$?
   elif (_boucle_page_check_tree_run "$mr_head" head "$tmp/head" "${base_args[@]+"${base_args[@]}"}"); then
     rc="$(cat "$tmp/head.rc" 2> /dev/null || echo 127)"
   else
