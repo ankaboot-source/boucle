@@ -479,6 +479,8 @@ Two properties are deliberate:
 | `BOUCLE_FERRIDRIVER_SHA256` | *(digest of 0.9.0)* | Expected SHA-256 of the downloaded archive. MUST match `ARG FERRIDRIVER_SHA256` in the Dockerfile; the digest is what stops a swapped release from running. |
 | `BOUCLE_FERRIDRIVER_CACHE` | `/tmp/boucle-ferridriver` | Where a downloaded binary is cached for the rest of the job. |
 | `BOUCLE_FERRIDRIVER_DOWNLOAD` | `true` | `false` forbids the download fallback — the lane then reports "ferridriver unavailable" instead of reaching the network. |
+| `BOUCLE_EXPLORE_MAX_SNAPSHOTS` | `8` | Maximum number of `snapshot` calls per exploring issue. Over budget the role stops and reports partial results. |
+| `BOUCLE_EXPLORE_MAX_GROUNDING_BYTES` | `131072` | Maximum total grounding payload in bytes; when unset it is derived from the snapshot budget and a per-snapshot byte cap (`16384`). |
 
 The navigation specs themselves live in the consumer repo under `tests/nav/`
 (`BOUCLE_NAV_SPEC_DIR`) and are written by the **worker**, in the same MR as the
@@ -575,6 +577,26 @@ locally as successful, so an `<img>` reports `complete: true` with
 (moli#2080). `bin/check-shell` rejects any Moli invocation in this repository
 missing that flag (lesson #129) — the failure is silent, so it needs a command,
 not a rule.
+
+### Explorer role (MCP browser grounding)
+
+The worker writes selectors from memory today; issue #460 reverses that prohibition. The exploring role grounds them against the live site through the MCP browser: **connect → navigate → snapshot → run_script**, in that order and only in that order.
+
+- **connect** opens the browser session to `moli serve` (the same lane `bin/nav-run` starts).
+- **navigate** loads the target page; its return value is one grounding snapshot.
+- **snapshot** is the grounding call: one per navigation plus one on demand after a state change the agent declares (default cap `BOUCLE_EXPLORE_MAX_SNAPSHOTS`).
+- **run_script** executes arbitrary JS in the page context to read geometry, roles, computed styles — never to mutate.
+
+**Transcribe by accumulation.** Every successful `run_script` source is appended verbatim to the candidate spec, in order, so the spec is the transcript and the transcript is the spec. Nothing is summarized, paraphrased or re-ordered.
+
+**Cap the grounding budget.** `BOUCLE_EXPLORE_MAX_SNAPSHOTS` (default 8) caps `snapshot` calls per issue; over budget the role stops, reports partial results and escalates rather than silently continuing. The total grounding payload is capped at `BOUCLE_EXPLORE_MAX_GROUNDING_BYTES` (default 131072, derived from the snapshot budget when unset).
+
+**Differential gate.** Before claiming done, the role replays the candidate spec against the merge base and the head:
+- passes base → reject (the change was already covered; the spec is noise);
+- fails base but passes head → accept;
+- advisory when the base cannot be rebuilt (non-rebuildable base), never a block.
+
+Healer stays off: no self-healing, no retry on flake.
 
 ### Build gate (`BOUCLE_BUILD_CMD`)
 
