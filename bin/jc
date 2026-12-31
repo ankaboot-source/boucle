@@ -913,6 +913,17 @@ write_prompt_overlay() {
   # Extract body after YAML frontmatter (skip lines between --- and ---).
   # Apply forge-aware MR/PR terminology so the agent writes "PR" on GitHub.
   forge_aware_prompt "$(awk 'NR==1 && /^---/{f=1;next} f && /^---/{f=0;next} !f' "$agent_file")" > "$overlay_file"
+  # Ops addendum (#192): on an ops consumer a role may ship a sibling
+  # <role>-ops.md addendum (reviewer-ops.md, worker-ops.md) next to its
+  # agent file. Appended, never swapped: the base prompt and its contract
+  # stay intact, and non-ops consumers never see the addendum.
+  local ops_addendum="${agent_file%.md}-ops.md"
+  if [ "${BOUCLE_PROFILE:-}" = "ops" ] && [ -f "$ops_addendum" ]; then
+    {
+      printf '\n'
+      forge_aware_prompt "$(cat "$ops_addendum")"
+    } >> "$overlay_file"
+  fi
   PROMPT_OVERLAY="$overlay_file"
 }
 
@@ -1837,6 +1848,11 @@ Functional navigation checks (BOUCLE_REVIEW_COMMAND — a real browser drove the
 ${BOUCLE_REVIEW_EVIDENCE}
 ---
 Treat these as ESTABLISHED FACTS — do NOT re-verify them with curl, and do NOT spend steps reproducing them. Every \`NAV: FAIL\` line is a BLOCKING criterion: copy it into your verdict as a \`- [ ] 🔴\` item using its label, and the verdict is FAIL. A \`NAV: PASS\` line is a criterion you may mark \`- [x]\` with \"vérifié par navigation fonctionnelle\" as the method. A TIMEOUT, or a summary reading \"no assertion ran\", is NOT a PASS — mark those criteria UNCERTAIN.
+"
+      fi
+      if [ -n "${BOUCLE_OPS_MR_CLASS:-}" ]; then
+        prompt="${prompt}
+Ops MR classification (computed by CI from the touched paths against BOUCLE_OPS_DATA_GLOBS, #192 — an ESTABLISHED FACT, never re-derive it): ops:${BOUCLE_OPS_MR_CLASS}. A \`data\` MR touches only data paths (group_vars, host_vars, compose files) and is typically a version bump — grade the release-notes duty of the ops addendum hard. A \`code\` MR reaches roles, tasks, templates or playbooks — grade blast radius, destructive tasks and runner-side execution hard.
 "
       fi
       if [ -n "${BOUCLE_EVIDENCE_PACK:-}" ]; then

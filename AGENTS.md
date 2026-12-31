@@ -776,6 +776,33 @@ sandboxed and their egress is not allow-listed on any consumer. See
 [LOOP.md](LOOP.md) §Agent job network posture for what boucle controls, what
 it does not, and which seam the consumer owns.
 
+### Ops review rules (#192)
+
+Every ops MR is verified credential-free by the `ops-verify` job
+(`ansible-lint`, playbook syntax-check, Molecule converge + idempotence — see
+[LOOP.md](LOOP.md) §Ops consumer) and classified `ops:data` / `ops:code` from
+its touched paths. On top of the standard review, the reviewer (prompt
+addendum `.jcode/agents/reviewer-ops.md`, loaded only on the `ops` profile)
+MUST grade:
+
+- **Blast radius** — name which inventory host groups the change reaches and
+  how many hosts (counted in the Fleet snapshot). An undeterminable blast
+  radius is UNCERTAIN, never PASS.
+- **Irreversible or destructive tasks** (`state: absent`, `autoremove`,
+  volume removal, `docker compose down -v`, schema migrations) — blocking 🔴
+  unless the issue spec names them.
+- **Runner-side execution** (`check_mode: false`, command-executing lookups
+  like `lookup('pipe')`, `delegate_to: localhost`, `raw`, `shell`/`command`
+  without `creates:`/`removes:`) — blocking 🔴 unless the MR description
+  justifies it.
+- **Image/package bumps** — the verdict summarises the upstream release
+  notes between the two versions; a major bump or documented breaking change
+  is a blocking 🔴 until the spec carries the migration steps.
+
+The worker (addendum `.jcode/agents/worker-ops.md`) ships a Molecule scenario
+with every new role in the same MR, and states the release-notes source in
+every bump MR description.
+
 ## See also
 
 - [CONTEXT.md](CONTEXT.md) — Project context, tech stack, constraints

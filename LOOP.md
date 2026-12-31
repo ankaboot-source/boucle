@@ -1138,6 +1138,23 @@ contract of this lane, stated once and enforced by code, not by prompts
 - **The release is the apply gate.** A human creates the release tag;
   `ops-apply` runs the playbook at the tag's commit against `production`.
   Agents never create tags or releases.
+- **Every ops MR is verified credential-free before review (#192).** The
+  `ops-verify` job runs `ansible-lint`, `ansible-playbook --syntax-check` and
+  Molecule `converge` + `idempotence` on every `boucle/*` MR — WITHOUT any
+  `environment:` and therefore without `BOUCLE_OPS_SSH_KEY` (statically
+  asserted by `test/ops-verify.bats`; the stage also refuses to run if the
+  secret leaked into its environment). Molecule runs on container images the
+  fleet snapshot (#204) justifies per inventory group; a group with no
+  matching image is reported `UNCERTAIN`, never PASS. Its exit code reaches
+  the reviewer as a check suite (`BOUCLE_MR_CHECKS`). The reviewer stage also
+  classifies each MR from its touched paths against `BOUCLE_OPS_DATA_GLOBS`
+  and labels it `ops:data` (data-only: group/host vars, compose files —
+  typically a version bump) or `ops:code` (roles, tasks, templates,
+  playbooks); `bin/jc` injects the class into the reviewer prompt as an
+  established fact, and the `ops` profile appends the `reviewer-ops.md` /
+  `worker-ops.md` addenda (blast radius, destructive tasks, runner-side
+  execution, release-notes duty, Molecule scenario per role) to the agent
+  prompts.
 - **Plain Ansible inventory, no boucle-owned format.** `ops/inventory.yml`
   declares the `production` group, an optional `staging` group, and host vars
   (`ops_smoke`, `ops_tier`, `ops_wave`).
@@ -1158,6 +1175,7 @@ release-tag pattern guard. The variables of this lane:
 | `BOUCLE_OPS_OBSERVE_USER` | `boucle-observe` | Login of the observe identity (an inventory `ansible_user` wins). The observe user holds no sudo except one exact `docker ps --format {{json .}}` line and is not in the `docker` group. |
 | `BOUCLE_OPS_APPLY_USER` | `boucle-ops` | Login of the apply identity (an inventory `ansible_user` wins). It is the `become` user of the playbook, so it holds the sudo the playbook needs. |
 | `BOUCLE_OPS_SSH_TIMEOUT` | `10` | SSH connection timeout, seconds. |
+| `BOUCLE_OPS_DATA_GLOBS` | `group_vars/**,host_vars/**,**/compose*.y*ml` | Comma-separated globs of the data-only paths: an MR touching ONLY matching paths is labelled `ops:data`, anything else `ops:code` (#192). |
 | `BOUCLE_RELEASE_TAG_PATTERN` | `v*` | Glob of the release tags; MUST NOT match `boucle/*/discarded-*`. |
 | `BOUCLE_OPS_SSH_KEY` | secret | Private key of the identity, scoped to the environment `ops-observe`, `ops-apply-staging` or `ops-apply-production`. |
 
