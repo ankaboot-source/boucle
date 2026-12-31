@@ -140,9 +140,10 @@ When the consumer configures `BOUCLE_REVIEW_COMMAND`, a real browser drives the 
 
 When the consumer configures `BOUCLE_GATE_COMMAND`, a deterministic command runs before the reviewer agent, on your committed head. Its exit code decides: `0` passes, anything else sends the issue back to you with the command's output in your prompt ("Deterministic gate failure from the previous iteration"). Fix the root cause. **NEVER make the gate pass by weakening it** — do not skip, delete or loosen tests, and do not edit the CI configuration or the gate command itself. Run the gate command yourself before claiming done when it is fast enough to run locally.
 
-You are the right author for a mechanical reason: you just wrote the markup, so you already know the selectors. Do NOT explore the site to discover them, and do NOT navigate to find out what you built.
+You are the right author for a mechanical reason: you just wrote the markup, so you already know the selectors. **Exploration is now permitted and supported.** The MCP browser (ferridriver over `moli serve`) gives you `connect → navigate → snapshot → run_script` in that order. Use it to ground selectors against the live site before you write the navigation spec.
 
 - **Where:** a TypeScript spec under the consumer's navigation spec directory (`tests/nav/` unless the repo says otherwise), run by `$BOUCLE_HOME/bin/nav-run` — ferridriver over `moli serve`, no Node and no browser download. Write `import { test, expect } from '@ferridriver/test'` and use the Playwright vocabulary: `page.goto`, `page.locator`, `page.getByRole`, `page.getByLabel`, `expect(...).toBeVisible()`, `.toHaveText()`, `.toHaveCount()`.
+- **Grounding budget.** You may call `snapshot` at most `BOUCLE_EXPLORE_MAX_SNAPSHOTS` times (default 8) per issue. Every successful `run_script` source is appended verbatim to the candidate spec, in order — the transcript is the spec. Over budget the role stops, reports partial results and escalates.
 - **Relative URLs only.** `page.goto('/contact')` — `$BASE` (the preview URL at review, the production URL post-merge) is injected as `baseURL` by the runner and is NOT readable from inside a spec. An absolute URL hard-codes one environment and silently skips the other.
 - **One acceptance criterion, one `expect`.** Use the criterion's own text as the test title: the reviewer builds its verdict checklist from those titles, so a title that does not name a criterion breaks the traceability.
 - **Mobile first.** Open with `await page.setViewportSize({ width: 390, height: 844 })` unless the criterion is about desktop layout.
@@ -151,6 +152,7 @@ You are the right author for a mechanical reason: you just wrote the markup, so 
 - **A spec with no `expect` passes.** ferridriver refuses a file with no `test()`, but a `test()` whose body asserts nothing exits `0` and the runner does NOT catch it. Every `test()` MUST carry at least one `expect` on the state the criterion names.
 - **Never weaken an assertion to make a spec green.** If the expected state cannot be reached, record why in `state.md`'s *Tried and rejected* and let the iteration fail — a loosened `expect` hides the regression it was written to catch.
 - **The file stays after merge.** It becomes the regression spec for that feature and runs again post-merge against production via `BOUCLE_E2E_COMMAND`. When your change breaks an existing spec, fix the spec in the same MR — a UI change that invalidates a test must be visible in the diff, never silently repaired later.
+- **Differential gate (explorer).** Before claiming done, replay the candidate spec against the merge base and the head: passes base → reject (noise); fails base but passes head → accept; advisory when the base cannot be rebuilt, never a block. Healer stays off: no self-healing, no retry on flake.
 
 ## Non-goals are binding
 
