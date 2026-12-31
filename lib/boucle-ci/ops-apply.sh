@@ -72,6 +72,18 @@ ops_apply_sha() {
   printf '%s\n' "${CI_COMMIT_SHA:-${GITHUB_SHA:-}}"
 }
 
+# ops_apply_sha_or_head — the commit being applied: the forge-reported pushed
+# commit when there is one, else HEAD. The plan gate (#193) matches a stored
+# plan against it, so it MUST resolve to the same value ops-plan recorded.
+ops_apply_sha_or_head() {
+  local sha
+  sha="$(ops_apply_sha)"
+  if [ -z "${sha}" ]; then
+    sha="$(git rev-parse HEAD 2> /dev/null || true)"
+  fi
+  printf '%s\n' "${sha}"
+}
+
 # ops_apply_join "<host>..." — comma-separated list for the issue body.
 ops_apply_join_hosts() {
   local out="" host
@@ -242,6 +254,85 @@ ops_apply_escalate() {
   echo "[boucle] ops-apply: escalated as #${iid} (boucle:human)"
 }
 
+# ops_apply_host_wave <host> — the host's `ops_wave` inventory var, or 1.
+# A non-numeric or absent value is wave 1: a typo must not quietly move a host
+# to the end of the rollout, and one wave is the documented default.
+ops_apply_host_wave() {
+  local host="${1:?usage: ops_apply_host_wave <host>}"
+  local wave
+  wave="$(ops_inventory_hostvar "${host}" ops_wave "" 2> /dev/null || true)"
+  case "${wave}" in
+    '' | *[!0-9]*) printf '1\n' ;;
+    *) printf '%s\n' "${wave}" ;;
+  esac
+}
+
+# ops_apply_wave_order <host>... — the hosts re-ordered by wave, ascending,
+# inventory order preserved inside a wave. Canary waves are a rollout ORDER,
+# never a filter: every host of the group is still applied.
+ops_apply_wave_order() {
+  local host
+  for host in "$@"; do
+    printf '%s\t%s\n' "$(ops_apply_host_wave "${host}")" "${host}"
+  done | sort -s -n -k1,1 | cut -f2
+}
+
+# ops_apply_smoke_body <host> <wave> <target> <ref> <applied> <untouched>
+# The escalation body of a smoke failure: the host was CHANGED, so the note
+# must say so — unlike a task failure, retrying is not the whole answer.
+ops_apply_smoke_body() {
+  local host="${1:?}" wave="${2:?}" target="${3:?}" ref="${4:?}"
+  local applied="${5:?}" untouched="${6:?}"
+  cat << EOF
+## Rollout stopped — smoke checks failed after applying
+
+The \`${target}\` rollout of \`${ref}\` applied **${host}** (wave ${wave}), then its \`ops_smoke\` checks failed. The rollout stopped there.
+
+| | |
+|---|---|
+| Failing host | \`${host}\` (wave ${wave}) |
+| Hosts changed | ${applied} |
+| Hosts left untouched | ${untouched} |
+
+**This host was changed.** The playbook ran to completion on it and only the post-apply checks failed, so rolling back is a decision for a human, not a retry: inspect \`${host}\` first.
+
+The hosts listed as untouched were never contacted — no later wave started.
+
+Job log: ${BOUCLE_JOB_URL:-unknown}
+EOF
+}
+
+# ops_apply_escalate_smoke <host> <wave> <target> <ref> <applied> <untouched>
+# Same note-before-label contract as ops_apply_escalate: a create or note
+# failure leaves the issue unlabelled so the next run retries instead of
+# muting the signal.
+ops_apply_escalate_smoke() {
+  local host="${1:?usage: ops_apply_escalate_smoke <host> <wave> <target> <ref> <applied> <untouched>}"
+  local wave="${2:?}"
+  local target="${3:?}"
+  local ref="${4:?}"
+  local applied="${5:?}"
+  local untouched="${6:?}"
+  local title body iid
+  title="ops: smoke checks failed after applying ${host} (${target}, ${ref})"
+  body="$(ops_apply_smoke_body "${host}" "${wave}" "${target}" "${ref}" "${applied}" "${untouched}")"
+  iid="$(forge_issue_create "${title}" "${body}" "" 2> /dev/null || true)"
+  iid="$(printf '%s' "${iid}" | tr -d '[:space:]')"
+  if [ -z "${iid}" ] || [ "${iid}" = "null" ]; then
+    echo "[boucle] ops-apply: could not create the smoke-failure issue — NOT labelling boucle:human (fail closed; retry instead of muting)." >&2
+    return 1
+  fi
+  if ! forge_issue_note "${iid}" "⚠️ \`${host}\` (wave ${wave}) was CHANGED, then its \`ops_smoke\` checks failed. The rollout stopped: no host of a later wave was contacted."; then
+    echo "[boucle] ops-apply: smoke-failure note could not be posted on #${iid} — NOT labelling boucle:human (fail closed; retry instead of muting)." >&2
+    return 1
+  fi
+  if ! set_boucle_label "${iid}" "boucle:human" "boucle::status::human"; then
+    echo "[boucle] ops-apply: could not label #${iid} boucle:human — the rollout is still stopped; retry." >&2
+    return 1
+  fi
+  echo "[boucle] ops-apply: escalated as #${iid} (boucle:human)"
+}
+
 # ops_apply_run <inventory> <playbook> <serial> <target> — the rollout itself.
 ops_apply_run() {
   local inventory="${1:?usage: ops_apply_run <inventory> <playbook> <serial> <target>}"
@@ -294,11 +385,22 @@ ops_apply_run() {
     return 0
   fi
 
-  local inventory_user
+  # Canary waves (#193): the rollout ORDER is the inventory's `ops_wave`,
+  # ascending, inventory order preserved inside a wave. After each host its
+  # `ops_smoke` checks run with the apply identity; the first failure stops
+  # the rollout, so a later wave is never contacted.
+  local -a ordered=()
+  while IFS= read -r host; do
+    [ -n "${host}" ] && ordered+=("${host}")
+  done < <(ops_apply_wave_order "${hosts[@]}")
+  hosts=("${ordered[@]}")
+
+  local inventory_user wave
   local -a args
   local i
   for ((i = 0; i < ${#hosts[@]}; i++)); do
     host="${hosts[i]}"
+    wave="$(ops_apply_host_wave "${host}")"
     inventory_user="$(ops_inventory_hostvar "${host}" ansible_user "")"
     args=(--limit "${host}" --forks 1)
     if [ -z "${inventory_user}" ]; then
@@ -311,15 +413,26 @@ ops_apply_run() {
       failed_host="${host}"
       failed_task="$(ops_apply_failed_task "${log}" "${failed_host}")"
       # Hosts after this one are never contacted: build the untouched list
-      # from the remaining inventory order before returning.
+      # from the remaining wave order before returning.
       untouched=("${hosts[@]:$((i + 1))}")
       cat "${log}" >&2
       ops_apply_escalate "${failed_host}" "${failed_task}" "${target}" "${ref}" \
-        "$(ops_apply_join_hosts "${applied[@]}")" \
-        "$(ops_apply_join_hosts "${untouched[@]}")" "${log}" || true
+        "$(ops_apply_join_hosts "${applied[@]+"${applied[@]}"}")" \
+        "$(ops_apply_join_hosts "${untouched[@]+"${untouched[@]}"}")" "${log}" || true
       return 1
     fi
     applied+=("${host}")
+    echo "applied: ${host} (wave ${wave})"
+
+    # The host is changed. Its smoke checks decide whether the NEXT host is
+    # contacted at all — that is the whole point of a canary wave.
+    if ! ops_smoke_host "${host}" "${BOUCLE_OPS_APPLY_USER:-boucle-ops}" "${key_dir}"; then
+      untouched=("${hosts[@]:$((i + 1))}")
+      ops_apply_escalate_smoke "${host}" "${wave}" "${target}" "${ref}" \
+        "$(ops_apply_join_hosts "${applied[@]+"${applied[@]}"}")" \
+        "$(ops_apply_join_hosts "${untouched[@]+"${untouched[@]}"}")" || true
+      return 1
+    fi
   done
   echo "applied=${#applied[@]} hosts (${target})"
 }
@@ -422,6 +535,16 @@ boucle_ci_ops_apply() {
   fi
   if ! ops_key_load; then
     return 1
+  fi
+
+  # The release gate (#193): production applies ONLY what a plan already
+  # described, for EXACTLY this commit. No plan — or an incomplete one the
+  # release description does not accept — stops the rollout before any host
+  # is contacted. Staging is itself the dry-run and is not gated.
+  if [ "${target}" = "production" ] && [ "${BOUCLE_OPS_PLAN_GATE:-1}" = "1" ]; then
+    if ! ops_plan_gate "$(ops_apply_sha_or_head)" "${ref}" "${target}"; then
+      return 1
+    fi
   fi
 
   echo "[boucle] ops-apply: target=${target} ref=${ref} serial=${serial} inventory=${inventory}"

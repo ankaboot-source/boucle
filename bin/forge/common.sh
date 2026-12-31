@@ -505,6 +505,16 @@ forge_reaction_canonical() {
 #   Extract the issue IID from a webhook payload (for dispatch routing).
 #   Returns empty if not an issue-related event.
 
+# ── Contract: releases ───────────────────────────────────────────────────
+#
+# forge_release_body <tag>
+#   Print the description of the release created at <tag>, or nothing when
+#   the tag carries no release. Consumed by the ops release gate (#193),
+#   which reads `ops-skip: <host>` lines from it. Fail-open to empty: an
+#   unreadable release means "no skip was granted", the stricter answer.
+#   (GitLab: /projects/:id/releases/:tag .description;
+#   GitHub: /repos/:owner/:repo/releases/tags/:tag .body.)
+
 # ── Contract: CI variable mapping ────────────────────────────────────────
 #
 # forge_ci_var_set <key> <value> [masked] [protected]
