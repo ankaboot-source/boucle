@@ -140,6 +140,56 @@ PY
 
 # ── 3. the image carries what the scripts actually invoke ─────────────
 
+@test "lychee: Dockerfile pins match bin/lib/lychee.sh defaults" {
+  # Two pins, not one, for the same reason as merman-cli and ferridriver: the
+  # version selects the release asset and the digest is what stops a swapped or
+  # corrupted archive from running. bin/page-check drives this binary, so a
+  # drifted digest would not fail loudly — the resolver would just re-download
+  # on every job, or worse, run what the URL served.
+  local docker_version docker_sha script_version script_sha
+  docker_version="$(arg_of LYCHEE_VERSION)"
+  docker_sha="$(arg_of LYCHEE_SHA256)"
+  script_version="$(sed -n 's/^BOUCLE_LYCHEE_VERSION="${BOUCLE_LYCHEE_VERSION:-\([^}]*\)}".*/\1/p' bin/lib/lychee.sh)"
+  script_sha="$(sed -n 's/^BOUCLE_LYCHEE_SHA256="${BOUCLE_LYCHEE_SHA256:-\([^}]*\)}".*/\1/p' bin/lib/lychee.sh)"
+
+  [ -n "$docker_version" ] || fail "no ARG LYCHEE_VERSION in $DOCKERFILE"
+  [ -n "$docker_sha" ] || fail "no ARG LYCHEE_SHA256 in $DOCKERFILE"
+  [ -n "$script_version" ] || fail "no BOUCLE_LYCHEE_VERSION default in bin/lib/lychee.sh"
+  [ -n "$script_sha" ] || fail "no BOUCLE_LYCHEE_SHA256 default in bin/lib/lychee.sh"
+  assert_equal "$docker_version" "$script_version"
+  assert_equal "$docker_sha" "$script_sha"
+}
+
+@test "axe: the vendored bundle matches its pin and reports its version" {
+  # axe-core is the ORACLE of the page-check battery and the one tool it does
+  # not download: the file is committed, so a verdict is reproducible from the
+  # git tree alone. A digest is checked, but a digest only proves the bytes did
+  # not change — it says nothing about WHICH version those bytes are. Hence
+  # both halves: the sha256 of bin/vendor/axe-core/axe.min.js equals the pin in
+  # bin/lib/axe.sh, and the version the bundle announces equals
+  # BOUCLE_AXE_VERSION. Re-vendoring without bumping the pin, or bumping the
+  # pin without re-vendoring, is a red test instead of an inscrutable verdict.
+  local vendor="$PWD/bin/vendor/axe-core/axe.min.js"
+  local script_sha script_version bundle_sha bundle_version
+
+  [ -f "$vendor" ] || fail "bin/vendor/axe-core/axe.min.js is missing"
+  [ -f "$PWD/bin/vendor/axe-core/LICENSE" ] \
+    || fail "bin/vendor/axe-core/LICENSE is missing (MPL-2.0 requires the licence next to the file)"
+
+  script_sha="$(sed -n 's/^BOUCLE_AXE_SHA256="${BOUCLE_AXE_SHA256:-\([^}]*\)}".*/\1/p' bin/lib/axe.sh)"
+  script_version="$(sed -n 's/^BOUCLE_AXE_VERSION="${BOUCLE_AXE_VERSION:-\([^}]*\)}".*/\1/p' bin/lib/axe.sh)"
+  [ -n "$script_sha" ] || fail "no BOUCLE_AXE_SHA256 default in bin/lib/axe.sh"
+  [ -n "$script_version" ] || fail "no BOUCLE_AXE_VERSION default in bin/lib/axe.sh"
+
+  bundle_sha="$(sha256sum "$vendor" | awk '{print $1}')"
+  assert_equal "$bundle_sha" "$script_sha"
+
+  # The banner is the first line: `/*! axe v4.14.1`.
+  bundle_version="$(head -1 "$vendor" | sed -n 's#^/\*! axe v\([0-9][0-9.]*\).*#\1#p')"
+  [ -n "$bundle_version" ] || fail "cannot read the axe version banner from $vendor"
+  assert_equal "$bundle_version" "$script_version"
+}
+
 @test "image: apt installs every non-slim binary the scripts call" {
   # The Debian slim base carries under a hundred packages. None of these is
   # among them,

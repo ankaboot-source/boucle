@@ -1,0 +1,36 @@
+# Third-party notices — boucle
+
+boucle itself is licensed under the GNU Affero General Public License v3.0
+(see [LICENSE](LICENSE)). This file records the third-party works that are
+**vendored in this repository** — copied in, not downloaded at run time — and
+that therefore travel with it.
+
+An executable the agents image downloads at build time (moli, ferridriver,
+merman-cli, lychee, glab, gh, jcode, codebase-memory-mcp) is not vendored: it
+is installed from its own release, under its own licence, and is listed in
+`docker/Dockerfile.agents` with its version and digest. The entries below are
+the files this repository redistributes.
+
+---
+
+## axe-core 4.14.1
+
+- **File:** `bin/vendor/axe-core/axe.min.js` (unmodified), with its licence
+  text at `bin/vendor/axe-core/LICENSE`.
+- **Source:** the npm tarball
+  <https://registry.npmjs.org/axe-core/-/axe-core-4.14.1.tgz>, member
+  `package/axe.min.js` (byte-identical to
+  <https://cdn.jsdelivr.net/npm/axe-core@4.14.1/axe.min.js>, sha256
+  `29348999450cdf2849a8e70b7912fc2da85a849da39c0d0d5394f51d4a9ed95c`).
+- **License:** Mozilla Public License 2.0 (MPL-2.0).
+- **Copyright:** Copyright (c) 2015 - 2026 Deque Systems, Inc.
+- **Why vendored:** axe-core is the oracle of the page-check battery
+  (`bin/page-check`). A digest checked at run time cannot protect against the
+  asset itself changing what it reports; committing the file is what makes a
+  verdict reproducible from the git tree alone. `bin/lib/axe.sh` pins its
+  sha256 and `test/runner-toolchain.bats` fails when the file and the pin
+  drift apart.
+- **MPL-2.0 compliance:** the file is redistributed unmodified, with its
+  licence header intact and the licence text next to it. It is not combined
+  with boucle's own source: `bin/page-check` injects it into a scanned page as
+  a separate work and consumes its JSON output.

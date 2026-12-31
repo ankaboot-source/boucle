@@ -396,6 +396,31 @@ extract_agent_resolution() { # $1 = outfile, $2 = engine dir, $3 = end regex
   rm -f "$TMPF"
 }
 
+@test "build_prompt: the page-check outcome rides its own block, never the navigation one" {
+  # The battery's fact lands under its own header. Merging it into
+  # BOUCLE_REVIEW_EVIDENCE would put it under the functional-navigation header
+  # and its NAV: FAIL instructions, which a page-check finding is not.
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=7; BOUCLE_FORGE=gitlab; BOUCLE_PREVIEW_URL=https://preview.example; BOUCLE_PAGE_CHECK_EVIDENCE='PASS — 0 new, 3 pre-existing, 0 informational'; source '$TMPF'; build_prompt reviewer"
+  assert_success
+  assert_output --partial "Page-check battery (bin/page-check"
+  assert_output --partial "PASS — 0 new, 3 pre-existing, 0 informational"
+  assert_output --partial "Do NOT re-run the battery"
+  assert_output --partial "not a regression on its own"
+  refute_output --partial "Functional navigation checks"
+  rm -f "$TMPF"
+}
+
+@test "build_prompt: no page-check evidence, no page-check block" {
+  TMPF=$(mktemp)
+  extract_prompt_funcs "$TMPF"
+  run bash -c "ISSUE=7; BOUCLE_FORGE=gitlab; BOUCLE_PREVIEW_URL=https://preview.example; source '$TMPF'; build_prompt reviewer"
+  assert_success
+  refute_output --partial "Page-check battery"
+  rm -f "$TMPF"
+}
+
 @test "build_prompt: a gated reviewer prompt keeps the human amendments — checked, and still winning" {
   TMPF=$(mktemp)
   extract_prompt_funcs "$TMPF"
