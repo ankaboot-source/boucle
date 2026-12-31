@@ -1822,6 +1822,14 @@ Diff size (BOUCLE_MAX_DIFF_LINES — measured by CI on this exact head): ${BOUCL
 "
         fi
       fi
+      if [ -n "${BOUCLE_PAGE_CHECK_EVIDENCE:-}" ]; then
+        prompt="${prompt}
+Page-check battery (bin/page-check — CI ran it on this exact head BEFORE you were invoked: an axe-core accessibility scan and internal link integrity, diffed against the MR base): ${BOUCLE_PAGE_CHECK_EVIDENCE}. This is an ESTABLISHED FACT delivered by CI:
+- Do NOT re-run the battery, and do NOT repeat its accessibility or link audit yourself (no axe, no lychee, no \`bin/page-check\`, no hand-rolled equivalent): a tool already did that verification on this exact head.
+- Do NOT fail a criterion on the battery's behalf, and do NOT fail the MR because it was unavailable or advisory. An uncompared finding (advisory) is not a regression on its own.
+- A battery PASS is never a reason on its own to PASS the verdict: a missing must-have, an unaddressed human amendment or a violated non-goal is still a FAIL.
+"
+      fi
       if [ -n "${BOUCLE_REVIEW_EVIDENCE:-}" ]; then
         prompt="${prompt}
 Functional navigation checks (BOUCLE_REVIEW_COMMAND — a real browser drove the deployed preview BEFORE you were invoked; each \`NAV:\` line is a criterion that was actually clicked through, not inferred from HTML):

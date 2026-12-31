@@ -1030,16 +1030,12 @@ boucle_ci_reviewer() {
       export BOUCLE_REVIEW_EVIDENCE
     fi
   fi
-
-  # The page-check battery ran BEFORE this block (a blocking result already
-  # exited). Its evidence is a fact the reviewer must not re-derive, so it
-  # rides the same channel as the gate's and the functional checks' — the
-  # reviewer prompt builder reads BOUCLE_REVIEW_EVIDENCE only.
-  if [ -n "${BOUCLE_PAGE_CHECK_EVIDENCE:-}" ]; then
-    BOUCLE_REVIEW_EVIDENCE="${BOUCLE_PAGE_CHECK_EVIDENCE}
-${BOUCLE_REVIEW_EVIDENCE}"
-    export BOUCLE_REVIEW_EVIDENCE
-  fi
+  # NOTE: the page-check outcome is NOT merged into this channel on purpose.
+  # bin/jc prefixes BOUCLE_REVIEW_EVIDENCE with a functional-navigation header
+  # and NAV-specific instructions; a page-check fact under that header would be
+  # read as a navigation result. It rides its own slot
+  # (BOUCLE_PAGE_CHECK_EVIDENCE, injected by bin/jc next to the gate's), which
+  # is the same established-fact channel with the right contract attached.
 
   # ── Ops fleet snapshot evidence (#204) ────────────────────────────────
   # The agent-free ops-observe job collected the fleet over SSH and uploaded
