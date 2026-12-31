@@ -852,6 +852,31 @@ forge_mr_diff() {
     --repo "$BOUCLE_PROJECT_ID" 2> /dev/null || true
 }
 
+# forge_mr_changed_paths <mr_iid> — the paths an MR touches, one per line.
+# Consumed by the ops MR classification (#192). Fail-open to an empty list:
+# the classifier then answers `code` (the stricter class).
+forge_mr_changed_paths() {
+  local mr_iid="$1"
+  _gh_api --paginate "/repos/$BOUCLE_PROJECT_ID/pulls/$mr_iid/files?per_page=100" \
+    | jq -r '.[].filename // empty' 2> /dev/null || true
+}
+
+# forge_mr_labels_get <mr_iid> — CSV of the MR's labels. On GitHub a PR is an
+# issue, so the issues labels endpoint answers for PRs too.
+forge_mr_labels_get() {
+  forge_issue_labels_get "$1"
+}
+
+# forge_mr_labels_set <mr_iid> <labels-csv> — replace the MR's label set.
+# Same endpoint as issues on GitHub; the caller owns idempotence.
+forge_mr_labels_set() {
+  local mr_iid="$1" labels="$2"
+  local json_labels
+  json_labels=$(echo "$labels" | tr ',' '\n' | jq -R . | jq -s .)
+  _gh_api_silent -X PUT "/repos/$BOUCLE_PROJECT_ID/issues/$mr_iid/labels" \
+    --input - <<< "$(jq -nc --argjson l "$json_labels" '{labels: $l}')" || true
+}
+
 forge_mr_check_suites() {
   local mr_iid="$1" head_sha="$2"
   # Fetch check runs for the head commit of the PR

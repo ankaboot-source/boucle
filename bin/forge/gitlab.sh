@@ -779,6 +779,33 @@ forge_mr_diff() {
     | jq -r '.[].diff // empty' 2> /dev/null || true
 }
 
+# forge_mr_changed_paths <mr_iid> — the paths an MR touches, one per line.
+# Consumed by the ops MR classification (#192). Fail-open to an empty list:
+# the classifier then answers `code` (the stricter class).
+forge_mr_changed_paths() {
+  local mr_iid="$1"
+  glab api --hostname "$BOUCLE_FORGE_HOST" --paginate \
+    "/projects/$BOUCLE_PROJECT_ID/merge_requests/$mr_iid/diffs?per_page=100" 2> /dev/null \
+    | forge_merge_pages \
+    | jq -r '.[].new_path // empty' 2> /dev/null || true
+}
+
+# forge_mr_labels_get <mr_iid> — CSV of the MR's labels.
+forge_mr_labels_get() {
+  local mr_iid="$1"
+  forge_mr_get "$mr_iid" | jq -r '(.labels // []) | join(",")' 2> /dev/null || true
+}
+
+# forge_mr_labels_set <mr_iid> <labels-csv> — replace the MR's label set.
+# The caller owns idempotence (lesson: GitLab records a Resource Label Event
+# on every PUT, even unchanged).
+forge_mr_labels_set() {
+  local mr_iid="$1" labels="$2"
+  glab api --hostname "$BOUCLE_FORGE_HOST" -X PUT \
+    "/projects/$BOUCLE_PROJECT_ID/merge_requests/$mr_iid" \
+    -f labels="$labels" > /dev/null 2>&1 || true
+}
+
 forge_mr_check_suites() {
   local mr_iid="$1" head_sha="$2"
   # GitLab: fetch pipelines for the MR

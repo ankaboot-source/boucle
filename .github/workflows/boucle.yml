@@ -624,6 +624,55 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # ── ops-verify: credential-free verification of ops MRs (#192) ───────────────
+  # ansible-lint + playbook syntax-check + Molecule converge/idempotence on
+  # images the fleet snapshot justifies. CREDENTIAL-FREE BY CONTRACT: no
+  # `environment:` and no BOUCLE_OPS_SSH_KEY — executing an ops change before
+  # merge with a credential is what #191 forbids (test/ops-verify.bats
+  # statically asserts this job definition holds no ops secret). Its exit
+  # code reaches the reviewer as a check run (BOUCLE_MR_CHECKS) — a tool's
+  # verdict, never a model's. The dedicated ops runner carries ansible,
+  # ansible-lint and molecule (consumer-owned provisioning, LOOP.md).
+  ops-verify:
+    runs-on: ${{ vars.BOUCLE_OPS_RUNS_ON }}
+    if: |
+      vars.BOUCLE_ENABLED != 'false' && github.ref_type != 'tag' && vars.BOUCLE_PROFILE == 'ops'
+      && github.event_name == 'pull_request'
+      && github.event.action != 'closed'
+      && startsWith(github.head_ref, 'boucle/')
+    timeout-minutes: 30
+    concurrency:
+      group: boucle-ops-verify-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    env:
+      BOUCLE_OPS_RUNS_ON: ${{ vars.BOUCLE_OPS_RUNS_ON }}
+      BOUCLE_OPS_INVENTORY: ${{ vars.BOUCLE_OPS_INVENTORY || 'ops/inventory.yml' }}
+      BOUCLE_OPS_DATA_GLOBS: ${{ vars.BOUCLE_OPS_DATA_GLOBS || '' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - name: Fetch latest fleet snapshot (best-effort)
+        env:
+          GH_TOKEN: ${{ secrets.BOUCLE_TOKEN || github.token }}
+        run: |
+          # Absent snapshot = UNCERTAIN molecule verdicts, never PASS — the
+          # stage degrades safely (#192).
+          id=$(gh api "/repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" \
+            --jq '[.artifacts[] | select(.name | startswith("boucle-ops-snapshot-")) | select(.expired | not)] | sort_by(.created_at) | last | .id // empty' 2> /dev/null || true)
+          if [ -n "$id" ]; then
+            gh api "/repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > ops-snapshot-artifacts.zip \
+              && unzip -o ops-snapshot-artifacts.zip ops-snapshot.json \
+              || echo "[boucle] ops-verify: snapshot download failed — molecule checks will be UNCERTAIN"
+          else
+            echo "[boucle] ops-verify: no fleet snapshot artifact — molecule checks will be UNCERTAIN"
+          fi
+      - name: Verify
+        run: |
+          export BOUCLE_PROJECT_ID="${{ github.repository }}"
+          [ -d .boucle ] && export BOUCLE_HOME="$PWD/.boucle"
+          "${BOUCLE_HOME:-$PWD}/bin/boucle-ci" ops-verify
+
   # ── triage: analyze issue, post structured comment ───────────────────────────
   triage:
     needs: [dispatch, ops-observe]

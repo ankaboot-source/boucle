@@ -973,6 +973,45 @@ ops-observe:
       - ops-snapshot.md
   timeout: 10m
 
+# ── Ops verify: credential-free verification of ops MRs (#192) ──────────
+# ansible-lint + playbook syntax-check + Molecule converge/idempotence on
+# images the fleet snapshot justifies. CREDENTIAL-FREE BY CONTRACT: no
+# `environment:` — BOUCLE_OPS_SSH_KEY is environment-scoped and MUST NOT
+# reach this job (test/ops-verify.bats statically asserts it, and the stage
+# refuses to run if the secret leaked anyway). Its exit code reaches the
+# reviewer as a check suite (BOUCLE_MR_CHECKS) — a tool's verdict. The
+# runner carries ansible, ansible-lint and molecule (consumer-owned
+# provisioning, see LOOP.md §Ops consumer).
+ops-verify:
+  stage: check
+  # The dedicated ops runner (it has Docker for Molecule) — but WITHOUT the
+  # credential: no environment, so no secret is attached.
+  tags:
+    - $BOUCLE_OPS_RUNS_ON
+  needs: []
+  rules:
+    # A tag push is the release trigger (#205): only ops-apply runs on it.
+    - if: $CI_COMMIT_TAG
+      when: never
+    - if: $BOUCLE_ENABLED != "true"
+      when: never
+    - if: $BOUCLE_PROFILE != "ops"
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH =~ /^boucle\//
+  script:
+    - |
+      # Best-effort: the latest fleet snapshot (ops-observe artifact on the
+      # default branch) selects the Molecule images. Absent snapshot =
+      # UNCERTAIN molecule verdicts, never PASS — the stage degrades safely.
+      curl --silent --fail --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+        --output ops-snapshot-artifacts.zip \
+        "$CI_API_V4_URL/projects/$CI_PROJECT_ID/jobs/artifacts/$CI_DEFAULT_BRANCH/download?job=ops-observe" \
+        && unzip -o ops-snapshot-artifacts.zip ops-snapshot.json \
+        || echo "[boucle] ops-verify: no fleet snapshot artifact — molecule checks will be UNCERTAIN"
+      boucle-ci ops-verify
+  timeout: 30m
+
 # ── Triage ──────────────────────────────────────────────────────────────
 triage:
   stage: triage

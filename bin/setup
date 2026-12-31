@@ -2641,6 +2641,12 @@ ops_provision() {
   local observe_count=0 apply_count=0
 
   echo "=== Ops profile: release tags, environments, keys ==="
+  # ops:data / ops:code — the MR classification labels the reviewer stage
+  # writes (#192). Create-or-verify like every other label.
+  run "forge_label_create 'ops:data' '#00897B'"
+  log_pass "ops:data created"
+  run "forge_label_create 'ops:code' '#E65100'"
+  log_pass "ops:code created"
   ops_ci_var_set BOUCLE_PROFILE ops
   ops_ci_var_set BOUCLE_DEPLOY_MODE external
   ops_ci_var_set BOUCLE_REVIEW_MODE diff

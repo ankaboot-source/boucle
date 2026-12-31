@@ -679,6 +679,15 @@ ${OPS_SNAPSHOT_MD}"
     fi
   fi
 
+  # ── Ops MR classification: data-only vs code (#192) ────────────────────
+  # Deterministic, computed from the MR's touched paths against
+  # BOUCLE_OPS_DATA_GLOBS — a stage computes it and labels the MR
+  # (ops:data / ops:code); bin/jc injects BOUCLE_OPS_MR_CLASS into the
+  # reviewer prompt as an established fact the model never re-derives.
+  if [ "${BOUCLE_PROFILE:-}" = "ops" ]; then
+    boucle_ops_classify_mr "$MR_IID" || true
+  fi
+
   # ── Diff review mode ─────────────────────────────────────────────
   # When BOUCLE_REVIEW_MODE=diff (or no preview URL could be extracted
   # and there are no screenshots to grade — screenshot mode is off, or the
