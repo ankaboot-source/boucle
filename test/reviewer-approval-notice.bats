@@ -140,6 +140,9 @@ chain_to_role() { rec "chain $2"; }
 source "$REPO/lib/boucle-ci/reviewer.sh"
 # Override AFTER sourcing: reviewer.sh defines the real implementation.
 boucle_collect_mr_images() { return 0; }
+# Keep these tests focused on the approval notice: the page-check battery
+# has its own suite and must not post an unrelated issue note here.
+boucle_review_page_check() { return 0; }
 boucle_ci_reviewer
 HARNESS
 
