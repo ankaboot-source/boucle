@@ -56,6 +56,19 @@ retro can tell a gated review from an ungated one. Empty `BOUCLE_GATE_COMMAND`
 leaves the stage and the reviewer prompt unchanged. See
 [LOOP.md](LOOP.md) §Deterministic gate (`BOUCLE_GATE_COMMAND`).
 
+The default page-check battery (`bin/page-check`) runs at the same point, and
+its result is an established fact in the same prompt: an axe-core
+accessibility scan and internal link integrity, diffed against the MR base,
+decided by exit code. A blocking result means the reviewer agent is NOT
+invoked — the issue returns to the worker with the `PAGE: new` findings
+(`BOUCLE_PAGE_CHECK_FEEDBACK`), and at `BOUCLE_MAX_ITERATIONS` it escalates
+with diagnostic `page-check`. A `pass`, `advisory` (no base build to compare
+with) or `unavailable` result rides `BOUCLE_REVIEW_EVIDENCE` and carries one
+instruction: the reviewer MUST NOT re-run the battery, repeat its
+accessibility or link audit, or fail the MR for its absence. A change with no
+front impact is not armed at all. See
+[LOOP.md](LOOP.md) §Default page-check battery (`bin/page-check`).
+
 See [LOOP.md](LOOP.md) for the pipeline and state machine details.
 
 ## Retro (self-improvement)

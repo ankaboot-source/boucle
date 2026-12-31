@@ -741,6 +741,84 @@ image.
 The gate command runs with the agent job's network access — see
 §[Agent job network posture](#agent-job-network-posture).
 
+### Default page-check battery (`bin/page-check`)
+
+Two classes of defect are properties of the **rendered DOM**, not opinions,
+and boucle decides them with exit codes before the reviewer agent is invoked:
+a control with no accessible name, a duplicate `id`, and an internal link
+that answers 404. `bin/page-check` runs them against the MR head and diffs
+the result against the MR base, so a defect the MR did not introduce is never
+blamed on it.
+
+What runs, per page (`BOUCLE_PAGE_CHECK_PATHS`, default `/`):
+
+- **Accessibility.** The vendored axe-core 4.14.1 bundle
+  (`bin/vendor/axe-core/axe.min.js`, MPL-2.0 — see `NOTICE`) is injected
+  BEFORE the page's own scripts run, the page is given a real layout, and
+  `axe.run` is evaluated in it for the `wcag2a`, `wcag2aa` and `best-practice`
+  tag sets. Two rules are disabled with a reason, not for convenience:
+  `color-contrast` and `link-in-text-block` read COMPUTED colours, and Moli's
+  paint path is incomplete, so a colour verdict would be confident and wrong.
+  `duplicate-id` is not used either: it is `enabled:false` and deprecated in
+  4.14.1, so the duplicate-id check is a DOM pass of our own (HTML §3.2.6.1).
+- **Link integrity.** Every same-origin `a[href]`/`area[href]` on the page,
+  fragment stripped, deduplicated, checked by lychee (pinned binary, see
+  `BOUCLE_LYCHEE_VERSION`). An integer status other than 429 is a finding
+  (`link-status`). A 429 is **unverified**, never a finding: a CDN answers a
+  runner with 429 and a human with 200, and blocking on that makes the
+  battery cry wolf. A network error, an excluded link, or a link lychee never
+  reported is unverified too — silence is never read as a pass.
+
+**The diff is counts per `(rule, page)`, not a key-by-key comparison.** Keys
+present at base are pre-existing; among the unmatched keys, only
+`max(0, head − base)` are new. That is what keeps a DOM shift from becoming a
+false finding: inserting an element renames `p:nth-child(1)` to
+`p:nth-child(2)` without adding a defect, and the count is unchanged.
+
+**Exit semantics**: `0` = no new finding (also in single-run and advisory
+modes), `1` = at least one new finding, `2` = unavailable (the axe bundle,
+the browser, or every page unreachable). Every non-zero exit carries a
+`[boucle]` line on stderr naming the cause.
+
+**When it is armed.** The reviewer stage runs it right after reading the
+front-impact marker and before any paid work. A change with no front impact
+is NOT armed: no scan, no note, no health row. The head is the deployed
+preview when the worker published one; otherwise it is rebuilt in a throwaway
+worktree (`git worktree add --detach` on the MR head, `BOUCLE_BUILD_CMD` run
+inside it with an absolute `BOUCLE_BUILD_OUTPUT`, served by
+`python3 -m http.server` on a PID-derived port, readiness polled with `curl`).
+The base is ALWAYS a second rebuild of `MR_BASE`, because the base commit is
+by definition not deployed anywhere and comparing against production would
+compare against a site the MR never touched.
+
+**Outcomes.** Each run posts exactly ONE machine note on the issue with its
+own marker — never `boucle:gate`, whose cap counts blocking gate notes and
+whose feedback channel hands the worker the newest gate note; a shared marker
+would double-count the iteration cap and hide the gate's feedback:
+
+| Status | When | What follows |
+|--------|------|--------------|
+| `pass` | compared, no new finding | Evidence in the reviewer prompt (`BOUCLE_PAGE_CHECK_EVIDENCE`); the reviewer MUST NOT re-run the battery. |
+| `fail` | at least one new finding | The reviewer agent is NOT invoked. The note carries the `PAGE: new` lines, the issue returns to the worker (`BOUCLE_PAGE_CHECK_FEEDBACK`) at iteration+1. At `BOUCLE_MAX_ITERATIONS` it escalates to `boucle:human` with diagnostic `page-check`. |
+| `advisory` | no base build (SHA unreachable, build failed) | The head is scanned without a comparison, findings are reported UNCOMPARED, the review proceeds. |
+| `unavailable` | no preview URL and the head rebuild failed, or the battery could not run | Reported loudly, the review proceeds. The reviewer MUST NOT substitute its own accessibility audit for it. |
+
+A health row (`role` = `gate`, detail starting with `page-check`) is written
+on EVERY outcome, mirroring the gate's rows.
+
+**Known limits.** Colour rules are excluded (see above). A fragment target
+(`#section`) is not validated: the fragment is stripped before the URL
+reaches lychee, so a dead anchor is invisible. A violation REPLACED by
+another violation of the same rule on the same page is not reported as new —
+the price of the count-based diff that absorbs DOM shifts.
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `BOUCLE_PAGE_CHECK_PATHS` | `/` | Space-separated page paths under `BASE` to scan, e.g. `/ /about /contact`. The point of entry is only the default; a consumer names its own pages. |
+| `BOUCLE_AXE_VERSION` | `4.14.1` | axe-core version of the VENDORED bundle. Changing it means re-vendoring `bin/vendor/axe-core/axe.min.js` and bumping the sha256 pin in `bin/lib/axe.sh`; `test/runner-toolchain.bats` fails on drift. |
+| `BOUCLE_LYCHEE_VERSION` | `0.25.0` | lychee version resolved when the binary is not on `PATH`. Keep in sync with `LYCHEE_VERSION` in `docker/Dockerfile.agents`. |
+| `BOUCLE_LYCHEE_SHA256` | `740b9737…d6481f` | sha256 of the lychee release archive. Verified against the release's published `.sha256` AND against the downloaded archive before extraction. |
+
 ### Command-mode e2e (`BOUCLE_E2E_COMMAND`)
 
 By default e2e probes a live URL (URL-mode). A non-static-site repo has no
@@ -1527,6 +1605,15 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_GATE_COMMAND` | *(empty)* | Deterministic gate command run before the reviewer agent, on the MR head: exit `0` = PASS, any other exit blocks (reviewer never runs, issue returns to the worker with the log tail). Fail-closed. Empty = no gate. See §Deterministic gate. |
 | `BOUCLE_GATE_COMMAND_TIMEOUT` | `900` | Max seconds the gate command may run; exceeding it blocks (`TIMEOUT`, exit `124`). |
 | `BOUCLE_GATE_EVIDENCE` | *(empty)* | Auto-managed — the gate PASS fact injected into the reviewer prompt. Do not set manually. |
+| `BOUCLE_PAGE_CHECK_PATHS` | `/` | Space-separated page paths under `BASE` the page-check battery scans (`bin/page-check`), e.g. `/ /about`. Arm it indirectly: the battery is skipped when the MR carries the no-front-impact marker. See §Default page-check battery. |
+| `BOUCLE_AXE_VERSION` | `4.14.1` | Version of the VENDORED axe-core bundle (`bin/vendor/axe-core/axe.min.js`) the battery injects. Re-vendoring means bumping the sha256 pin in `bin/lib/axe.sh` too; `test/runner-toolchain.bats` fails on drift. |
+| `BOUCLE_AXE_JS` | *(empty)* | Explicit path to an axe-core bundle, hash-checked against the pin (tests only; `BOUCLE_AXE_SKIP_VERIFY=1` bypasses the digest check and is named here so a grep finds every use). |
+| `BOUCLE_LYCHEE_VERSION` | `0.25.0` | lychee release downloaded when the binary is neither on PATH nor cached. MUST match `ARG LYCHEE_VERSION` in `docker/Dockerfile.agents`; the release tag is `lychee-v<version>`, not `v<version>`. |
+| `BOUCLE_LYCHEE_SHA256` | `740b9737c542a8fb3f78e1c56542b72963b510c7183c2af15730d6f050d6481f` | sha256 of the lychee release archive, checked against the release's published `.sha256` before extraction. |
+| `BOUCLE_LYCHEE_CACHE` | `/tmp/boucle-lychee` | Where a downloaded lychee binary is cached for the rest of the job. |
+| `BOUCLE_LYCHEE_DOWNLOAD` | `true` | `false` forbids the download fallback; link integrity is then reported unavailable (one informational line), never silently skipped. |
+| `BOUCLE_PAGE_CHECK_EVIDENCE` | *(empty)* | Auto-managed — the page-check outcome (pass/advisory/unavailable) merged into `BOUCLE_REVIEW_EVIDENCE`. Do not set manually. |
+| `BOUCLE_PAGE_CHECK_FEEDBACK` | *(empty)* | Auto-managed — the latest blocking page-check note (marker + `PAGE: new` lines) injected into the worker prompt. Do not set manually. |
 | `BOUCLE_DIFF_SIZE_EVIDENCE` | *(empty)* | Auto-managed — the diff-size fact injected into a gated reviewer prompt (`BOUCLE_MAX_DIFF_LINES` > 0 and gate PASS: the count and the configured limit). Do not set manually. |
 | `BOUCLE_GATE_FEEDBACK` | *(empty)* | Auto-managed — the latest gate block note (marker + log tail) injected into the worker prompt. Do not set manually. |
 | `BOUCLE_MOLI` | *(empty)* | Explicit path to the Moli binary, bypassing PATH discovery (used by the test suite to inject a stub). The capability probe still runs: a Moli older than 1.1.29 has no `fetch --viewport` and is rejected. |
