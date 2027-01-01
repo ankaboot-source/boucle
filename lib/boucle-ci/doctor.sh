@@ -426,7 +426,7 @@ boucle_ci_doctor() {
   # runner. On an ephemeral runner (GitHub-hosted) the snapshot is never
   # found, so every run is a full sweep — the old behaviour exactly. No
   # regression, no saving. That is a deliberate degradation, not a bug.
-  DOCTOR_STATE_DIR="${BOUCLE_STATE_CACHE:-.boucle-state}/doctor"
+  DOCTOR_STATE_DIR="${BOUCLE_STATE_CACHE:-${HOME}/.boucle-state-cache}/doctor"
   DOCTOR_FINGERPRINT_FILE="$DOCTOR_STATE_DIR/board-fingerprint"
   DOCTOR_SWEEP_STAMP="$DOCTOR_STATE_DIR/last-full-sweep"
 
@@ -589,7 +589,7 @@ boucle_ci_doctor() {
   # must rely on it alone.
   doctor_should_skip_dedup() {
     local iid="$1" now_epoch last_epoch delta
-    local cache_dir="${BOUCLE_STATE_CACHE:-.boucle-state}/doctor-triggers"
+    local cache_dir="${BOUCLE_STATE_CACHE:-${HOME}/.boucle-state-cache}/doctor-triggers"
     local stamp_file="$cache_dir/$iid"
     now_epoch=$(date +%s)
     if [ -f "$stamp_file" ]; then
@@ -605,7 +605,7 @@ boucle_ci_doctor() {
   }
   doctor_mark_triggered() {
     local iid="$1"
-    local cache_dir="${BOUCLE_STATE_CACHE:-.boucle-state}/doctor-triggers"
+    local cache_dir="${BOUCLE_STATE_CACHE:-${HOME}/.boucle-state-cache}/doctor-triggers"
     mkdir -p "$cache_dir" 2> /dev/null || true
     date +%s > "$cache_dir/$iid" 2> /dev/null || true
   }
@@ -1289,7 +1289,15 @@ boucle_ci_doctor() {
             retry_count="${retry_count:-0}"
           fi
         fi
-        if [ "${retry_count}" -ge "${MAX_RETRIES}" ]; then
+        # `0` DISABLES the cap (the pre-#474 behaviour: re-chain forever).
+        # A bare `retry_count -ge MAX_RETRIES` would make `0` the strictest
+        # setting instead of the opt-out, escalating on the very first
+        # re-chain. A non-numeric value falls back to the default rather
+        # than crashing the sweep.
+        case "${MAX_RETRIES}" in
+          '' | *[!0-9]*) MAX_RETRIES=3 ;;
+        esac
+        if [ "${MAX_RETRIES}" -gt 0 ] && [ "${retry_count}" -ge "${MAX_RETRIES}" ]; then
           echo "  → #$IID: post-merge already re-chained ${retry_count} times (cap ${MAX_RETRIES}) — escalating to boucle:human (deploy-failure diagnostic)."
           if ! forge_issue_note "$IID" "⚠️ Post-merge re-chain capped at ${MAX_RETRIES} attempts — deploy failure persists. Escalating to boucle:human (deploy-failure diagnostic).$(job_link)"; then
             echo "FAIL: escalation note could not be posted on issue #$IID — NOT escalating (retry instead of muting)." >&2
@@ -1299,6 +1307,7 @@ boucle_ci_doctor() {
           RECOVERED=$((RECOVERED + 1))
           continue
         fi
+        echo "  → #$IID: $(forge_mr_ref "$MR_MERGED_IID") is already merged — resuming the loop at post-merge instead of escalating (attempt $((retry_count + 1))/${MAX_RETRIES})"
         # Increment counter and update/create the marker note (one note per
         # issue, updated in place — the counter lives in the note, not in a
         # count of note wording).

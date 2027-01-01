@@ -102,10 +102,19 @@ boucle_ci_post_merge() {
       # Self mode deploy failure: post note first (note-first), then label
       local post_merge_sha post_merge_note attempt_count classification
       post_merge_sha=$(git rev-parse HEAD)
-      # Count "attempt N/M" lines in stderr to determine attempts made
-      attempt_count=$(grep -c "attempt [0-9]*/" "${deploy_stderr}" 2> /dev/null || echo 1)
-      # Extract last FAIL classification from stderr
-      classification=$(grep "FAIL:" "${deploy_stderr}" | tail -1 | sed 's/.*FAIL: //' || echo "unknown")
+      # Count "attempt N/M" lines in stderr to determine attempts made.
+      # NEVER write `grep -c … || echo 1`: grep -c PRINTS 0 and exits 1 when
+      # nothing matches, so the fallback is appended to the zero and the
+      # variable becomes the two-line string "0\n1".
+      attempt_count=$(grep -c "attempt [0-9]*/" "${deploy_stderr}" 2> /dev/null) || true
+      case "${attempt_count}" in
+        '' | 0 | *[!0-9]*) attempt_count=1 ;;
+      esac
+      # Extract the last FAIL classification from stderr. The fallback cannot
+      # ride a `||` either: sed succeeds on empty input, so the substitution
+      # would yield an empty string instead of "unknown".
+      classification=$(grep "FAIL:" "${deploy_stderr}" 2> /dev/null | tail -1 | sed 's/.*FAIL: //') || true
+      [ -n "${classification}" ] || classification="unknown"
       post_merge_note="⚠️ Deploy failed in self mode on commit ${post_merge_sha:0:12}. Attempts: ${attempt_count}, last classification: ${classification}"
       if ! forge_issue_note "$BOUCLE_ISSUE" "${post_merge_note}"; then
         echo "FAIL: deploy failed in post-merge self mode (note could not be posted)" >&2
