@@ -2759,3 +2759,28 @@ run_branch_name() {
   printf '%s' "$out" | LC_ALL=C grep -qE '^boucle/[0-9]+(-[a-z0-9]+)*$' \
     || fail "slug '$out' is not ASCII [a-z0-9-]"
 }
+
+@test "post-merge self mode exits 1 when forge_issue_note fails and does not label" {
+  local helper_script
+  helper_script=$(mktemp)
+  cat > "$helper_script" << 'HELPER'
+#!/usr/bin/env bash
+BOUCLE_ISSUE=42
+BOUCLE_DEPLOY_MODE=self
+BOUCLE_DEPLOY_CMD="echo FAILED; exit 1"
+BOUCLE_BUILD_CMD="echo BUILD_RAN"
+BOUCLE_BUILD_OUTPUT=""
+BOUCLE_DEFAULT_BRANCH=main
+BOUCLE_FORGE_HOST=github.com
+BOUCLE_PROJECT_ID=1
+forge_issue_note() { return 1; }
+source lib/boucle.sh
+source lib/boucle-ci/post-merge.sh
+boucle_ci_post_merge
+HELPER
+  chmod +x "$helper_script"
+  run "$helper_script"
+  rm -f "$helper_script"
+  assert_failure
+  assert_output --partial "FAIL: deploy failed in post-merge self mode (note could not be posted)"
+}

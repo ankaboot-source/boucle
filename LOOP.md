@@ -152,6 +152,7 @@ clock:
 | `BOUCLE_DEPLOY_RETRY_DELAYS` | `20 60` | Seconds waited before each retry, consumed left to right; the last value repeats once the list is exhausted. Every entry MUST be an integer in `0..300`, else the whole list falls back to the default with a `WARN`. Set `0 0` in tests so the suite never really sleeps. |
 | `BOUCLE_DEPLOY_RETRY_BUDGET` | `480` | Wall-clock ceiling in seconds for the retry ladder, measured from the first attempt. A retry starts only while `elapsed + wait < budget`; past it the job fails exactly like a single-shot deploy. Clamped to `3600`. |
 | `BOUCLE_DEPLOY_ATTEMPT_TIMEOUT` | `0` (off) | Seconds a single deploy attempt may run before its watchdog kills it (rc `124`, retryable like any other no-URL failure). Clamped to `3600`. Off by default: a badly set ceiling would kill a slow-but-legitimate deploy. See [Deploy retry](#deploy-retry-transient-provider-failures). |
+| `BOUCLE_POST_MERGE_MAX_RETRIES` | `3` | The doctor's post-merge re-chain cap. When the doctor would re-chain an issue at `boucle:merging` back to `post-merge` this many times (counted per issue in a marker note, updated in place), it escalates to `boucle:human` with a `deploy-failure` diagnostic instead of re-chaining forever. `0` disables the cap: the doctor re-chains indefinitely, the pre-#474 behaviour. |
 
 ```mermaid
 flowchart TD
@@ -200,6 +201,33 @@ detached watchdog sleeper was tried first and removed — killing its bash
 orphans the `sleep` it sits in, and that orphan keeps the caller's capture
 descriptors open.) Off by default: only a consumer that has observed hangs sets
 it, and it MUST stay above the nominal deploy duration.
+
+### Post-merge failure handling
+
+When a deploy fails in the `post-merge` job (the job that runs after a merge to
+perform the final deploy and chain to e2e), the loop now follows a consistent
+**note-first, then label** pattern in all failure modes:
+
+- **Self mode** (the loop performs the deploy itself via `boucle_do_deploy`):
+  on failure, the job posts a note to the issue with the failure details
+  (commit SHA, attempt count, last classification) and labels the issue
+  `boucle:human`. If the note cannot be posted, the job exits non-zero and does
+  **not** label — fail closed, the pipeline can retry.
+- **External mode** (the loop polls the consumer's CI/CD for the deploy
+  result): on timeout or suite failures, the job posts a note with the
+  diagnostic and labels `boucle:human`. If the note cannot be posted, the job
+  exits non-zero and does **not** label — fail closed, the pipeline can retry.
+- **Doctor re-chain cap**: the doctor's `merging` scan re-chains a closed issue
+  with a merged MR to `post-merge` for e2e verification. This re-chain is
+  bounded by `BOUCLE_POST_MERGE_MAX_RETRIES` (default 3, `0` disables). The
+  attempt count lives in a marker note `<!-- boucle:post-merge-retry v=1 n=<n>
+  -->` (one note per issue, updated in place). When the cap is reached, the
+  doctor escalates to `boucle:human` with a `deploy-failure` diagnostic instead
+  of re-chaining forever.
+
+All three paths share the same contract: **note first, then label**. A note that
+cannot be posted means **no label** and a non-zero exit — the job retries instead
+of muting the failure.
 
 ### Inline deploy (GitLab only)
 
@@ -1807,7 +1835,7 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_MAX_ITERATIONS` | `5` | Max worker re-runs per issue before escalation. |
 | `BOUCLE_MAX_DIFF_LINES` | `0` | Mechanical diff-size limit (#345): max changed lines (additions + deletions) allowed on a worker branch before deploy/MR/review. `0` = disabled (no git/forge call, behaviour strictly unchanged). Over the limit the reviewer is NOT invoked: a machine note is posted and the issue is routed back to triage to split the spec (branch commits preserved). A per-issue human reply `limit: <n>` or `limit: off` overrides it. See §Diff-size limit. |
 | `BOUCLE_MAX_DIFF_EXCLUDE` | lockfiles + generated | Comma-separated globs excluded from the diff-size count (matched against the relative path or basename). Empty = `package-lock.json,yarn.lock,pnpm-lock.yaml,*.min.js,*.lock`; `none`/`off` = exclude nothing. See §Diff-size limit. |
-| `BOUCLE_STALENESS_THRESHOLD` | `2400` | Seconds before a stuck issue is re-triggered (must exceed max job timeout, 30 min). |
+| `BOUCLE_STALENESS_THRESHOLD` | `2400` | Seconds before a stuck issue is re-triggered (must exceed max job timeout, 30 min). The doctor's dedup stamp (best-effort backstop, not a guard) lives in `$BOUCLE_STATE_CACHE/doctor-triggers` (default `.boucle-state`), which does **not** survive an ephemeral runner restart — no future guard must rely on it alone. |
 | `BOUCLE_SCHEDULES_ENABLED` | `false` | Opt-in: create issues from `.boucle/schedules/*.md` when their cron is due. |
 | `BOUCLE_AUTOMERGE_ENABLED` | `false` | Bot-PR auto-merge master switch: merge dependency-bot PRs (patch/minor) + security bumps at ANY version + `chore(boucle):` sync MRs, once their checks are green. Opt-in. See §Bot-PR auto-merge. |
 | `BOUCLE_AUTOMERGE_BOTS` | `dependabot[bot],renovate[bot],github-actions[bot]` | Comma-separated allow-list of PR authors eligible for auto-merge (exact, case-insensitive). |
