@@ -1243,3 +1243,4 @@
 {"timestamp":"2027-01-01T13:21:46Z","role":"e2e","outcome":"FAIL","detail":""}
 {"timestamp":"2027-01-01T13:21:48Z","role":"e2e","outcome":"FAIL","detail":""}
 {"timestamp":"2027-01-01T13:21:50Z","role":"e2e","outcome":"FAIL","detail":""}
+{"timestamp":"2027-01-01T13:37:09Z","event":"metrics_publish","iid":"42","ok":true,"reason":"published"}
