@@ -263,6 +263,14 @@ Contributions to boucle must align with this line.
   `.boucle-issue` file must NEVER consume a runner silently. The
   `dispatch` EXIT trap fails the job if no work is produced.
 
+- **No automatic rollback (ops profile)**: `ops-apply` stops at the first
+  failure but never rolls a host back on its own. A rollback runs only after
+  a human reacts 👍 on the rollback offer, and only with the command the
+  consumer declared (`ops_rollback_cmd`); a host that declares none is
+  restored from its snapshot by a human. A snapshot is only ever *taken* and
+  recorded — a restore verifies it only when the consumer runs the snapshot
+  drill (`docs/schedules-example.md`).
+
 ## 9. See also
 
 - [AGENTS.md](AGENTS.md) — Agent guide, mandatory principles. Lessons in LESSONS.yml

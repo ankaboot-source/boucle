@@ -1895,6 +1895,52 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+  # ── ops-rollback: human-approved rollback of one host (#194) ───────────────
+  # Runs only after a human reacted 👍 on a rollback offer, which the doctor
+  # polls and hands over (workflow_dispatch BOUCLE_ROLE=ops-rollback,
+  # BOUCLE_ISSUE=<escalation issue>). The hand-over is a trigger, never the
+  # authorization: this job re-verifies the reaction itself and refuses an
+  # offer that already ran. It holds the apply credential (a rollback changes
+  # a host), is agent-free, and shares the apply concurrency lane so a
+  # rollback never races a rollout.
+  ops-rollback:
+    runs-on: ${{ vars.BOUCLE_OPS_RUNS_ON }}
+    if: |
+      vars.BOUCLE_ENABLED != 'false'
+      && vars.BOUCLE_PROFILE == 'ops'
+      && github.event_name == 'workflow_dispatch'
+      && github.event.inputs.BOUCLE_ROLE == 'ops-rollback'
+      && github.event.inputs.BOUCLE_ISSUE != ''
+      && github.ref_type != 'tag'
+    timeout-minutes: 30
+    concurrency:
+      group: boucle-apply
+      cancel-in-progress: false
+    environment:
+      name: ops-apply-production
+    env:
+      BOUCLE_ISSUE: ${{ github.event.inputs.BOUCLE_ISSUE }}
+      BOUCLE_OPS_RUNS_ON: ${{ vars.BOUCLE_OPS_RUNS_ON }}
+      BOUCLE_OPS_INVENTORY: ${{ vars.BOUCLE_OPS_INVENTORY || 'ops/inventory.yml' }}
+      BOUCLE_OPS_KNOWN_HOSTS: ${{ vars.BOUCLE_OPS_KNOWN_HOSTS || 'ops/known_hosts' }}
+      BOUCLE_OPS_SSH_TIMEOUT: ${{ vars.BOUCLE_OPS_SSH_TIMEOUT || '10' }}
+      BOUCLE_OPS_APPLY_USER: ${{ vars.BOUCLE_OPS_APPLY_USER || 'boucle-ops' }}
+      BOUCLE_OPS_DIGEST_CMD: ${{ vars.BOUCLE_OPS_DIGEST_CMD || '' }}
+      BOUCLE_OPS_SSH_KEY: ${{ secrets.BOUCLE_OPS_SSH_KEY }}
+      BOUCLE_TOKEN: ${{ secrets.BOUCLE_TOKEN || github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The inventory is read at this commit: the rollback command that a
+          # reviewed MR last merged is the one that runs.
+          fetch-depth: 0
+          submodules: true
+      - name: Roll back
+        run: |
+          export BOUCLE_PROJECT_ID="${{ github.repository }}"
+          [ -d .boucle ] && export BOUCLE_HOME="$PWD/.boucle"
+          "$BOUCLE_HOME/bin/boucle-ci" ops-rollback
+
   # ── ops-apply: agent-free fleet rollout (#205) ─────────────────────────────
   # Release tag → production; push to the default branch → staging when that
   # inventory group is non-empty (an empty group is a deliberate no-op). This
@@ -1948,6 +1994,17 @@ jobs:
           export BOUCLE_PROJECT_ID="${{ github.repository }}"
           [ -d .boucle ] && export BOUCLE_HOME="$PWD/.boucle"
           "$BOUCLE_HOME/bin/boucle-ci" ops-apply
+      # The per-release rollout report (#194): per host the wave, tier,
+      # snapshot reference and outcome, plus the image digests recorded
+      # before each change.
+      - name: Upload rollout report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: boucle-ops-rollout-${{ github.run_id }}
+          path: ops-rollout.md
+          if-no-files-found: ignore
+          retention-days: 30
 
   # ── agents-image: keep docker.io/ankabootops/boucle-agents equal to
   # docker/Dockerfile.agents ────────────────────────────────────────────────

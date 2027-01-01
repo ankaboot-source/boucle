@@ -71,3 +71,20 @@ All templates ship disabled (`enabled: false`): they are examples, not
 defaults. A scheduled issue is created only when
 `BOUCLE_SCHEDULES_ENABLED=true`; that opt-in is unrelated to the ops jobs and
 NEVER gates `ops-apply`.
+
+```markdown
+---
+cron: "0 6 * * 1"
+title: "audit: snapshot drill"
+labels: "ops"
+enabled: false
+---
+
+Restore-test one snapshot without touching production. Take the snapshot
+reference of one host from the latest rollout report (marker
+`<!-- boucle:ops-rollout v=1 -->`), restore it to a scratch instance, and
+compare the result with the running service. A snapshot nobody ever restored
+is a hope, not a rollback path (see LOOP.md §The rollout's safety net). This
+is a scheduled issue, never a rollout: the agent-free `ops-apply` job remains
+the only path that applies the playbook.
+```
