@@ -761,7 +761,7 @@ vars are absent — see §Forge auth below.
 | `bin/boucle pause <iid>` | Human takes over. Sets `boucle:human`, saves previous state, posts a comment. |
 | `bin/boucle resume <iid>` | Loop resumes. If the worker branch (`boucle/<iid>-<slug>`) has commits ahead → `boucle:review` (reviewer + merger). Otherwise restores the previous label. |
 | `bin/boucle restart <iid>` | Loop takes the issue from scratch (`boucle:todo`). Does not restore previous state. |
-| `bin/boucle done <iid>` | Interactive-mode housekeeping. Closes an issue that carries **no** `boucle:*` label and is not bot-assigned (the harness owns it) once its work has landed: posts one stamped evidence note, deletes only the `boucle/<iid>` / `boucle/<iid>-*` branches, closes the issue and reads the state back, then cascades (parent close, dependent unblock). Refuses an issue the loop owns, and refuses to close without evidence of landed work (a merged MR on a `boucle/<iid>`-prefixed branch, or a commit on the default branch whose subject carries `(#<iid>)`). Idempotent on an already-closed issue. Shared primitive: dispatch calls it on the MR merge webhook for unowned issues, and the doctor's unlabelled scan calls it as a backstop (#357). |
+| `bin/boucle done <iid>` | Interactive-mode housekeeping. Closes an issue that carries **no** `boucle:*` label and is not bot-assigned (the harness owns it) once its work has landed: posts one stamped evidence note, deletes only the `boucle/<iid>` / `boucle/<iid>-*` branches, closes the issue and reads the state back, then cascades (parent close, dependent unblock). Refuses an issue the loop owns, and refuses to close without evidence of landed work (a merged MR on a `boucle/<iid>`-prefixed branch, or a commit on the default branch whose subject carries `(#<iid>)`). On an already-closed issue it reads the evidence note to tell two states apart (#467): the note exists — an earlier `done` did the housekeeping, no-op; no note — the forge closed the issue itself at merge, so the note is posted and the branches are deleted, and only the close is skipped. Shared primitive: dispatch calls it on the MR merge webhook for unowned issues, and the doctor's unlabelled scan calls it as a backstop (#357). |
 | `bin/boucle front-impact [branch]` | The deterministic front-impact verdict for the current branch (#386, LOOP.md §Front-impact gate): the rule the worker applies before publishing a preview, so a harness never decides by itself whether a change touches the front. Exit `1`: no front impact — prints the `Preview: none` line to paste in the MR description. Exit `0`: prints why the MR must carry a preview URL or an embedded screenshot. Reads `BOUCLE_PROFILE`, `BOUCLE_FRONT_PATHS` and `BOUCLE_NONFRONT_PATHS` from the environment, then the project's CI variables, then the root `.gitlab-ci.yml`. |
 
 ### Posting comments
@@ -882,7 +882,11 @@ boucle restart <iid>  # if starting from scratch
    backstops a missed webhook; the harness still runs `done` when it can
    observe the merge. `done` refuses to close without evidence that the
    work landed, so a failing run means the work is not merged — fix that,
-   do not bypass it.
+   do not bypass it. **Run it even when the forge already closed the
+   issue** (a closing keyword in the MR description closes it at merge):
+   `done` tells that state apart from its own earlier run by the evidence
+   note, posts the note and deletes the branches, and skips only the close
+   (#467).
 
 ---
 

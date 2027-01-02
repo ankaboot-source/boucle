@@ -226,7 +226,10 @@ boucle workflow adapted for interactive execution:
    no loop chain) and the doctor's unlabelled scan closes any interactive
    issue whose merge webhook was missed. The harness still runs `done`
    when it can observe the merge, and MUST NOT leave a known-landed issue
-   open. Stale branches and open issues whose work already shipped ARE
+   open. It runs `done` **even when the issue already reads closed** — a
+   closing keyword in the MR description makes the forge close it at
+   merge, and `done` is still the path that posts the evidence note and
+   deletes the branches; it skips only the close (#467). Stale branches and open issues whose work already shipped ARE
    debt the doctor cannot see — the forge issue list stays truthful, or
    the loop re-triages finished work forever.
 

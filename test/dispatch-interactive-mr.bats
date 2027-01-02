@@ -229,6 +229,22 @@ mr_payload() {
   refute_output --partial "chain"
 }
 
+@test "MR merge on an interactive issue the forge already closed still runs the housekeeping (#467)" {
+  # A closing keyword in the MR description makes the forge close the issue
+  # ~1s after the merge, before this webhook lands. The merge action is
+  # exempt from the closed-issue guard, and the housekeeping MUST still be
+  # called: it is the only path that posts the evidence note and deletes the
+  # branches (the note itself is asserted once in test/boucle-done.bats).
+  export ISSUE_STATE="closed"
+  mr_payload merge
+  cd "$TMP" || return 1
+  run bash "$TMP/harness.sh"
+  assert_success
+  run cat "$LOG"
+  assert_output --partial "interactive_done 481 565"
+  refute_output --partial "chain"
+}
+
 @test "MR merge on a loop-owned issue still chains catchup" {
   export ISSUE_LABELS="boucle:approval"
   mr_payload merge
