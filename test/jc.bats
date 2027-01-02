@@ -2402,7 +2402,9 @@ YAML
   run bash -c "ISSUE=42; BOUCLE_ITERATION=2; BOUCLE_WORKSPACE='$W'; BOUCLE_HOME='$H'; source '$TMPF'; build_prompt worker"
   assert_success
   [[ "$output" == *"Code prevents it"*"A command detects it"*"Neither: add a prompt lesson"* ]]
-  [[ "$output" == *"cap is reached"* ]]
+  # The cap is a ratchet: make room for what you add, never prune to the cap.
+  [[ "$output" == *"rejects your entry on the cap"* ]]
+  [[ "$output" == *"free exactly as many entries as you add"* ]]
   rm -rf "$TMPF" "$W" "$H"
 }
 
