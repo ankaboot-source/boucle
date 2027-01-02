@@ -62,8 +62,12 @@ boucle_ci_post_merge() {
 
     if [ "$all_done" != "true" ]; then
       echo "FAIL: external deploy wait timed out after ${wait_sec}s — check suites on ${head_sha:0:12} did not conclude" >&2
-      forge_issue_note "$BOUCLE_ISSUE" \
-        "⚠️ External deploy wait timed out after ${wait_sec}s. The consumer's own CI/CD did not complete for commit ${head_sha:0:12}. Check the repo's CI/CD status manually.\n\nBOUCLE_LIVE_URL=$live_url"
+      local note_body="⚠️ External deploy wait timed out after ${wait_sec}s. The consumer's own CI/CD did not complete for commit ${head_sha:0:12}. Check the repo's CI/CD status manually.\n\nBOUCLE_LIVE_URL=$live_url"
+      if ! forge_issue_note "$BOUCLE_ISSUE" "${note_body}"; then
+        echo "FAIL: external deploy wait timed out (note could not be posted)" >&2
+        exit 1
+      fi
+      set_boucle_label "$BOUCLE_ISSUE" "boucle:human" "boucle::status::human"
       exit 1
     fi
 
@@ -72,8 +76,12 @@ boucle_ci_post_merge() {
     failed_count=$(echo "$check_data" | jq -r '[.[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out" or .conclusion == "action_required")] | length' 2> /dev/null || echo 0)
     if [ "$failed_count" -gt 0 ]; then
       echo "FAIL: $failed_count check suite(s) failed for commit ${head_sha:0:12}" >&2
-      forge_issue_note "$BOUCLE_ISSUE" \
-        "⚠️ External deploy CI failed: $failed_count check suite(s) concluded with failure for commit ${head_sha:0:12}. The consumer's own CI/CD reported errors.\n\nBOUCLE_LIVE_URL=$live_url"
+      local note_body="⚠️ External deploy CI failed: $failed_count check suite(s) concluded with failure for commit ${head_sha:0:12}. The consumer's own CI/CD reported errors.\n\nBOUCLE_LIVE_URL=$live_url"
+      if ! forge_issue_note "$BOUCLE_ISSUE" "${note_body}"; then
+        echo "FAIL: external deploy CI failed (note could not be posted)" >&2
+        exit 1
+      fi
+      set_boucle_label "$BOUCLE_ISSUE" "boucle:human" "boucle::status::human"
       exit 1
     fi
 
@@ -88,11 +96,42 @@ boucle_ci_post_merge() {
     # worker commits carried; that convention is gone and the job rules are
     # what makes the poll dead code — see lesson #110.)
     echo "Self deploy mode — building and deploying..."
-    local deploy_url
-    deploy_url=$(boucle_do_deploy) || {
+    local deploy_url deploy_stderr
+    deploy_stderr=$(mktemp)
+    deploy_url=$(boucle_do_deploy 2> "${deploy_stderr}") || {
+      # Self mode deploy failure: post note first (note-first), then label
+      local post_merge_sha post_merge_note attempt_count classification
+      post_merge_sha=$(git rev-parse HEAD)
+      # Count "attempt N/M" lines in stderr to determine attempts made.
+      # NEVER write `grep -c … || echo 1`: grep -c PRINTS 0 and exits 1 when
+      # nothing matches, so the fallback is appended to the zero and the
+      # variable becomes the two-line string "0\n1".
+      attempt_count=$(grep -c "attempt [0-9]*/" "${deploy_stderr}" 2> /dev/null) || true
+      case "${attempt_count}" in
+        '' | 0 | *[!0-9]*) attempt_count=1 ;;
+      esac
+      # Extract the last FAIL classification from stderr. The fallback cannot
+      # ride a `||` either: sed succeeds on empty input, so the substitution
+      # would yield an empty string instead of "unknown".
+      classification=$(grep "FAIL:" "${deploy_stderr}" 2> /dev/null | tail -1 | sed 's/.*FAIL: //') || true
+      [ -n "${classification}" ] || classification="unknown"
+      post_merge_note="⚠️ Deploy failed in self mode on commit ${post_merge_sha:0:12}. Attempts: ${attempt_count}, last classification: ${classification}"
+      if ! forge_issue_note "$BOUCLE_ISSUE" "${post_merge_note}"; then
+        echo "FAIL: deploy failed in post-merge self mode (note could not be posted)" >&2
+        rm -f "${deploy_stderr}"
+        exit 1
+      fi
+      if ! set_boucle_label "$BOUCLE_ISSUE" "boucle:human" "boucle::status::human"; then
+        echo "FAIL: deploy failed in post-merge self mode (could not label boucle:human)" >&2
+        rm -f "${deploy_stderr}"
+        exit 1
+      fi
+      rm -f "${deploy_stderr}"
       echo "FAIL: deploy failed in post-merge self mode" >&2
       exit 1
     }
+    cat "${deploy_stderr}" >&2
+    rm -f "${deploy_stderr}"
 
     # Resolve live URL: use the deploy URL if boucle_do_deploy returned one,
     # otherwise fall through to boucle_resolve_live_url (handles $CI_PAGES_URL

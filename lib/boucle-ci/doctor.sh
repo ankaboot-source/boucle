@@ -582,9 +582,14 @@ boucle_ci_doctor() {
   # pipeline is still in `created`/`waiting_for_resource` but the
   # variables API hasn't caught up, or the pipeline was triggered but
   # hasn't yet registered.
+  #
+  # IMPORTANT: this stamp lives in the runner filesystem (via
+  # BOUCEL_STATE_CACHE, default .boucle-state) which does NOT survive an
+  # ephemeral runner restart. It is best-effort only: no future guard
+  # must rely on it alone.
   doctor_should_skip_dedup() {
     local iid="$1" now_epoch last_epoch delta
-    local cache_dir="${BOUCLE_STATE_CACHE:-.boucle-state}/doctor-triggers"
+    local cache_dir="${BOUCLE_STATE_CACHE:-${HOME}/.boucle-state-cache}/doctor-triggers"
     local stamp_file="$cache_dir/$iid"
     now_epoch=$(date +%s)
     if [ -f "$stamp_file" ]; then
@@ -600,7 +605,7 @@ boucle_ci_doctor() {
   }
   doctor_mark_triggered() {
     local iid="$1"
-    local cache_dir="${BOUCLE_STATE_CACHE:-.boucle-state}/doctor-triggers"
+    local cache_dir="${BOUCLE_STATE_CACHE:-${HOME}/.boucle-state-cache}/doctor-triggers"
     mkdir -p "$cache_dir" 2> /dev/null || true
     date +%s > "$cache_dir/$iid" 2> /dev/null || true
   }
@@ -1274,13 +1279,53 @@ boucle_ci_doctor() {
       # boucle:human. Check for a MERGED one before concluding anything.
       MR_MERGED_IID=$(forge_mr_lookup_by_branch "boucle/$IID" merged 2> /dev/null || echo "")
       if [ -n "$MR_MERGED_IID" ]; then
-        echo "  → #$IID: $(forge_mr_ref "$MR_MERGED_IID") is already merged — resuming the loop at post-merge instead of escalating"
-        forge_issue_note "$IID" "✅ $(forge_mr_ref "$MR_MERGED_IID") was already merged — the loop is resuming at post-merge (deploy + e2e).$(job_link)" || true
+        # ── Post-merge re-chain attempt counter (cap BOUCLE_POST_MERGE_MAX_RETRIES) ──────────
+        MAX_RETRIES="${BOUCLE_POST_MERGE_MAX_RETRIES:-3}"
+        local retry_count=0 retry_note_id=""
+        if command -v forge_issue_notes > /dev/null 2>&1; then
+          retry_note_id="$(forge_issue_notes "${IID}" 2> /dev/null | jq -r '[.[] | select((.body // "") | contains("<!-- boucle:post-merge-retry v=1 n="))] | first | .id // empty' 2> /dev/null || true)"
+          if [ -n "${retry_note_id}" ] && [ "${retry_note_id}" != "null" ]; then
+            retry_count="$(forge_issue_note_get "${IID}" "${retry_note_id}" 2> /dev/null | jq -r '.body // ""' | grep -oE 'n=[0-9]+' | tail -1 | cut -d= -f2 || echo 0)"
+            retry_count="${retry_count:-0}"
+          fi
+        fi
+        # `0` DISABLES the cap (the pre-#474 behaviour: re-chain forever).
+        # A bare `retry_count -ge MAX_RETRIES` would make `0` the strictest
+        # setting instead of the opt-out, escalating on the very first
+        # re-chain. A non-numeric value falls back to the default rather
+        # than crashing the sweep.
+        case "${MAX_RETRIES}" in
+          '' | *[!0-9]*) MAX_RETRIES=3 ;;
+        esac
+        if [ "${MAX_RETRIES}" -gt 0 ] && [ "${retry_count}" -ge "${MAX_RETRIES}" ]; then
+          echo "  → #$IID: post-merge already re-chained ${retry_count} times (cap ${MAX_RETRIES}) — escalating to boucle:human (deploy-failure diagnostic)."
+          if ! forge_issue_note "$IID" "⚠️ Post-merge re-chain capped at ${MAX_RETRIES} attempts — deploy failure persists. Escalating to boucle:human (deploy-failure diagnostic).$(job_link)"; then
+            echo "FAIL: escalation note could not be posted on issue #$IID — NOT escalating (retry instead of muting)." >&2
+            exit 1
+          fi
+          set_boucle_label "$IID" "boucle:human" "boucle::status::human"
+          RECOVERED=$((RECOVERED + 1))
+          continue
+        fi
+        echo "  → #$IID: $(forge_mr_ref "$MR_MERGED_IID") is already merged — resuming the loop at post-merge instead of escalating (attempt $((retry_count + 1))/${MAX_RETRIES})"
+        # Increment counter and update/create the marker note (one note per
+        # issue, updated in place — the counter lives in the note, not in a
+        # count of note wording).
+        local next_count
+        next_count=$((retry_count + 1))
+        local marker_body
+        marker_body="⚠️ Post-merge re-chain attempt #${next_count}: $(forge_mr_ref "$MR_MERGED_IID") was already merged — the loop is resuming at post-merge (deploy + e2e). Attempt ${next_count}/${MAX_RETRIES}. <!-- boucle:post-merge-retry v=1 n=${next_count} -->"
+        if [ -n "${retry_note_id}" ]; then
+          forge_issue_note_update "$IID" "${retry_note_id}" "${marker_body}" 2> /dev/null || true
+        else
+          forge_issue_note "$IID" "${marker_body}" 2> /dev/null || true
+        fi
         chain_to_role "$IID" "post-merge"
         doctor_mark_triggered "$IID"
         RECOVERED=$((RECOVERED + 1))
         continue
       fi
+
       echo "  → #$IID: no open or merged MR found — escalating to boucle:human (merger cannot run)"
       if ! forge_issue_note "$IID" "⚠️ Merger stuck at boucle:merging but no open or merged $(forge_mr_term) found for branch boucle/$IID. Human intervention needed.$(job_link)"; then
         echo "FAIL: escalation note could not be posted on issue #$IID — NOT escalating to boucle:human (retry instead of muting)." >&2

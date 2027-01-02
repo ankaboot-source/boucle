@@ -370,6 +370,68 @@ ops_plan_post_note() {
   return 0
 }
 
+# ops_plan_escalate <reason> — create the ONE dedicated plan-refusal issue,
+# following ops_apply_escalate's shape exactly (create, note, THEN label).
+# The body names the issues the refused plan would have covered, so the
+# human sees what would have been notified if the plan had run.
+ops_plan_escalate() {
+  local reason="${1:?usage: ops_plan_escalate <reason>}"
+  local title body iid
+  local issues covered
+  issues="$(ops_plan_issues_since "$(ops_plan_last_release_tag)" 2> /dev/null | tr '\n' ' ')"
+  covered="$(printf '%s' "${issues}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+  title="ops: plan refused — ${reason}"
+  # A heredoc, NEVER a "\n" inside a double-quoted string: forge_issue_create
+  # passes the body through `jq --arg`, which keeps a literal backslash-n —
+  # the issue would render "line1.\n\nline2." as one line of prose.
+  body="$(
+    cat << EOF
+<!-- boucle:ops-plan-refused v=1 -->
+## ops-plan refused
+
+The ops-plan refused: **${reason}**.
+
+Issues the refused plan would have covered: ${covered:-none resolved yet}.
+
+The next release tag will be refused until a plan exists for the commit it
+points at (\`ops_plan_gate\`). Fix the cause above, then let the next push to
+the default branch re-plan.
+EOF
+  )"
+  # ONE dedicated issue, not one per sweep: ops-plan runs on EVERY push to the
+  # default branch, so a deterministic refusal (an unpinned known_hosts, a
+  # missing playbook) would otherwise open an issue per push. Find the open
+  # refusal issue by its marker first; when one exists, add a note to it and
+  # stop — the issue is already at boucle:human.
+  iid=""
+  if declare -F forge_issue_list_by_label > /dev/null 2>&1; then
+    iid="$(forge_issue_list_by_label "boucle:human" opened 2> /dev/null \
+      | jq -r '[.[] | select(((.description // .body // "")) | contains("<!-- boucle:ops-plan-refused v=1 -->"))]
+               | sort_by(.iid // .number) | .[0] | .iid // .number // empty' 2> /dev/null || echo "")"
+    iid="$(printf '%s' "${iid}" | tr -d '[:space:]')"
+  fi
+  if [ -n "${iid}" ] && [ "${iid}" != "null" ]; then
+    forge_issue_note "${iid}" "⚠️ ops-plan refused again: ${reason}. The next release tag is still refused until a plan exists for the commit it points at." \
+      || echo "[boucle] ops-plan: WARN — could not add the refusal note on the existing #${iid}." >&2
+    echo "[boucle] ops-plan: refusal recorded on the existing plan-refusal issue #${iid} (boucle:human)"
+    return 0
+  fi
+  iid="$(forge_issue_create "${title}" "${body}" "" 2> /dev/null || true)"
+  iid="$(printf '%s' "${iid}" | tr -d '[:space:]')"
+  if [ -z "${iid}" ] || [ "${iid}" = "null" ]; then
+    echo "[boucle] ops-plan: could not create the plan-refusal issue — NOT labelling boucle:human (fail closed; retry instead of muting)." >&2
+    return 1
+  fi
+  if ! forge_issue_note "${iid}" "⚠️ ops-plan refused: ${reason}. The next release tag will be refused until a plan exists for the commit it points at."; then
+    echo "[boucle] ops-plan: plan-refusal note could not be posted on #${iid} — NOT labelling boucle:human (fail closed; retry instead of muting)." >&2
+    return 1
+  fi
+  if ! set_boucle_label "${iid}" "boucle:human" "boucle::status::human"; then
+    echo "[boucle] ops-plan: could not label #${iid} boucle:human — the plan is still refused; retry." >&2
+    return 1
+  fi
+  echo "[boucle] ops-plan: escalated as #${iid} (boucle:human)"
+}
 # ops_plan_publish_board <json> — store the one-line board summary. The board
 # NEVER computes it: it prints the stored value, like the cost line.
 ops_plan_publish_board() {
@@ -476,12 +538,14 @@ boucle_ci_ops_plan() {
 
   if [ -z "${BOUCLE_OPS_RUNS_ON:-}" ]; then
     echo "[boucle] ops-plan: BOUCLE_OPS_RUNS_ON is empty — the job has no credential-holding runner; refusing." >&2
+    ops_plan_escalate "BOUCLE_OPS_RUNS_ON not set" >&2 || true
     return 1
   fi
   # A plan may only dry-run code a human approved. On a tag the planning is
   # the release gate's job (ops-apply calls ops_plan_gate), never this stage.
   if ops_apply_is_tag; then
     echo "[boucle] ops-plan: a tag pipeline never plans on its own — ops-apply's release gate does. Refusing." >&2
+    ops_plan_escalate "ops-plan refused: tag pipeline not allowed" >&2 || true
     return 1
   fi
 
@@ -491,31 +555,38 @@ boucle_ci_ops_plan() {
 
   if [ -z "${sha}" ]; then
     echo "[boucle] ops-plan: could not resolve the planned commit — refusing." >&2
+    ops_plan_escalate "could not resolve planned commit" >&2 || true
     return 1
   fi
   if [ ! -f "${inventory}" ]; then
     echo "[boucle] ops-plan: inventory not found: ${inventory} — refusing." >&2
+    ops_plan_escalate "inventory not found" >&2 || true
     return 1
   fi
   if [ ! -f "${playbook}" ]; then
     echo "[boucle] ops-plan: playbook not found: ${playbook} — refusing." >&2
+    ops_plan_escalate "playbook not found" >&2 || true
     return 1
   fi
   if ! command -v ansible-playbook > /dev/null 2>&1; then
     echo "[boucle] ops-plan: ansible-playbook is not installed on this runner — refusing." >&2
+    ops_plan_escalate "ansible-playbook not installed" >&2 || true
     return 1
   fi
   if [ ! -f "$(ops_known_hosts_path)" ]; then
     echo "[boucle] ops-plan: pinned known_hosts not found: $(ops_known_hosts_path) — refusing (never trust an unpinned host)." >&2
+    ops_plan_escalate "pinned known_hosts not found" >&2 || true
     return 1
   fi
   if ! ops_key_load; then
+    ops_plan_escalate "key load failure" >&2 || true
     return 1
   fi
   outdir="${OPS_KEY_DIR}"
 
   echo "[boucle] ops-plan: target=${target} sha=${sha} inventory=${inventory} (check mode — nothing is changed)"
   if ! ops_plan_generate "${target}" "${sha}" "${outdir}"; then
+    ops_plan_escalate "ops-plan generation failed" >&2 || true
     return 1
   fi
   # The artifacts are collected from the workspace, not from the key dir.
