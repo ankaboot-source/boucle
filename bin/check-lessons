@@ -25,10 +25,21 @@ Validates:
      .gitlab-ci.yml, .github/workflows/boucle.yml or lib/boucle-ci/check.sh)
   8. Reverse link: the enforced_by file must cite "lesson #N"
   9. Cap: at most 121 injectable lessons (title + ❌ + ✅; enforced, pruned
-     and merged entries do not count)
+     and merged entries do not count). Above the cap the verdict is a
+     RATCHET, not a wall: a change that increases an over-cap file fails,
+     a change that holds or lowers it passes with the debt stated. A cap
+     judged on the standing state alone blocks every change a repository
+     makes once it carries debt — every other deterministic gate here
+     (page-check, diff-size, check-boucle-sync) judges a delta for that
+     reason.
 
 Usage: bin/check-lessons [LESSONS.yml]
-       bin/check-lessons --strict   (treat warnings as errors)
+       bin/check-lessons --strict   (treat warnings as errors, debt included)
+       bin/check-lessons --cap N    (default: BOUCLE_MAX_INJECTABLE_LESSONS, else 121)
+       bin/check-lessons --base REV|FILE
+           (the version this change is measured against; without it the base
+            is resolved from the MR target branch, else the trunk, and when
+            nothing resolves the absolute cap applies with a stated reason)
        bin/check-lessons LESSONS.yml --against .boucle/LESSONS.yml
            (a consumer's own lessons, checked for restatements of the
             engine's; skips the AGENTS.md check, which guards the engine
@@ -36,6 +47,7 @@ Usage: bin/check-lessons [LESSONS.yml]
 """
 import os
 import re
+import subprocess
 import sys
 import yaml
 from collections import defaultdict
@@ -45,9 +57,19 @@ from collections import defaultdict
 SIMILARITY_THRESHOLD = 0.6  # Jaccard overlap above this → potential duplicate
 MIN_TOKENS = 3  # ignore lessons with fewer than 3 tokens (too short to compare)
 
-# Injectable (title + ❌ + ✅) lessons are paid for in every prompt; a lesson
-# enforced by a deterministic check is not injected and does not count.
-MAX_INJECTABLE_LESSONS = 121
+# Injectable lessons are the ones a prompt can carry; a lesson enforced by a
+# deterministic check is not injected and does not count. The value is a
+# CURATION budget, not a context budget: select_lessons caps what any single
+# prompt carries (5 entries / 80 lines engine, 5 / 40 repo-own) whatever the
+# file holds. Above the cap the verdict is a ratchet (see check_cap).
+DEFAULT_MAX_INJECTABLE_LESSONS = 121
+MAX_INJECTABLE_CAP_ENV = 'BOUCLE_MAX_INJECTABLE_LESSONS'
+
+# The ways out when a file is at or over the cap, named in every cap verdict:
+# the gate must never read as an order to delete lessons.
+ROOM = ('enforce a lesson with a check (enforced_by), merge two lessons that '
+        'state the same rule (merged_into), or prune a lesson that no longer '
+        'applies (pruned)')
 
 # Check files whose text, in engine mode, can wire an enforced_by path into
 # make check / the CI check job. A path under test/*.bats is wired by CI.
@@ -104,22 +126,26 @@ class _DuplicateKeyLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep=deep)
 
 
-def load_lessons(path):
+def parse_lessons(text, name):
     # PyYAML collapses a repeated key silently — the LAST definition wins. A
     # lesson numbered like an earlier one therefore does not fail to parse:
     # it replaces it, the first vanishes from every prompt, and this gate
     # used to report the file as valid. Record every repeated key instead.
-    with open(path) as f:
-        loader = _DuplicateKeyLoader(f)
-        try:
-            data = loader.get_single_data()
-        finally:
-            loader.dispose()
-        duplicates = loader.duplicate_keys
+    loader = _DuplicateKeyLoader(text)
+    try:
+        data = loader.get_single_data()
+    finally:
+        loader.dispose()
+    duplicates = loader.duplicate_keys
     if not isinstance(data, dict):
-        print(f'ERROR: {path} is not a YAML mapping (expected numbered lessons)')
+        print(f'ERROR: {name} is not a YAML mapping (expected numbered lessons)')
         sys.exit(1)
     return data, duplicates
+
+
+def load_lessons(path):
+    with open(path) as f:
+        return parse_lessons(f.read(), path)
 
 
 def duplicate_key_errors(path, duplicates):
@@ -217,16 +243,146 @@ def is_injectable(entry):
             and not entry.get('merged_into') and 'enforced_by' not in entry)
 
 
-def check_cap(lessons):
-    n = sum(1 for entry in lessons.values() if is_injectable(entry))
-    if n > MAX_INJECTABLE_LESSONS:
+def count_injectable(lessons):
+    return sum(1 for entry in lessons.values() if is_injectable(entry))
+
+
+def resolve_cap(flag):
+    """The injectable cap: --cap, else the environment, else the default."""
+    if flag is not None:
+        value, source = flag, '--cap'
+    else:
+        raw = os.environ.get(MAX_INJECTABLE_CAP_ENV, '').strip()
+        if not raw:
+            return DEFAULT_MAX_INJECTABLE_LESSONS
+        source = f'${MAX_INJECTABLE_CAP_ENV}'
+        try:
+            value = int(raw)
+        except ValueError:
+            print(f'ERROR: {source} is not an integer: {raw}', file=sys.stderr)
+            sys.exit(2)
+    if value < 0:
+        print(f'ERROR: {source} must be a non-negative integer: {value}',
+              file=sys.stderr)
+        sys.exit(2)
+    return value
+
+
+def _git(args, cwd=None):
+    """Read-only git command; None when git is absent or the command fails."""
+    try:
+        proc = subprocess.run(['git'] + args, cwd=cwd, check=False,
+                              capture_output=True, text=True)
+    except OSError:
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _repo_relative(path):
+    """(toplevel, path relative to it), or (None, None) when outside a repo."""
+    start = os.path.dirname(os.path.abspath(path)) or '.'
+    if not os.path.isdir(start):
+        return None, None
+    top = _git(['rev-parse', '--show-toplevel'], cwd=start)
+    if not top:
+        return None, None
+    top = top.strip()
+    rel = os.path.relpath(os.path.abspath(path), top)
+    if rel.startswith('..'):
+        return None, None
+    return top, rel
+
+
+def resolve_explicit_base(spec, path):
+    """(text, description) for --base: a readable file, else a git revision.
+
+    An explicit base that resolves to neither is a usage error — a value the
+    caller meant is never downgraded to "no base" behind its back.
+    """
+    if os.path.isfile(spec):
+        with open(spec) as f:
+            return f.read(), spec
+    top, rel = _repo_relative(path)
+    if top:
+        text = _git(['show', f'{spec}:{rel}'], cwd=top)
+        if text is not None:
+            return text, f'{spec}:{rel}'
+    print(f'ERROR: --base is neither a readable file nor a git revision '
+          f'holding {path}: {spec}', file=sys.stderr)
+    sys.exit(2)
+
+
+def resolve_auto_base(path):
+    """(text, description) for the best base this context offers.
+
+    (None, reason) when none does — a bare checkout, a temp copy outside any
+    repository, or a shallow clone with no merge base. Same resolution order
+    as bin/check-commit-msg: the MR target branch, then the trunk.
+    """
+    top, rel = _repo_relative(path)
+    if not top:
+        return None, f'{path} is not inside a git repository'
+    target = (os.environ.get('CI_MERGE_REQUEST_TARGET_BRANCH_NAME')
+              or os.environ.get('GITHUB_BASE_REF') or '')
+    trunk = os.environ.get('CI_DEFAULT_BRANCH') or 'main'
+    tried = []
+    for ref in (f'origin/{target}' if target else '', target,
+                f'origin/{trunk}', trunk):
+        if not ref:
+            continue
+        tried.append(ref)
+        merge_base = _git(['merge-base', ref, 'HEAD'], cwd=top)
+        if not merge_base:
+            continue
+        merge_base = merge_base.strip()
+        # The file may not exist at the base (a first LESSONS.yml): that is a
+        # base of zero injectable lessons, not an unresolved base.
+        text = _git(['show', f'{merge_base}:{rel}'], cwd=top)
+        return (text if text is not None else ''), f'{ref} at {merge_base[:12]}'
+    return None, (f'no base revision of {rel} could be resolved '
+                  f'(tried {", ".join(tried)})')
+
+
+def base_injectable_count(text, name):
+    """Injectable count of a base version; an absent or empty base is zero."""
+    if text is None or not text.strip():
+        return 0
+    data, _ = parse_lessons(text, name)
+    return count_injectable(data)
+
+
+def check_cap(lessons, cap, base_count, base_desc):
+    """(errors, warnings) — the cap is a ratchet above itself, not a wall.
+
+    At or below the cap nothing is reported. Above it the verdict follows the
+    DELTA: a change that increases an over-cap file fails and is told how many
+    entries it must free (the excess over the base, never the excess over the
+    cap), while a change that holds or lowers the count passes with the debt
+    stated. Judging the standing state alone turns a repository's accumulated
+    debt into a permanent failure on every unrelated change, and makes the
+    only instruction the gate prints ("make room") unactionable.
+    """
+    n = count_injectable(lessons)
+    if n <= cap:
+        return [], []
+    if base_count is None:
         return [
-            f'{n} injectable lessons, cap is {MAX_INJECTABLE_LESSONS}. '
-            f'Make room before adding one: enforce a lesson with a check '
-            f'(enforced_by), merge two lessons that state the same rule '
-            f'(merged_into), or prune a lesson that no longer applies (pruned)'
-        ]
-    return []
+            f'{n} injectable lessons, cap is {cap} (no base to compare with: '
+            f'{base_desc}). Make room before adding one: {ROOM}'
+        ], []
+    if n > base_count:
+        excess = n - base_count
+        entries = 'entry' if excess == 1 else 'entries'
+        return [
+            f'{n} injectable lessons, cap is {cap}, base has {base_count} '
+            f'({base_desc}): this change adds {excess} to a file already over '
+            f'the cap. Free {excess} injectable {entries} to land it — {ROOM}'
+        ], []
+    return [], [
+        f'debt: {n} injectable lessons, {n - cap} over the cap of {cap} '
+        f'(base {base_count}, {base_desc}). This change does not increase it. '
+        f'Reduce the debt in a change of its own: {ROOM}'
+    ]
 
 
 def check_enforced_links(lessons, root, engine_mode):
@@ -487,7 +643,16 @@ def main():
     parser.add_argument('--against', metavar='FILE', default=None,
                         help='also flag lessons that restate one in FILE '
                              '(a consumer file checked against the engine\'s)')
+    parser.add_argument('--cap', metavar='N', type=int, default=None,
+                        help=f'injectable cap (default: ${MAX_INJECTABLE_CAP_ENV}, '
+                             f'else {DEFAULT_MAX_INJECTABLE_LESSONS})')
+    parser.add_argument('--base', metavar='REV|FILE', default=None,
+                        help='the version this change is measured against; '
+                             'resolved from the MR target branch, else the '
+                             'trunk, when omitted')
     args = parser.parse_args()
+
+    cap = resolve_cap(args.cap)
 
     lessons, duplicate_keys = load_lessons(args.path)
 
@@ -511,7 +676,20 @@ def main():
     errors = check_enforced_links(lessons, os.getcwd(), args.against is None)
     all_errors.extend(errors)
 
-    errors = check_cap(lessons)
+    # The base is only needed above the cap: resolving it costs git calls, and
+    # a run at or below the cap has nothing to compare. An explicit --base is
+    # still resolved eagerly, so a value that means nothing fails as a usage
+    # error instead of being silently ignored.
+    base_count, base_desc = None, ''
+    if args.base is not None:
+        base_text, base_desc = resolve_explicit_base(args.base, args.path)
+        base_count = base_injectable_count(base_text, base_desc)
+    elif count_injectable(lessons) > cap:
+        base_text, base_desc = resolve_auto_base(args.path)
+        if base_text is not None:
+            base_count = base_injectable_count(base_text, base_desc)
+
+    errors, cap_warnings = check_cap(lessons, cap, base_count, base_desc)
     all_errors.extend(errors)
 
     # The AGENTS.md check is about the ENGINE's lessons section; a consumer
@@ -546,10 +724,20 @@ def main():
     merged = sum(1 for v in lessons.values()
                  if isinstance(v, dict) and v.get('merged_into'))
 
+    # Debt over the cap is a warning on an ordinary change and an error under
+    # --strict, so a curation lane can fail on exactly what every other change
+    # is allowed to carry.
+    if args.strict:
+        all_errors.extend(cap_warnings)
+        cap_warnings = []
+
     if all_errors:
         print(f'FAIL: {len(all_errors)} error(s)', file=sys.stderr)
         for e in all_errors:
             print(f'  ERROR: {e}', file=sys.stderr)
+
+    for w in cap_warnings:
+        print(f'  WARN: {w}')
 
     if all_warnings:
         label = 'ERROR' if args.strict else 'WARN'
