@@ -123,6 +123,8 @@ reset_env() {
   export BOUCLE_OPS_INVENTORY="$TMP/ws/ops/inventory.yml"
   export BOUCLE_OPS_KNOWN_HOSTS="$TMP/ws/ops/known_hosts"
   export BOUCLE_OPS_PLAYBOOK="$TMP/ws/ops/site.yml"
+  # The rollout report artifact (#194) is written outside the checkout in tests.
+  export BOUCLE_OPS_REPORT_PATH="$TMP/ops-rollout.md"
   export BOUCLE_OPS_SSH_KEY="test-key"
   export BOUCLE_OPS_SSH_TIMEOUT="5"
   export BOUCLE_OPS_APPLY_USER="boucle-ops"
@@ -203,6 +205,8 @@ set -euo pipefail
 source "$BOUCLE_HOME/lib/boucle-ci/ops-common.sh"
 # shellcheck source=/dev/null
 source "$BOUCLE_HOME/lib/boucle-ci/ops-plan.sh"
+# shellcheck source=/dev/null
+source "$BOUCLE_HOME/lib/boucle-ci/ops-safety.sh"
 # shellcheck source=/dev/null
 source "$BOUCLE_HOME/lib/boucle-ci/ops-apply.sh"
 
@@ -758,7 +762,7 @@ ops_env = sorted(
     name for name, job in doc["jobs"].items()
     if "ops-" in str(job.get("environment") or "")
 )
-assert ops_env == ["ops-apply", "ops-observe", "ops-plan"], "jobs with an ops environment: %s" % ", ".join(ops_env)
+assert ops_env == ["ops-apply", "ops-observe", "ops-plan", "ops-rollback"], "jobs with an ops environment: %s" % ", ".join(ops_env)
 print("ok")
 PY
   assert_success
@@ -885,14 +889,14 @@ for name, job in ci.items():
     if not isinstance(job, dict) or name in {"stages", "variables", "default", "workflow", "include"}:
         continue
     env = job.get("environment")
-    if env is not None and "ops-" in str(env) and name not in {"ops-apply", "ops-observe", "ops-plan"}:
+    if env is not None and "ops-" in str(env) and name not in {"ops-apply", "ops-observe", "ops-plan", "ops-rollback"}:
         bad.append(name)
 assert not bad, "agent jobs declaring an ops environment: %s" % ", ".join(sorted(bad))
 ops_env = sorted(
     name for name, job in ci.items()
     if isinstance(job, dict) and "ops-" in str(job.get("environment") or "")
 )
-assert ops_env == ["ops-apply", "ops-observe", "ops-plan"], "jobs with an ops environment: %s" % ", ".join(ops_env)
+assert ops_env == ["ops-apply", "ops-observe", "ops-plan", "ops-rollback"], "jobs with an ops environment: %s" % ", ".join(ops_env)
 print("ok")
 PY
   assert_success

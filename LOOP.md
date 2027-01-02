@@ -1198,6 +1198,7 @@ release-tag pattern guard. The variables of this lane:
 | `BOUCLE_OPS_APPLY_USER` | `boucle-ops` | Login of the apply identity (an inventory `ansible_user` wins). It is the `become` user of the playbook, so it holds the sudo the playbook needs. |
 | `BOUCLE_OPS_SSH_TIMEOUT` | `10` | SSH connection timeout, seconds. |
 | `BOUCLE_OPS_DATA_GLOBS` | `group_vars/**,host_vars/**,**/compose*.y*ml` | Comma-separated globs of the data-only paths: an MR touching ONLY matching paths is labelled `ops:data`, anything else `ops:code` (#192). |
+| `BOUCLE_OPS_DIGEST_CMD` | (docker ps + docker image inspect) | Command recorded on each host before it is changed (TSV: container, image, digest). Override it for a fleet that does not run Docker (#194). |
 | `BOUCLE_OPS_PLAN_BRANCH` | `boucle/ops-plans` | Orphan branch holding `plans/<sha>.json`. The release gate reads it to prove a plan exists for exactly the tag's commit (#193). |
 | `BOUCLE_OPS_PLAN_DIFF_LINES` | `400` | How many `--diff` lines ride the plan note. The full diff is always the job artifact; both forges cap a comment body (#193). |
 | `BOUCLE_OPS_PLAN_GATE` | `1` | `0` lets a production rollout proceed without a plan for its commit. For a consumer that has not run a plan yet — leaving it off means releasing blind (#193). |
@@ -1567,9 +1568,84 @@ identity**; the first failure stops the rollout, so no host of a later wave is
 contacted. That escalation is distinct from a task failure: it says the host
 **was changed** and that rolling back is a human decision, not a retry.
 
+### The rollout's safety net: tiers, snapshots, digests, rollback (#194)
+
+Ansible has no rollback: once a host is changed, the only way back is a
+restore. The canary waves stop a rollout at the first failed smoke check; the
+safety net decides which host may be changed at all, records what ran before
+the change, and offers a way back that a human approves. Three inventory host
+vars and one job, all consumed by `ops-apply` with `BOUCLE_OPS_SERIAL=1` (the
+default):
+
+| Inventory host var | Meaning | When absent |
+|---|---|---|
+| `ops_tier: critical` | The host needs its own `ops-approve: <host>` line in the **release description**, on top of the release itself. Without it the host is **skipped**: the rest of the group is applied, the rollout report says so, and the job exits `3` — a partially applied release is never green. | `standard`: the release is the only approval it needs. |
+| `ops_snapshot_cmd` | Run on the host before it is changed; its last line is the snapshot reference in the rollout report. On a `critical` host a failed **or missing** snapshot stops the rollout there (the host is not changed; the issue is escalated `boucle:human`). On a `standard` host the report records `no snapshot` and the apply proceeds. | No snapshot. |
+| `ops_rollback_cmd` | The only command boucle ever runs to roll a host back. It runs after a human reacts 👍 on the rollback offer, with the digests recorded before the change in `BOUCLE_PREV_DIGESTS_B64` (base64 TSV: container, image, digest) on the host. | No reaction-gated rollback is offered: the note tells the human **not** to react and to restore the snapshot instead. boucle never invents a rollback command. |
+
+- **Image digests.** Before each change `ops-apply` records the running
+  containers' image digests (default `docker ps` + `docker image inspect`;
+  override with `BOUCLE_OPS_DIGEST_CMD` for a fleet that does not run Docker).
+  They are posted in the rollout report and carried by the rollback offer, so
+  a rollback re-pins what actually ran.
+- **Rollout report.** Every run writes `ops-rollout.md` (job artifact) and, on
+  `production`, posts one note per issue the release ships — marker
+  `<!-- boucle:ops-rollout v=1 -->`, updated in place — with per host the
+  wave, tier, snapshot reference and outcome, plus the digest records.
+- **The rollback is gated by a reaction, checked twice.** A smoke failure
+  after a change posts a rollback offer
+  (`<!-- boucle:ops-rollback v=1 host=<host> ref=<ref> -->`) on the
+  escalation issue. Neither forge delivers reaction webhooks reliably, so the
+  doctor **polls** the `boucle:human` issues for a human 👍 and hands the
+  issue to the `ops-rollback` job (`chain_to_role`). That job holds the apply
+  credential and **re-verifies the reaction itself** before it touches the
+  host: the doctor's poll is a trigger, never the authorization. The result
+  note (`<!-- boucle:ops-rollback-done v=1 -->`) spends the offer whatever
+  its outcome, so a rollback never runs twice. `ops_smoke` re-runs afterwards.
+- **Trust boundary.** The approval is "a 👍 from an account that is not
+  boucle's" (accounts that authored an agent-marker note are excluded, as
+  for spec approval). An operator who lets an agent drive their personal
+  account shares that gate with it.
+- **`BOUCLE_OPS_SERIAL=0` and a `critical` host do not mix.** The per-host
+  gates exist only in the serial loop; a one-process rollout whose group
+  holds a `critical` host is refused.
+
+#### Snapshot recipes (consumer-owned)
+
+Provider snapshot APIs differ; boucle ships no provider helper and holds no
+provider token. `ops_snapshot_cmd` runs **on the host**, so it uses whatever
+credential the host already has, and its last line MUST be the snapshot
+reference. Reference shapes:
+
+```yaml
+# Filesystem-level snapshot, no provider involved (ZFS; Btrfs is the same
+# shape with `btrfs subvolume snapshot`). The dataset name is the reference.
+prod-db-1:
+  ops_tier: critical
+  ops_snapshot_cmd: >-
+    zfs snapshot tank/db@"$RELEASE" && echo "tank/db@$RELEASE"
+
+# A provider CLI already installed and authenticated on the host: create,
+# then print the identifier the provider returns — never an API shape boucle
+# would have to keep in sync with each provider.
+prod-web-2:
+  ops_snapshot_cmd: >-
+    create-snapshot --name "$RELEASE" --quiet && latest-snapshot-id
+```
+
+`$RELEASE` is a name of your own (a release id, a timestamp), not a boucle
+variable: substitute it in the command. A snapshot that was never restored
+is a hope, not a rollback path — run the snapshot drill below.
+
+#### Snapshot drill
+
+`docs/schedules-example.md` ships a disabled `audit: snapshot drill` schedule:
+a scheduled issue that restores one recorded snapshot to a scratch instance
+and compares, without touching production. It is a schedule, never a rollout.
+
 ### Apply on release: `ops-apply` (#205)
 
-`ops-apply` is the only job that applies a playbook to the fleet. It runs on
+`ops-apply` is the only job that applies the playbook to the fleet; `ops-rollback` is the only other job that changes a host, and only after a human approved it (see the safety net above). It runs on
 the credential-holding runner selected by `BOUCLE_OPS_RUNS_ON` (no fallback),
 holds the apply environment's `BOUCLE_OPS_SSH_KEY` only for the duration of
 the process, and NEVER invokes `bin/jc`, jcode or any agent toolchain. The

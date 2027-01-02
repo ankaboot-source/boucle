@@ -1585,6 +1585,13 @@ boucle_ci_doctor() {
   # an entry point that can also produce work.
   boucle_schedules_run || true
 
+  # ── Gated rollback trigger (#194) ───────────────────────────────────────
+  # Ops profile only. The doctor POLLS the human's 👍 on a rollback offer and
+  # hands the escalation to the ops-rollback job; that job holds the
+  # credential and re-verifies the reaction itself. Fail-open: a poll that
+  # cannot read the forge must never break the doctor's other recoveries.
+  ops_rollback_doctor_chain || true
+
   # ── Retro trigger (#139) ────────────────────────────────────────────────
   # Periodic dogfood self-improvement: chain the retro stage when the window
   # threshold is reached (X merged PRs or Y days). The retro stage re-checks
