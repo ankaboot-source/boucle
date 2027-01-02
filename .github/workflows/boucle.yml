@@ -756,7 +756,7 @@ jobs:
           bash "$PWD/.boucle/bin/update" || echo "[boucle] WARN: self-update failed, continuing with current version" >&2
       - name: Download fleet snapshot (ops)
         if: vars.BOUCLE_PROFILE == 'ops'
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: boucle-ops-snapshot-${{ github.run_id }}
           path: .
@@ -1027,7 +1027,7 @@ jobs:
           bash "$PWD/.boucle/bin/update" || echo "[boucle] WARN: self-update failed, continuing with current version" >&2
       - name: Download fleet snapshot (ops)
         if: vars.BOUCLE_PROFILE == 'ops'
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: boucle-ops-snapshot-${{ github.run_id }}
           path: .
