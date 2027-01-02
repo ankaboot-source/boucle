@@ -1231,6 +1231,10 @@ release-tag pattern guard. The variables of this lane:
 | `BOUCLE_OPS_PLAN_DIFF_LINES` | `400` | How many `--diff` lines ride the plan note. The full diff is always the job artifact; both forges cap a comment body (#193). |
 | `BOUCLE_OPS_PLAN_GATE` | `1` | `0` lets a production rollout proceed without a plan for its commit. For a consumer that has not run a plan yet — leaving it off means releasing blind (#193). |
 | `BOUCLE_OPS_PLAN_TARGET` | `production` | Inventory group the `ops-plan` job dry-runs (#193). |
+| `BOUCLE_OPS_MAX_SECURITY_UPDATES` | `0` | The patch-status gate switch (#475): `0` or unset keeps the gate OFF (the observe job stays byte-identical to #191); any positive integer turns it on — a host at or above that many pending security updates is a finding. |
+| `BOUCLE_OPS_MAX_REBOOT_PENDING_DAYS` | `7` | How long a host may sit with `/var/run/reboot-required` before the gate flags the pending reboot (#475). |
+| `BOUCLE_OPS_MAX_VERSIONS_BEHIND` | `0` | How many releases behind the latest a container image may be before the version watch flags it (#475). |
+| `BOUCLE_OPS_VERSION_CMD` | (unset) | Runner-local drift-watch hook (#475): receives the running image ref as `$1`, prints the integer number of releases behind on its first line. Unset = every container row reads `unwatched`. See the Renovate recipe below. |
 | `BOUCLE_RELEASE_TAG_PATTERN` | `v*` | Glob of the release tags; MUST NOT match `boucle/*/discarded-*`. |
 | `BOUCLE_OPS_SSH_KEY` | secret | Private key of the identity, scoped to the environment `ops-observe`, `ops-apply-staging` or `ops-apply-production`. |
 
@@ -1537,6 +1541,83 @@ command-mode verdict path.
 The inventory shape, the observer's account and sudoers rule are defined in
 [Ops consumer (fleet over SSH)](#ops-consumer-fleet-over-ssh); the apply side
 is [Apply on release: `ops-apply`](#apply-on-release-ops-apply-205).
+
+### Patch-status gate and baseline posture advisories (#475)
+
+The Fleet snapshot answers "can boucle see the fleet?" The posture layer asks
+the operator-facing question "is the fleet healthy?" — and it does so by
+**consuming the snapshot the credential-holding `ops-observe` job already
+produces**. Nothing is re-collected, and no credential ever reaches an agent
+job.
+
+**The patch-status gate is opt-in.** `BOUCLE_OPS_MAX_SECURITY_UPDATES` is the
+switch: `0` (default) or unset keeps the gate OFF and the observe job
+byte-identical to #191's behaviour. Any positive integer turns it on. When on,
+every sweep evaluates the snapshot for findings:
+
+- a host with **pending security updates at or above the threshold** (an
+  unreadable count — the `-` case — is a finding reading `unknown`, never a
+  silent pass);
+- a **reboot pending longer than `BOUCLE_OPS_MAX_REBOOT_PENDING_DAYS`**
+  (default `7`);
+- **failed systemd units**, naming the units.
+
+Findings publish as ONE report issue (marker
+`<!-- boucle:ops-posture v=1 -->`), updated in place on every sweep — never a
+new issue per run. The issue carries **NO `boucle:*` label**: it is a report
+for a human, exactly like the status board, and the loop never dispatches it.
+A fix is a rollout — it ships with the next release tag a human cuts, never
+behind an auto-created issue that would pile up behind the apply gate.
+
+**Container-version drift watch.** The snapshot records each container's
+running image ref. When `BOUCLE_OPS_VERSION_CMD` is set, the observe runner
+calls it per unique ref (argument `$1` = the running image ref; the hook is
+runner-local and may read the repository's own pins) and reads the integer
+number of releases behind from its first line. A ref more than
+`BOUCLE_OPS_MAX_VERSIONS_BEHIND` (default `0`) releases behind is a finding.
+With the hook unset every row reads `unwatched` — the gate never claims a
+version is current. Boucle ships the **drift watch**, not a registry client:
+it holds no registry credential, so the hook answers from whatever the
+consumer already has. The Renovate recipe — the supported way to keep the
+pins fresh so the watch stays quiet:
+
+```json
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "packageRules": [
+    {
+      "matchManagers": ["docker-compose", "kubernetes"],
+      "schedule": ["before 6am on monday"],
+      "labels": ["ops"],
+      "description": "ops fleet image bumps — one MR per week, human-reviewed"
+    }
+  ]
+}
+```
+
+Point `BOUCLE_OPS_VERSION_CMD` at a script that compares the running ref
+against the repository pin (for a Docker fleet: `docker image inspect` the
+pinned digest and diff tags); the engine only reads the first line.
+
+**Baseline posture advisories** are the read-only half of the layer: the
+probe collects four unprivileged facts (unattended-upgrades enabled, a
+firewall active, `PermitRootLogin`, `PasswordAuthentication`) and the
+readiness note gains a `## Baseline posture advisories` section. Advisories
+fire on **explicit bad evidence only** (root login yes, password auth yes,
+no firewall, no unattended upgrades) with the exact remediation command per
+item; an unreadable fact stays silent, never a false alarm. The same findings
+surface in `bin/doctor --audit` and the `bin/setup --profile ops` checklist,
+read from the last snapshot. Advisories NEVER affect the `ops-apply` exit
+code: boucle refuses to manage an imperfect host would be worse than managing
+it and saying so.
+
+**The ops preset ships two enabled schedules** (see
+[Scheduled maintenance issues](#scheduled-maintenance-issues)):
+`bin/setup --profile ops` writes `BOUCLE_SCHEDULES_ENABLED=true` (only when
+absent — an operator's explicit `false` survives a re-run) and installs
+`.boucle-schedules/fleet-patch-status.md` (weekly, `0 6 * * 1`) and
+`.boucle-schedules/snapshot-drill.md` (monthly, `0 6 1 * *`), both
+`enabled: true`. An existing template file is never clobbered.
 
 ### Plan on merge: `ops-plan` (#193)
 
@@ -1858,7 +1939,7 @@ Complete reference of all boucle CI/CD variables (set as repo secrets/variables)
 | `BOUCLE_MAX_DIFF_LINES` | `0` | Mechanical diff-size limit (#345): max changed lines (additions + deletions) allowed on a worker branch before deploy/MR/review. `0` = disabled (no git/forge call, behaviour strictly unchanged). Over the limit the reviewer is NOT invoked: a machine note is posted and the issue is routed back to triage to split the spec (branch commits preserved). A per-issue human reply `limit: <n>` or `limit: off` overrides it. See §Diff-size limit. |
 | `BOUCLE_MAX_DIFF_EXCLUDE` | lockfiles + generated | Comma-separated globs excluded from the diff-size count (matched against the relative path or basename). Empty = `package-lock.json,yarn.lock,pnpm-lock.yaml,*.min.js,*.lock`; `none`/`off` = exclude nothing. See §Diff-size limit. |
 | `BOUCLE_STALENESS_THRESHOLD` | `2400` | Seconds before a stuck issue is re-triggered (must exceed max job timeout, 30 min). The doctor's dedup stamp (best-effort backstop, not a guard) lives in `$BOUCLE_STATE_CACHE/doctor-triggers` (default `.boucle-state`), which does **not** survive an ephemeral runner restart — no future guard must rely on it alone. |
-| `BOUCLE_SCHEDULES_ENABLED` | `false` | Opt-in: create issues from `.boucle/schedules/*.md` when their cron is due. |
+| `BOUCLE_SCHEDULES_ENABLED` | `false` | Opt-in: create issues from `.boucle-schedules/*.md` when their cron is due. |
 | `BOUCLE_AUTOMERGE_ENABLED` | `false` | Bot-PR auto-merge master switch: merge dependency-bot PRs (patch/minor) + security bumps at ANY version + `chore(boucle):` sync MRs, once their checks are green. Opt-in. See §Bot-PR auto-merge. |
 | `BOUCLE_AUTOMERGE_BOTS` | `dependabot[bot],renovate[bot],github-actions[bot]` | Comma-separated allow-list of PR authors eligible for auto-merge (exact, case-insensitive). |
 | `BOUCLE_BOARD_ENABLED` | `true` | Maintain a pinned status-board issue answering "what is waiting on me?". |
@@ -2074,7 +2155,7 @@ recurring maintenance (dependency bumps, accessibility audits, dead-link
 sweeps) is work the loop suits but could never start on its own.
 
 Opt in with `BOUCLE_SCHEDULES_ENABLED=true` and drop templates in
-`.boucle/schedules/*.md` — an issue body with YAML frontmatter
+`.boucle-schedules/*.md` — an issue body with YAML frontmatter
 (`cron`, `title`, `labels`, `enabled`). When the cron is due, boucle creates
 the issue with `boucle:triage` and the normal loop owns it from there;
 nothing about it is special-cased downstream. See

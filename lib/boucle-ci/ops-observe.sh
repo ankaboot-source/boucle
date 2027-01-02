@@ -129,6 +129,80 @@ if command -v systemctl >/dev/null 2>&1; then
     done
 fi
 
+# Age of the reboot-required marker (#475): the gate decides on the marker's
+# AGE, not its mere existence. No marker => no line (the gate reads an absent
+# reboot_since as "no pending reboot"); an unreadable marker stays empty.
+reboot_marker=
+for m in /var/run/reboot-required /run/reboot-required; do
+  if [ -e "$m" ]; then reboot_marker=$m; break; fi
+done
+if [ -n "$reboot_marker" ]; then
+  reboot_since=$(stat -c %Y "$reboot_marker" 2> /dev/null || stat -f %m "$reboot_marker" 2> /dev/null || printf '')
+  case "$reboot_since" in
+    '' | *[!0-9]*) reboot_since= ;;
+  esac
+  printf 'reboot_since=%s\n' "$reboot_since"
+fi
+
+# Baseline posture facts (#475), read with no privilege at all — the observe
+# identity has no right to change anything, and posture is advisory. Every
+# fact stays `unknown` when it cannot be read: unknown is a fact about the
+# probe, never about the host, and the advisories stay silent on it.
+posture_unattended=unknown
+if [ -x /usr/bin/apt-get ] || [ -x /usr/bin/dpkg ]; then
+  # apt family: unattended-upgrades is configured in 20auto-upgrades.
+  if grep -Eq '^[[:space:]]*APT::Periodic::Unattended-Upgrade[[:space:]]+"1"' /etc/apt/apt.conf.d/20auto-upgrades 2> /dev/null; then
+    posture_unattended=yes
+  else
+    posture_unattended=no
+  fi
+fi
+printf 'posture_unattended_updates=%s\n' "$posture_unattended"
+
+posture_firewall=unknown
+fw_seen=no
+if command -v systemctl >/dev/null 2>&1; then
+  for fw in ufw firewalld nftables iptables; do
+    fw_state=$(systemctl is-active "$fw" 2> /dev/null || printf 'unknown')
+    case "$fw_state" in
+      active) posture_firewall=yes; fw_seen=yes; break ;;
+      unknown) : ;;
+      *) fw_seen=yes ;;
+    esac
+  done
+fi
+if [ "$fw_seen" = no ]; then
+  posture_firewall=unknown
+fi
+printf 'posture_firewall=%s\n' "$posture_firewall"
+
+# sshd posture: the FIRST uncommented match wins, and sshd reads the drop-in
+# directory (sshd_config.d) BEFORE sshd_config, so scan the drop-ins first.
+# A keyword with no uncommented match anywhere stays unknown — sshd's own
+# default applies, and boucle never guesses a default it did not read.
+ssh_first_value() {
+  kw=$1
+  for f in /etc/ssh/sshd_config.d/*.conf /etc/ssh/sshd_config; do
+    [ -r "$f" ] || continue
+    val=$(sed -n -e "s/^[[:space:]]*${kw}[[:space:]]\{1,\}\(.*\)$/\1/p" "$f" 2> /dev/null | head -n 1)
+    if [ -n "$val" ]; then
+      printf '%s\n' "$val"
+      return 0
+    fi
+  done
+  return 0
+}
+posture_root=$(ssh_first_value PermitRootLogin)
+posture_pass=$(ssh_first_value PasswordAuthentication)
+case "$posture_root" in
+  '' ) posture_root=unknown ;;
+esac
+case "$posture_pass" in
+  '' ) posture_pass=unknown ;;
+esac
+printf 'posture_permit_root_login=%s\n' "$posture_root"
+printf 'posture_password_auth=%s\n' "$posture_pass"
+
 containers_out=
 if containers_out=$(docker ps --format '{{json .}}' 2>/dev/null); then
   :
@@ -300,6 +374,14 @@ ops_observe_post_readiness() {
   fi
   body_file="${OPS_OBSERVE_TMP}/readiness.md"
   ops_readiness_note_body "${json_file}" "" > "${body_file}"
+  # Posture advisories (#475) justify CREATING the note even when every host
+  # is reachable: real advisories under an all-clear reachability line are
+  # still worth posting once. The all-clear line alone is never created
+  # (create stays 0 for it).
+  if [ "${create}" -eq 0 ] \
+    && grep -q '^## Baseline posture advisories$' "${body_file}" 2> /dev/null; then
+    create=1
+  fi
   ops_readiness_post_note "${BOUCLE_ISSUE}" "${body_file}" "${create}" || true
 }
 
@@ -309,6 +391,8 @@ ops_observe_json_host() {
   local host="$1" group="$2" status="$3" cause="$4" fingerprint="$5"
   local os="$6" kernel="$7" pending="$8" security="$9" reboot="${10}"
   local failed_json="${11}" containers_json="${12}" observed_at="${13}"
+  local reboot_since="${14:-}" posture_json="${15:-}"
+  [ -n "${posture_json}" ] || posture_json='{}'
 
   if [ "${status}" = "OK" ]; then
     jq -c -n \
@@ -316,11 +400,16 @@ ops_observe_json_host() {
       --arg os "${os}" --arg kernel "${kernel}" \
       --arg pending_updates "${pending}" --arg security_updates "${security}" \
       --arg reboot_required "${reboot}" \
+      --arg reboot_since "${reboot_since}" \
       --argjson failed_units "${failed_json}" --argjson containers "${containers_json}" \
+      --argjson posture "${posture_json}" \
       --arg observed_at "${observed_at}" --arg fingerprint "${fingerprint}" \
       '{host: $host, group: $group, status: $status, cause: $cause, os: $os, kernel: $kernel,
         pending_updates: $pending_updates, security_updates: $security_updates,
-        reboot_required: $reboot_required, failed_units: $failed_units,
+        reboot_required: $reboot_required,
+        reboot_since: (if $reboot_since == "" then null else ($reboot_since | tonumber? // null) end),
+        posture: $posture,
+        failed_units: $failed_units,
         containers: $containers, fingerprint: $fingerprint,
         observed_at: $observed_at, collector_version: "1"}'
   else
@@ -329,6 +418,7 @@ ops_observe_json_host() {
       --arg observed_at "${observed_at}" --arg fingerprint "${fingerprint}" \
       '{host: $host, group: $group, status: $status, cause: $cause, os: null, kernel: null,
         pending_updates: null, security_updates: null, reboot_required: null,
+        reboot_since: null, posture: {},
         failed_units: [], containers: [], fingerprint: $fingerprint,
         observed_at: $observed_at, collector_version: "1"}'
   fi
@@ -341,7 +431,11 @@ ops_observe_collect_host() {
   local host="$1" group="$2"
   local user ssh_opts observed_at rc stderr_text
   local status="OK" cause="" fingerprint="" os="" kernel="" pending="-" security="-"
-  local reboot="unknown" failed_json='[]' containers_json='[]'
+  local reboot="unknown" reboot_since="" failed_json='[]' containers_json='[]'
+  # Baseline posture facts (#475), all read without privilege; absent stays
+  # unknown and the readiness section stays silent about it.
+  local p_unattended="unknown" p_firewall="unknown" p_root="unknown" p_password="unknown"
+  local posture_json='{}'
   local out_file="${OPS_OBSERVE_TMP}/probe.out" err_file="${OPS_OBSERVE_TMP}/probe.err"
   local probe_line
   local failed_units=() container_lines=()
@@ -378,6 +472,11 @@ ops_observe_collect_host() {
         pending_updates=*) pending="${probe_line#pending_updates=}" ;;
         security_updates=*) security="${probe_line#security_updates=}" ;;
         reboot_required=*) reboot="${probe_line#reboot_required=}" ;;
+        reboot_since=*) reboot_since="${probe_line#reboot_since=}" ;;
+        posture_unattended_updates=*) p_unattended="${probe_line#posture_unattended_updates=}" ;;
+        posture_firewall=*) p_firewall="${probe_line#posture_firewall=}" ;;
+        posture_permit_root_login=*) p_root="${probe_line#posture_permit_root_login=}" ;;
+        posture_password_auth=*) p_password="${probe_line#posture_password_auth=}" ;;
         failed_unit=*) failed_units+=("${probe_line#failed_unit=}") ;;
         container=*) container_lines+=("${probe_line#container=}") ;;
       esac
@@ -399,9 +498,14 @@ ops_observe_collect_host() {
     [ -n "${kernel}" ] || kernel="unknown"
   fi
 
+  posture_json="$(jq -c -n \
+    --arg u "${p_unattended}" --arg f "${p_firewall}" \
+    --arg r "${p_root}" --arg pw "${p_password}" \
+    '{unattended_updates: $u, firewall: $f, permit_root_login: $r, password_auth: $pw}')"
   ops_observe_json_host "${host}" "${group}" "${status}" "${cause}" "${fingerprint}" \
     "${os}" "${kernel}" "${pending}" "${security}" "${reboot}" \
-    "${failed_json}" "${containers_json}" "${observed_at}"
+    "${failed_json}" "${containers_json}" "${observed_at}" \
+    "${reboot_since}" "${posture_json}"
   rm -f "${out_file}" "${err_file}"
   return 0
 }
@@ -729,6 +833,13 @@ boucle_ci_ops_observe() {
       readiness_create=1
     fi
     ops_observe_post_readiness "${snapshot_json}" "${readiness_create}"
+    # Patch-status gate (#475): the snapshot facts are DECIDED here — findings
+    # publish to the unlabelled report issue (marker boucle:ops-posture v=1).
+    # WARN-only: the gate never changes the observe exit code; the sweep's
+    # verdict stays its own.
+    if declare -F ops_posture_gate > /dev/null 2>&1; then
+      ops_posture_gate "${snapshot_json}" || true
+    fi
   fi
 
   if [ "${e2e}" -eq 1 ]; then

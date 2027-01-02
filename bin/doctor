@@ -520,6 +520,12 @@ run_config_audit() {
     done < <(
       ops_audit_env_findings
       ops_audit_forge_findings
+      # Baseline posture advisories (#475): ADVISORY only, read from the
+      # Fleet snapshot if one exists. Guarded because the source below may
+      # not have loaded, and a profile that predates the file must not fail.
+      if type ops_posture_audit_findings > /dev/null 2>&1; then
+        ops_posture_audit_findings
+      fi
     )
   fi
 
@@ -573,6 +579,10 @@ if [ "$AUDIT_MODE" -eq 1 ]; then
   # The release-pattern guard lives in ops-common.sh.
   # shellcheck source=/dev/null
   . "${BOUCLE_HOME:-.}/lib/boucle-ci/ops-common.sh" 2> /dev/null || true
+  # Baseline posture advisories (#475): ADVISORY-only findings read from the
+  # Fleet snapshot. Function-only file; safe before a project is reachable.
+  # shellcheck source=/dev/null
+  . "${BOUCLE_HOME:-.}/lib/boucle-ci/ops-posture.sh" 2> /dev/null || true
   run_config_audit
   exit $?
 fi
