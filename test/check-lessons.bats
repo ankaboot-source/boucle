@@ -501,6 +501,135 @@ with open('$root/LESSONS.yml','w') as f: yaml.dump(d, f, allow_unicode=True, sor
   rm -rf "$root"
 }
 
+# ── the cap is a ratchet above itself, not a wall (#477) ──
+# A cap judged on the standing state alone fails identically on the default
+# branch, so it blocks every change a repository makes once it carries debt.
+# Above the cap the verdict follows the delta between head and base.
+
+# cap_copy <extra> — path to a temp LESSONS.yml with 121+<extra> injectable
+#   entries. Graded from REPO_ROOT, so the real enforced_by checks resolve.
+cap_copy() {
+  local extra="$1"
+  local dir; dir=$(mktemp -d)
+  cp "$LESSONS" "$dir/LESSONS.yml"
+  python3 -c "
+import yaml
+with open('$dir/LESSONS.yml') as fh: d = yaml.safe_load(fh)
+nxt = max(int(k) for k in d) + 1
+for i in range($extra):
+    d[nxt + i] = {'title': f'synthetic cap fixture {i}',
+                  '❌': f'DO NOT write synthetic fixture {i}',
+                  '✅': f'DO write synthetic fixture {i}'}
+with open('$dir/LESSONS.yml','w') as fh: yaml.dump(d, fh, allow_unicode=True, sort_keys=True)
+"
+  printf '%s\n' "$dir/LESSONS.yml"
+}
+
+@test "cap ratchet: over the cap with no increase passes with the debt stated" {
+  head=$(cap_copy 1)
+  run bash -c "cd '$REPO_ROOT' && python3 '$CHECK' '$head' --base '$head'"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"debt: 122 injectable lessons, 1 over the cap of 121"* ]]
+  [[ "$output" == *"does not increase it"* ]]
+  [[ "$output" == *"doc-sync OK"* ]]
+  rm -rf "$(dirname "$head")"
+}
+
+@test "cap ratchet: an increase over the cap fails, counted against the base" {
+  base=$(cap_copy 1)
+  head=$(cap_copy 2)
+  run bash -c "cd '$REPO_ROOT' && python3 '$CHECK' '$head' --base '$base'"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"base has 122"* ]]
+  [[ "$output" == *"Free 1 injectable entry to land it"* ]]
+  rm -rf "$(dirname "$base")" "$(dirname "$head")"
+}
+
+@test "cap ratchet: the excess is the distance to the base, never to the cap" {
+  base=$(cap_copy 1)
+  head=$(cap_copy 4)
+  run bash -c "cd '$REPO_ROOT' && python3 '$CHECK' '$head' --base '$base'"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Free 3 injectable entries to land it"* ]]
+  rm -rf "$(dirname "$base")" "$(dirname "$head")"
+}
+
+@test "cap ratchet: the forcing function at the cap is unchanged" {
+  head=$(cap_copy 1)
+  run bash -c "cd '$REPO_ROOT' && python3 '$CHECK' '$head' --base '$LESSONS'"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"122 injectable lessons, cap is 121, base has 121"* ]]
+  rm -rf "$(dirname "$head")"
+}
+
+@test "cap ratchet: a decrease that is still over the cap passes" {
+  base=$(cap_copy 9)
+  head=$(cap_copy 2)
+  run bash -c "cd '$REPO_ROOT' && python3 '$CHECK' '$head' --base '$base'"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"debt: 123 injectable lessons, 2 over the cap of 121"* ]]
+  rm -rf "$(dirname "$base")" "$(dirname "$head")"
+}
+
+@test "cap ratchet: --strict turns the standing debt into an error" {
+  head=$(cap_copy 1)
+  run bash -c "cd '$REPO_ROOT' && python3 '$CHECK' '$head' --base '$head' --strict"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"debt: 122 injectable lessons"* ]]
+  rm -rf "$(dirname "$head")"
+}
+
+@test "cap ratchet: an unresolvable --base is a usage error, not a silent pass" {
+  run bash -c "cd '$REPO_ROOT' && python3 '$CHECK' LESSONS.yml --base no-such-thing"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"neither a readable file nor a git revision"* ]]
+}
+
+@test "cap ratchet: no base to resolve applies the absolute cap with a reason" {
+  root=$(enforced_root "d[18] = {'title': 'T', '❌': 'DO NOT x', '✅': 'DO y'}")
+  run bash -c "cd '$root' && python3 '$CHECK' LESSONS.yml"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"122 injectable lessons, cap is 121 (no base to compare with"* ]]
+  [[ "$output" == *"not inside a git repository"* ]]
+  rm -rf "$root"
+}
+
+@test "cap ratchet: the base is resolved from git when --base is omitted" {
+  root=$(enforced_root "
+nxt = max(int(k) for k in d) + 1
+d[nxt] = {'title': 'synthetic cap fixture', '❌': 'DO NOT write a synthetic fixture', '✅': 'DO write a synthetic fixture'}")
+  git -C "$root" init -q -b main
+  git -C "$root" add -A
+  git -C "$root" -c user.email=t@example.com -c user.name=t commit -qm "base"
+  # One more injectable entry in the working tree: an increase over a base
+  # that is already over the cap.
+  python3 -c "
+import yaml
+with open('$root/LESSONS.yml') as fh: d = yaml.safe_load(fh)
+nxt = max(int(k) for k in d) + 1
+d[nxt] = {'title': 'second synthetic fixture', '❌': 'DO NOT add another synthetic fixture', '✅': 'DO add another synthetic fixture'}
+with open('$root/LESSONS.yml','w') as fh: yaml.dump(d, fh, allow_unicode=True, sort_keys=True)
+"
+  run bash -c "cd '$root' && python3 '$CHECK' LESSONS.yml"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"123 injectable lessons, cap is 121, base has 122"* ]]
+  [[ "$output" == *"main at "* ]]
+  rm -rf "$root"
+}
+
+@test "cap ratchet: --cap raises the cap, the environment sets the default" {
+  head=$(cap_copy 4)
+  run bash -c "cd '$REPO_ROOT' && python3 '$CHECK' '$head' --cap 200"
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"debt:"* ]]
+  run bash -c "cd '$REPO_ROOT' && BOUCLE_MAX_INJECTABLE_LESSONS=200 python3 '$CHECK' '$head'"
+  [ "$status" -eq 0 ]
+  run bash -c "cd '$REPO_ROOT' && BOUCLE_MAX_INJECTABLE_LESSONS=nope python3 '$CHECK' '$head'"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"is not an integer"* ]]
+  rm -rf "$(dirname "$head")"
+}
+
 @test "check-lessons counts every form" {
   run bash -c "cd '$REPO_ROOT' && python3 '$CHECK' LESSONS.yml"
   [ "$status" -eq 0 ]
