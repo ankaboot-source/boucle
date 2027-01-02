@@ -51,7 +51,7 @@ write_snapshot() {
     "posture": {"unattended_updates": "yes", "firewall": "yes",
                 "permit_root_login": "no", "password_auth": "no"},
     "failed_units": [],
-    "containers": [{"name": "app", "image": "ghcr.io/acme/app:1.2.3", "status": "Up"}],
+    "containers": [{"name": "app", "image": "registry.example.com/acme/app:1.2.3", "status": "Up"}],
     "fingerprint": "ff", "observed_at": "2027-01-02T00:00:00Z",
     "collector_version": "1"
   }
@@ -240,7 +240,7 @@ JSON
   write_snapshot
   run ops_posture_version_rows "$SNAP"
   assert_success
-  assert_output --partial "ghcr.io/acme/app:1.2.3"
+  assert_output --partial "registry.example.com/acme/app:1.2.3"
   assert_output --partial "unwatched"
 }
 
@@ -275,7 +275,7 @@ JSON
   run ops_posture_version_rows "$SNAP"
   assert_success
   run cat "$TMP/hook-arg"
-  assert_output "ghcr.io/acme/app:1.2.3"
+  assert_output "registry.example.com/acme/app:1.2.3"
 }
 
 @test "a container more releases behind than the max is a finding" {
@@ -463,7 +463,7 @@ JSON
 # ── AC7/AC8: the ops-verify security battery ────────────────────────────────
 
 @test "AC7: an image pinned to :latest is a SEC-1 finding" {
-  printf -- '- name: app\n  image: ghcr.io/acme/app:latest\n' > "$TMP/ws/compose.yml"
+  printf -- '- name: app\n  image: registry.example.com/acme/app:latest\n' > "$TMP/ws/compose.yml"
   run ops_security_scan_file "$TMP/ws/compose.yml"
   assert_success
   assert_output --partial "SEC-1"
@@ -471,7 +471,7 @@ JSON
 }
 
 @test "an untagged image reference is a SEC-1 finding" {
-  printf -- '- name: app\n  image: ghcr.io/acme/app\n' > "$TMP/ws/compose.yml"
+  printf -- '- name: app\n  image: registry.example.com/acme/app\n' > "$TMP/ws/compose.yml"
   run ops_security_scan_file "$TMP/ws/compose.yml"
   assert_success
   assert_output --partial "SEC-1"
@@ -479,7 +479,7 @@ JSON
 }
 
 @test "an explicitly tagged image is not a finding" {
-  printf -- '- name: app\n  image: ghcr.io/acme/app:1.2.3\n' > "$TMP/ws/compose.yml"
+  printf -- '- name: app\n  image: registry.example.com/acme/app:1.2.3\n' > "$TMP/ws/compose.yml"
   run ops_security_scan_file "$TMP/ws/compose.yml"
   assert_success
   assert_output ""
@@ -515,7 +515,7 @@ JSON
 }
 
 @test "AC7: the battery FAILS the stage on a :latest pin" {
-  printf -- '- name: app\n  image: ghcr.io/acme/app:latest\n' > "$TMP/ws/compose.yml"
+  printf -- '- name: app\n  image: registry.example.com/acme/app:latest\n' > "$TMP/ws/compose.yml"
   run bash -c "
     cd '$TMP/ws'
     source '$REPO/lib/boucle-ci/ops-verify.sh'
@@ -558,7 +558,7 @@ JSON
 }
 
 @test "a clean MR passes the battery and says what it scanned" {
-  printf -- '- name: app\n  image: ghcr.io/acme/app:1.2.3\n' > "$TMP/ws/compose.yml"
+  printf -- '- name: app\n  image: registry.example.com/acme/app:1.2.3\n' > "$TMP/ws/compose.yml"
   run bash -c "
     cd '$TMP/ws'
     source '$REPO/lib/boucle-ci/ops-verify.sh'
