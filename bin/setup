@@ -521,6 +521,8 @@ SETUP_ENGINE_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$SETUP_ENGINE_ROOT/lib/boucle-ci/ops-common.sh" 2> /dev/null || true
 # shellcheck source=/dev/null
 . "$SETUP_ENGINE_ROOT/lib/boucle-ci/doctor.sh" 2> /dev/null || true
+# shellcheck source=/dev/null
+. "$SETUP_ENGINE_ROOT/lib/boucle-ci/ops-posture.sh" 2> /dev/null || true
 
 # ── Helpers ───────────────────────────────────────────────────────────
 PASS=0
@@ -2634,6 +2636,85 @@ ops_commit_pins() {
 }
 
 # ops_provision — the idempotent create-or-verify block.
+# ops_schedule_template <name> — the body of an ops-preset schedule template
+# (#475). Shipped ENABLED: the ops preset turns the schedule engine on, and
+# these two templates are its reason to be.
+ops_schedule_template() {
+  case "$1" in
+    fleet-patch-status)
+      cat << 'EOF'
+---
+cron: "0 6 * * 1"
+title: "audit: fleet patch status"
+labels: "ops"
+enabled: true
+---
+
+Audit the fleet's patch status without changing a host. This is a scheduled
+issue, not a rollout: the agent-free `ops-apply` job remains the only path
+that applies a playbook (see LOOP.md §Apply on release: `ops-apply`).
+
+Acceptance criteria:
+- Every host in `ops/inventory.yml` is reachable with the observe identity.
+- The pending security updates are listed per host, with the package names.
+- The report names any host whose host key no longer matches
+  `ops/known_hosts`; do NOT re-pin it from this issue.
+- No host is modified. A patching rollout needs a release tag, not this audit.
+EOF
+      ;;
+    snapshot-drill)
+      cat << 'EOF'
+---
+cron: "0 6 1 * *"
+title: "audit: snapshot drill"
+labels: "ops"
+enabled: true
+---
+
+Restore-test one snapshot without touching production. Take the snapshot
+reference of one host from the latest rollout report (marker
+`<!-- boucle:ops-rollout v=1 -->`), restore it to a scratch instance, and
+compare the result with the running service. A snapshot nobody ever restored
+is a hope, not a rollback path (see LOOP.md §The rollout's safety net). This
+is a scheduled issue, never a rollout: the agent-free `ops-apply` job remains
+the only path that applies the playbook.
+EOF
+      ;;
+  esac
+}
+
+# ops_install_schedule_presets — ship the two ops-preset schedule templates
+# (#475) into `.boucle-schedules/`, the TRACKED directory `boucle_schedules_run`
+# (lib/boucle.sh) reads first. Tracked matters: an ephemeral runner only ever
+# sees what the checkout carries, and `.boucle-state/` — the legacy location,
+# still supported — is gitignored by bin/setup's own rule, so a template there
+# never reaches a GitHub-hosted runner.
+#
+# NEVER `.boucle/`: that is the ENGINE submodule on a consumer
+# (`git submodule add … .boucle`), so a template written there is clobbered by
+# the next `git submodule update` and any commit touching it is rejected by
+# bin/check-boucle-sync.
+#
+# NEVER clobber: an existing file is the operator's, and a re-run must not
+# re-enable what the operator disabled.
+ops_install_schedule_presets() {
+  local dir="${BOUCLE_WORKSPACE:-.}/.boucle-schedules"
+  local name
+  for name in fleet-patch-status snapshot-drill; do
+    if [ -f "$dir/$name.md" ]; then
+      log_skip "$dir/$name.md (exists — not clobbered)"
+      continue
+    fi
+    if [ "$DRY_RUN" = "true" ]; then
+      echo "  [dry-run] write $dir/$name.md (ops schedule preset, enabled: true)"
+      continue
+    fi
+    mkdir -p "$dir"
+    ops_schedule_template "$name" > "$dir/$name.md"
+    log_pass "$dir/$name.md installed (ops schedule preset)"
+  done
+}
+
 ops_provision() {
   local pattern="$BOUCLE_RELEASE_TAG_PATTERN"
   local observe_key apply_key observe_parts apply_parts env
@@ -2664,6 +2745,12 @@ ops_provision() {
   fi
   ops_ci_var_set BOUCLE_RELEASE_TAG_PATTERN "$pattern"
   ops_ci_var_set BOUCLE_DEPLOY_TRIGGER release
+  # BOUCLE_SCHEDULES_ENABLED — the ops preset turns the schedule engine on so
+  # the two shipped templates below can fire (class 2: written ONLY when
+  # absent, so an operator's explicit false survives a re-run).
+  if ! setup_var_exists BOUCLE_SCHEDULES_ENABLED; then
+    ops_ci_var_set BOUCLE_SCHEDULES_ENABLED true
+  fi
   # BOUCLE_E2E_COMMAND — operator-provided (class 2) or the ops preset default
   # (class 3, #418). A re-run without a command keeps the consumer's own e2e
   # command instead of replacing it with the installer's default.
@@ -2803,6 +2890,16 @@ ops_provision() {
     printf '%s\n' "$apply_pubkey_line" | sed 's/^/    /'
   else
     log_skip "BOUCLE_OPS_APPLY_PUBKEY (secret exists, public value unreadable — pass --ops-apply-key-path to republish)"
+  fi
+  echo ""
+  # Ops-preset schedules (#475): ship the two enabled templates into the
+  # consumer repo. The BOUCLE_SCHEDULES_ENABLED variable was written above
+  # only when absent, so an operator's explicit false survives this re-run.
+  ops_install_schedule_presets
+  # Baseline posture checklist (#475): advisory lines from the last Fleet
+  # snapshot in this workspace, if one exists. Advisory only — never blocks.
+  if type ops_posture_print_checklist > /dev/null 2>&1; then
+    ops_posture_print_checklist
   fi
   echo ""
 }

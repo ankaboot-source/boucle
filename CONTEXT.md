@@ -238,6 +238,11 @@ Contributions to boucle must align with this line.
   every PUT, even if the label is unchanged. All label-manipulation code
   must check the current state before writing, otherwise the event history
   explodes and can distort state machine transitions.
+- **Posture advisories are advisory**: the baseline posture facts and the
+  patch-status gate (#475) consume the Fleet snapshot and report to a human
+  (one report issue, `bin/doctor --audit`, the setup checklist). They never
+  block `ops-apply`, and an unreadable fact stays silent — advisory only on
+  explicit bad evidence, never a guess.
 - **Empty MR**: if the worker produces zero changes, CI detects
   `base_sha == head_sha` and re-triggers or escalates. The worker MUST
   produce at least one commit (even trivial) to pass this guard.

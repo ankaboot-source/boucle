@@ -288,6 +288,15 @@ ops_readiness_note_body() {
     ' "${json_file}" 2> /dev/null || true)
   fi
 
+  # Baseline posture advisories (#475): advisory ONLY, appended after the
+  # blocking items and printed for an all-clear body too. Unknown posture
+  # facts are silent; only explicit bad evidence (root login on, password
+  # auth on, no firewall, no automatic updates) is named, with its
+  # remediation command. Posture never counts toward `missing`.
+  if declare -F ops_posture_readiness_section > /dev/null 2>&1; then
+    ops_posture_readiness_section "${json_file}"
+  fi
+
   if [ "${missing}" -eq 0 ]; then
     printf '%s\n' "$(ops_readiness_met_line)"
     return 0

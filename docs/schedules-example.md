@@ -1,4 +1,4 @@
-# Scheduled maintenance templates (`.boucle/schedules/*.md`)
+# Scheduled maintenance templates (`.boucle-schedules/*.md`)
 
 Opt-in: set `BOUCLE_SCHEDULES_ENABLED=true`. Each file is an issue body with
 YAML frontmatter. When the cron is due, boucle creates the issue with
@@ -72,9 +72,18 @@ defaults. A scheduled issue is created only when
 `BOUCLE_SCHEDULES_ENABLED=true`; that opt-in is unrelated to the ops jobs and
 NEVER gates `ops-apply`.
 
+**Exception — the ops preset.** `bin/setup --profile ops` installs
+`fleet-patch-status.md` and `snapshot-drill.md` into `.boucle-schedules/`
+with `enabled: true` and writes `BOUCLE_SCHEDULES_ENABLED=true` **only when
+the variable is absent** — an operator's explicit `false` survives the
+re-run, and an existing template file is never clobbered. The examples below
+stay disabled: they are the hand-written defaults for non-ops repos.
+
+## `snapshot-drill.md`
+
 ```markdown
 ---
-cron: "0 6 * * 1"
+cron: "0 6 1 * *"
 title: "audit: snapshot drill"
 labels: "ops"
 enabled: false

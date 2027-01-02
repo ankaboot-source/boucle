@@ -302,7 +302,22 @@ boucle_schedule_body() {
 # runner therefore cannot re-fire a template it already fired.
 boucle_schedules_run() {
   [ "${BOUCLE_SCHEDULES_ENABLED:-false}" = "true" ] || return 0
-  local dir="${BOUCLE_WORKSPACE:-.}/.boucle-state/schedules"
+  # Two directories, checked in order, both supported (#475):
+  #
+  #   1. `.boucle-schedules/` — TRACKED in the consumer repository, so the
+  #      templates reach an ephemeral runner through the checkout. This is
+  #      where bin/setup installs, and the only path that works on a
+  #      GitHub-hosted runner.
+  #   2. `.boucle-state/schedules` — the original location, kept working.
+  #      `.boucle-state/` is gitignored (bin/setup writes that rule), so a
+  #      template there exists only on a runner whose filesystem persists.
+  #
+  # NEVER `.boucle/schedules`: `.boucle/` is the ENGINE submodule on a
+  # consumer (`git submodule add … .boucle`), so a template written there is
+  # clobbered by the next `git submodule update` and any commit touching it
+  # is rejected by bin/check-boucle-sync.
+  local dir="${BOUCLE_WORKSPACE:-.}/.boucle-schedules"
+  [ -d "$dir" ] || dir="${BOUCLE_WORKSPACE:-.}/.boucle-state/schedules"
   [ -d "$dir" ] || return 0
 
   # A cron must never starve human-created work.
