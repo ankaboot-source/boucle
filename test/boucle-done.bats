@@ -170,13 +170,118 @@ master"
   [ "$(wc -l < "${FAKE}/close_calls")" -eq 1 ]
 }
 
-@test "done: is a no-op on an already-closed issue" {
+@test "done: is a no-op on an already-closed issue whose evidence note is posted" {
+  merged_mr
   echo '{"state":"closed"}' > "${FAKE}/state"
+  FAKE_NOTES_JSON='[{"body":"<!-- boucle:interactive v=1 -->"}]'
   run_done 7
   assert_success
   assert_output --partial "already closed"
   [ ! -e "${FAKE}/notes" ]
   [ ! -e "${FAKE}/close_calls" ]
+  [ ! -e "${FAKE}/delete_calls" ]
+}
+
+# ── Closed by the forge at merge (#467) ───────────────────────────────────
+#
+# An MR description carrying a closing keyword makes the forge close the
+# issue ~1s after the merge. `done` then used to read "closed" and exit 0
+# immediately: no evidence note, no branch deleted, and no later path posts
+# it (dispatch's merge webhook and the doctor's scan call this same
+# function). The two closed states are told apart by the marker note.
+
+@test "done: a forge-closed issue with no note gets the evidence and the cleanup" {
+  merged_mr
+  echo '{"state":"closed"}' > "${FAKE}/state"
+  FAKE_BRANCHES="boucle/7-fix
+boucle/70-other
+master"
+  run_done 7
+  assert_success
+  assert_output --partial "the forge closed it at merge"
+  assert_output --partial "already closed by the forge"
+  # Exactly one note, naming the MR and its merge commit, with the wording
+  # that states who closed the issue.
+  [ "$(grep -c 'boucle:interactive v=1' "${FAKE}/notes")" -eq 1 ]
+  grep -q 'the forge closed this issue when the merge request merged' "${FAKE}/notes"
+  grep -q '!12' "${FAKE}/notes"
+  grep -q 'deadbeef' "${FAKE}/notes"
+  # Branches cleaned, boundary respected; the close is the only step skipped.
+  [ "$(grep -c '^boucle/7-fix$' "${FAKE}/delete_calls")" -eq 1 ]
+  ! grep -q '^boucle/70-other$' "${FAKE}/delete_calls"
+  [ ! -e "${FAKE}/close_calls" ]
+  # The cascade still runs: a forge close leaves the parent/dependents alone.
+  [ "$(grep -c '^parent:7$' "${FAKE}/cascades")" -eq 1 ]
+  [ "$(grep -c '^unblock:7$' "${FAKE}/cascades")" -eq 1 ]
+}
+
+@test "done: re-running on a forge-closed issue posts no second note" {
+  merged_mr
+  echo '{"state":"closed"}' > "${FAKE}/state"
+  FAKE_BRANCHES="boucle/7-fix"
+  run_done 7
+  assert_success
+  [ "$(grep -c 'boucle:interactive v=1' "${FAKE}/notes")" -eq 1 ]
+  # Second run: the forge now carries the note of the first one.
+  FAKE_NOTES_JSON='[{"body":"<!-- boucle:interactive v=1 -->"}]'
+  run_done 7
+  assert_success
+  assert_output --partial "already closed"
+  [ "$(grep -c 'boucle:interactive v=1' "${FAKE}/notes")" -eq 1 ]
+  [ ! -e "${FAKE}/close_calls" ]
+}
+
+@test "done: a forge-closed issue with no landed work warns and does not fail" {
+  : > "${FAKE}/merged_mr_iid"
+  echo '{"state":"closed"}' > "${FAKE}/state"
+  run_done 7
+  assert_success
+  assert_output --partial "WARN"
+  assert_output --partial "no landed work could be shown"
+  [ ! -e "${FAKE}/notes" ]
+  [ ! -e "${FAKE}/close_calls" ]
+  [ ! -e "${FAKE}/delete_calls" ]
+}
+
+@test "done: a forge-closed issue the loop owns is left to its own stages" {
+  merged_mr
+  echo '{"state":"closed"}' > "${FAKE}/state"
+  FAKE_LABELS="boucle:done"
+  FAKE_BRANCHES="boucle/7-fix"
+  run_done 7
+  assert_success
+  assert_output --partial "the loop owns it"
+  [ ! -e "${FAKE}/notes" ]
+  [ ! -e "${FAKE}/delete_calls" ]
+}
+
+@test "done: the local boucle/<iid>-<slug> branch is listed and deleted" {
+  merged_mr
+  git -C "${FAKE}/work" init -q -b main
+  git -C "${FAKE}/work" -c user.name=t -c user.email=t@t commit --allow-empty -qm "base"
+  # Both shapes exist locally, plus a longer-numbered issue's branch.
+  git -C "${FAKE}/work" branch "boucle/7"
+  git -C "${FAKE}/work" branch "boucle/7-fix"
+  git -C "${FAKE}/work" branch "boucle/70-other"
+  run_done 7
+  assert_success
+  run git -C "${FAKE}/work" for-each-ref --format='%(refname:short)' 'refs/heads/boucle/*'
+  refute_output --partial "boucle/7-fix"
+  refute_line "boucle/7"
+  assert_line "boucle/70-other"
+}
+
+@test "done: a checked-out local branch warns and does not fail the run" {
+  merged_mr
+  git -C "${FAKE}/work" init -q -b main
+  git -C "${FAKE}/work" -c user.name=t -c user.email=t@t commit --allow-empty -qm "base"
+  git -C "${FAKE}/work" checkout -q -b "boucle/7-fix"
+  run_done 7
+  assert_success
+  assert_output --partial "WARN: could not delete local branch boucle/7-fix"
+  assert_output --partial "Issue #7 closed"
+  run git -C "${FAKE}/work" for-each-ref --format='%(refname:short)' 'refs/heads/boucle/7-fix'
+  assert_line "boucle/7-fix"
 }
 
 @test "done: a failed branch deletion warns but still closes the issue" {

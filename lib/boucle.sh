@@ -3328,6 +3328,13 @@ boucle_default_ref() {
 # (best effort), reads the close back, and cascades parent/dependent unblock.
 # Returns 0 when closed (or already closed), non-zero when evidence is
 # missing or the forge refused the close.
+#
+# An already-closed issue is two states (#467), told apart by the note:
+#   - a note carrying `boucle:interactive v=1` exists — an earlier `done`
+#     did the housekeeping: no-op;
+#   - no such note — the forge closed the issue itself at merge (a closing
+#     keyword in the MR description), so the housekeeping never ran: post
+#     the note, delete the branches, cascade, and skip only the close.
 boucle_interactive_done() {
   local iid="${1:?boucle_interactive_done <iid>}"
   local mr_hint="${2:-}"
@@ -3338,13 +3345,28 @@ boucle_interactive_done() {
     echo "ERROR: could not fetch issue #$iid from the forge." >&2
     return 1
   fi
+  # A closed issue has two states, and they are NOT the same (#467): closed by
+  # an earlier `done` (an evidence note carrying the marker exists — nothing
+  # left to do), or closed by the forge itself when the MR merged with a
+  # closing keyword (no note, branches still there — the housekeeping never
+  # ran). In the second state `done` records the evidence and deletes the
+  # branches; only the close itself is skipped.
+  local already_closed=0 notes="" notes_fetched=0
   if [ "$(printf '%s' "$issue_json" | jq -r '.state // "unknown"' 2> /dev/null || echo unknown)" = "closed" ]; then
-    echo "Issue #$iid is already closed — nothing to do."
-    return 0
-  fi
-
-  # Never touch an issue the loop owns: only its e2e verdict closes it.
-  if boucle_issue_owned_by_loop "$iid"; then
+    already_closed=1
+    notes=$(forge_issue_notes "$iid" 2> /dev/null || true)
+    notes_fetched=1
+    if printf '%s' "$notes" | grep -q 'boucle:interactive v=1'; then
+      echo "Issue #$iid is already closed and its evidence note is posted — nothing to do."
+      return 0
+    fi
+    if boucle_issue_owned_by_loop "$iid"; then
+      echo "Issue #$iid is already closed and the loop owns it — its own stages recorded it. Nothing to do."
+      return 0
+    fi
+    echo "Issue #$iid is already closed with no evidence note — the forge closed it at merge. Recording the evidence and cleaning up."
+  elif boucle_issue_owned_by_loop "$iid"; then
+    # Never touch an issue the loop owns: only its e2e verdict closes it.
     local label
     label=$(forge_issue_labels_get "$iid" 2> /dev/null | tr ',' '\n' | grep '^boucle:' | grep -v '^boucle::' | head -1 | sed 's/^boucle://' || true)
     if [ -n "$label" ]; then
@@ -3392,6 +3414,15 @@ boucle_interactive_done() {
   fi
 
   if [ "${#evidence[@]}" -eq 0 ]; then
+    # An already-closed issue is terminal: there is nothing left to close, so
+    # a missing evidence trail is a warning, not a failure — returning
+    # non-zero here would make dispatch's merge path and the doctor's backstop
+    # report a failure for an issue the forge already closed.
+    if [ "$already_closed" = 1 ]; then
+      echo "WARN: issue #$iid is already closed but no landed work could be shown from this checkout — no note posted, no branch deleted." >&2
+      echo "      Expected a merged $(forge_mr_term) on a boucle/$iid* branch, or a commit on $default_branch whose subject carries (#$iid)." >&2
+      return 0
+    fi
     echo "ERROR: no landed work found for issue #$iid — nothing closed." >&2
     echo "       Expected a merged $(forge_mr_term) on a boucle/$iid* branch, or a commit on $default_branch whose subject carries (#$iid)." >&2
     return 1
@@ -3400,12 +3431,19 @@ boucle_interactive_done() {
   # ── Evidence note: the audit trail MUST precede the close ──────────────
   # Idempotent on retry: a note that already carries the marker is the
   # audit trail of an earlier attempt whose close did not land.
-  local notes=""
-  notes=$(forge_issue_notes "$iid" 2> /dev/null || true)
+  if [ "$notes_fetched" = 0 ]; then
+    notes=$(forge_issue_notes "$iid" 2> /dev/null || true)
+    notes_fetched=1
+  fi
   if ! printf '%s' "$notes" | grep -q 'boucle:interactive v=1'; then
-    local note line cost_line
+    local note line cost_line headline
+    if [ "$already_closed" = 1 ]; then
+      headline="Work landed — the forge closed this issue when the $(forge_mr_term) merged; housekeeping recorded by \`boucle done $iid\`."
+    else
+      headline="Work landed — closed by boucle's interactive housekeeping (\`boucle done $iid\`)."
+    fi
     note=$(printf '%s\n' "<!-- boucle:interactive v=1 -->" "" \
-      "Work landed — closed by boucle's interactive housekeeping (\`boucle done $iid\`)." "" \
+      "$headline" "" \
       "Evidence on \`$default_branch\`:")
     for line in "${evidence[@]}"; do
       note+=$(printf '\n- %s' "$line")
@@ -3420,7 +3458,11 @@ boucle_interactive_done() {
       note+=$(printf '\n\n%s' "$cost_line")
     fi
     if ! forge_issue_note "$iid" "$(stamp_agent_marker "$note")"; then
-      echo "ERROR: the evidence note could not be posted on issue #$iid — not closing it (close it from the forge UI, or re-run)." >&2
+      if [ "$already_closed" = 1 ]; then
+        echo "ERROR: the evidence note could not be posted on issue #$iid (already closed) — re-run \`boucle done $iid\` to record it." >&2
+      else
+        echo "ERROR: the evidence note could not be posted on issue #$iid — not closing it (close it from the forge UI, or re-run)." >&2
+      fi
       return 1
     fi
   fi
@@ -3441,6 +3483,12 @@ boucle_interactive_done() {
       echo "WARN: could not delete remote branch $branch (stale but harmless)" >&2
     fi
   done < <(forge_branch_list "boucle/$iid" 2> /dev/null || true)
+  # Local side, same set. A for-each-ref pattern without a wildcard matches the
+  # full refname or a complete trailing path component only (#467), so
+  # "refs/heads/boucle/7" alone never listed the worker's own "boucle/7-fix"
+  # and the local branch outlived every `done`. Both patterns are passed; the
+  # case filter still draws the boundary ("boucle/7-*" cannot reach
+  # "boucle/70-other", but the filter is what guarantees it).
   while IFS= read -r branch; do
     [ -z "$branch" ] && continue
     case "$branch" in
@@ -3449,15 +3497,17 @@ boucle_interactive_done() {
     esac
     git branch -d "$branch" > /dev/null 2>&1 \
       || echo "WARN: could not delete local branch $branch (unmerged or checked out — remove it yourself)" >&2
-  done < <(git for-each-ref --format='%(refname:short)' "refs/heads/boucle/$iid" 2> /dev/null || true)
+  done < <(git for-each-ref --format='%(refname:short)' "refs/heads/boucle/$iid" "refs/heads/boucle/$iid-*" 2> /dev/null || true)
 
-  # ── Close, and read the state back ─────────────────────────────────────
-  close_issue "$iid"
-  local state_after
-  state_after=$(forge_issue_get "$iid" 2> /dev/null | jq -r '.state // "unknown"' 2> /dev/null || echo unknown)
-  if [ "$state_after" != "closed" ]; then
-    echo "ERROR: issue #$iid is still open after the close request — the forge did not close it. Close it from the forge UI." >&2
-    return 1
+  # ── Close, and read the state back (the forge may have closed it) ──────
+  if [ "$already_closed" = 0 ]; then
+    close_issue "$iid"
+    local state_after
+    state_after=$(forge_issue_get "$iid" 2> /dev/null | jq -r '.state // "unknown"' 2> /dev/null || echo unknown)
+    if [ "$state_after" != "closed" ]; then
+      echo "ERROR: issue #$iid is still open after the close request — the forge did not close it. Close it from the forge UI." >&2
+      return 1
+    fi
   fi
 
   # ── Cascade, exactly like the e2e PASS path ───────────────────────────
@@ -3473,7 +3523,11 @@ boucle_interactive_done() {
   fi
   rm -f ".boucle-state/$iid/pre-interactive.json"
 
-  echo "✓ Issue #$iid closed by the interactive harness — $(printf '%s; ' "${evidence[@]}")"
+  if [ "$already_closed" = 1 ]; then
+    echo "✓ Issue #$iid was already closed by the forge — evidence recorded and branches cleaned: $(printf '%s; ' "${evidence[@]}")"
+  else
+    echo "✓ Issue #$iid closed by the interactive harness — $(printf '%s; ' "${evidence[@]}")"
+  fi
   return 0
 }
 
