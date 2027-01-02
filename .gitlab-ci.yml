@@ -1651,6 +1651,51 @@ pages:
       - public
   pages: true
 
+# ── ops-plan: agent-free real-host dry-run on merge (#193) ─────────────────
+# `ansible-playbook --check --diff` of the default-branch HEAD against the
+# real `production` hosts: the cumulative effect of the next release. CHANGES
+# NOTHING. It needs the apply identity (check mode still needs `become`), so
+# it holds the SAME credential as ops-apply and is equally agent-free — it
+# never invokes bin/jc. Its own resource group: a plan must not serialize
+# merges and must not race a rollout.
+#
+# Never on a tag: on a release tag the planning belongs to ops-apply's
+# release gate, which refuses to apply a commit no plan describes.
+ops-plan:
+  stage: deploy
+  tags:
+    - $BOUCLE_OPS_RUNS_ON
+  resource_group: boucle-ops-plan
+  needs: []
+  environment:
+    name: ops-apply-production
+  variables:
+    # The plan names the issues merged since the last release tag: a shallow
+    # clone has neither the tags nor the commit range.
+    GIT_DEPTH: "0"
+    BOUCLE_OPS_PLAN_TARGET: "production"
+  rules:
+    # The release gate plans on a tag, never this job.
+    - if: $CI_COMMIT_TAG
+      when: never
+    - if: $BOUCLE_ENABLED != "true"
+      when: never
+    - if: $BOUCLE_PROFILE != "ops"
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
+    # Nothing else (schedule, webhook-trigger, MR) may start this job.
+    - when: never
+  script:
+    - boucle-ci ops-plan
+  artifacts:
+    when: always
+    expire_in: 1 month
+    paths:
+      - ops-plan.json
+      - ops-plan.diff
+      - ops-plan.md
+  timeout: 60m
+
 # ── ops-apply: agent-free fleet rollout (#205) ─────────────────────────────
 # Release tag → production; push to the default branch → staging when that
 # inventory group is non-empty (an empty group is a deliberate no-op). This

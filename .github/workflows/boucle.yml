@@ -1833,6 +1833,68 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # ── ops-plan: agent-free real-host dry-run on merge (#193) ─────────────────
+  # `ansible-playbook --check --diff` of the default-branch HEAD against the
+  # real `production` hosts: the cumulative effect of the next release.
+  # CHANGES NOTHING. Check mode still needs `become`, so this job holds the
+  # SAME credential as ops-apply and is equally agent-free — it never invokes
+  # bin/jc. Its own concurrency lane: a plan must not serialize merges and
+  # must not race a rollout.
+  #
+  # Never on a tag: on a release tag the planning belongs to ops-apply's
+  # release gate, which refuses to apply a commit no plan describes.
+  ops-plan:
+    runs-on: ${{ vars.BOUCLE_OPS_RUNS_ON }}
+    if: |
+      vars.BOUCLE_ENABLED != 'false'
+      && vars.BOUCLE_PROFILE == 'ops'
+      && github.event_name == 'push'
+      && github.ref_type != 'tag'
+      && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    timeout-minutes: 60
+    concurrency:
+      group: boucle-ops-plan
+      cancel-in-progress: false
+    environment:
+      name: ops-apply-production
+    env:
+      BOUCLE_OPS_PLAN_TARGET: production
+      BOUCLE_OPS_RUNS_ON: ${{ vars.BOUCLE_OPS_RUNS_ON }}
+      BOUCLE_OPS_INVENTORY: ${{ vars.BOUCLE_OPS_INVENTORY || 'ops/inventory.yml' }}
+      BOUCLE_OPS_KNOWN_HOSTS: ${{ vars.BOUCLE_OPS_KNOWN_HOSTS || 'ops/known_hosts' }}
+      BOUCLE_OPS_PLAYBOOK: ${{ vars.BOUCLE_OPS_PLAYBOOK || 'ops/site.yml' }}
+      BOUCLE_OPS_SSH_TIMEOUT: ${{ vars.BOUCLE_OPS_SSH_TIMEOUT || '10' }}
+      BOUCLE_OPS_APPLY_USER: ${{ vars.BOUCLE_OPS_APPLY_USER || 'boucle-ops' }}
+      BOUCLE_OPS_PLAN_BRANCH: ${{ vars.BOUCLE_OPS_PLAN_BRANCH || 'boucle/ops-plans' }}
+      BOUCLE_OPS_PLAN_DIFF_LINES: ${{ vars.BOUCLE_OPS_PLAN_DIFF_LINES || '400' }}
+      BOUCLE_RELEASE_TAG_PATTERN: ${{ vars.BOUCLE_RELEASE_TAG_PATTERN || 'v*' }}
+      BOUCLE_OPS_SSH_KEY: ${{ secrets.BOUCLE_OPS_SSH_KEY }}
+      BOUCLE_TOKEN: ${{ secrets.BOUCLE_TOKEN || github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Full history and tags: the plan names the issues merged since the
+          # last release tag, which needs both.
+          fetch-depth: 0
+          fetch-tags: true
+          submodules: true
+      - name: Plan
+        run: |
+          export BOUCLE_PROJECT_ID="${{ github.repository }}"
+          [ -d .boucle ] && export BOUCLE_HOME="$PWD/.boucle"
+          "$BOUCLE_HOME/bin/boucle-ci" ops-plan
+      - name: Upload plan
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: boucle-ops-plan-${{ github.run_id }}
+          path: |
+            ops-plan.json
+            ops-plan.diff
+            ops-plan.md
+          if-no-files-found: ignore
+          retention-days: 30
+
   # ── ops-apply: agent-free fleet rollout (#205) ─────────────────────────────
   # Release tag → production; push to the default branch → staging when that
   # inventory group is non-empty (an empty group is a deliberate no-op). This

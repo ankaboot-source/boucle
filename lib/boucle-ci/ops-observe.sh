@@ -476,46 +476,12 @@ ops_observe_post_note() {
 }
 
 # ops_observe_smoke_host <host> — run every inventory `ops_smoke` entry of a
-# production host. URL entries are probed from the runner; anything else runs
-# over SSH with the observe identity. Returns 1 on any failure. The caller
-# decides whether the host is reachable first: an unreachable or mismatched
-# host is never contacted again.
+# production host with the OBSERVE identity. The checks themselves are the
+# shared ops_smoke_host (ops-common.sh, #193): the collector's e2e and the
+# rollout's canary waves grade a host the same way, with their own identity.
 ops_observe_smoke_host() {
   local host="$1"
-  local user ssh_opts check rc stderr_text
-  local failed=0
-  user="$(ops_ssh_user "${host}" "${BOUCLE_OPS_OBSERVE_USER:-boucle-observe}")"
-  ssh_opts="$(ops_ssh_opts -i "${OPS_KEY_FILE}")"
-  while IFS= read -r check; do
-    [ -n "${check}" ] || continue
-    case "${check}" in
-      http://* | https://*)
-        if curl -fsS -m 10 -o /dev/null "${check}" > /dev/null 2>&1; then
-          echo "smoke: ${host} PASS: ${check}"
-        else
-          echo "smoke: ${host} FAIL: ${check}"
-          failed=1
-        fi
-        ;;
-      *)
-        rc=0
-        # shellcheck disable=SC2086 # ops_ssh_opts is a string of ssh options meant to word-split
-        # shellcheck disable=SC2029 # inventory command: it MUST reach the host unexpanded by the runner
-        ssh ${ssh_opts} "${user}@${host}" "${check}" > /dev/null 2> "${OPS_OBSERVE_TMP}/smoke.err" || rc=$?
-        if [ "${rc}" -eq 0 ]; then
-          echo "smoke: ${host} PASS: ${check}"
-        else
-          stderr_text="$(head -c 1000 "${OPS_OBSERVE_TMP}/smoke.err" 2> /dev/null || true)"
-          if [ -n "${stderr_text}" ] && ops_ssh_is_host_key_failure "${stderr_text}"; then
-            echo "[boucle] ops: HOST KEY MISMATCH host=${host} presented=$(ops_host_fingerprint "${host}" 2> /dev/null || echo unknown) — refusing (fail closed)." >&2
-          fi
-          echo "smoke: ${host} FAIL: ${check}"
-          failed=1
-        fi
-        ;;
-    esac
-  done < <(ops_inventory_hostvar "${host}" ops_smoke 2> /dev/null || true)
-  return "${failed}"
+  ops_smoke_host "${host}" "${BOUCLE_OPS_OBSERVE_USER:-boucle-observe}" "${OPS_OBSERVE_TMP}"
 }
 
 # ops_observe_run_e2e <json_file> — collect-then-smoke verdict. Prints the

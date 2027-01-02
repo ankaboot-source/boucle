@@ -278,6 +278,55 @@ ops_key_load() {
   trap 'ops_key_wipe' EXIT
 }
 
+# ops_smoke_host <host> <default_user> <scratch_dir> — run every inventory
+# `ops_smoke` entry of one host with the identity the caller holds. URL
+# entries are probed from the runner; anything else runs over SSH. Returns 1
+# on any failure. The caller decides whether the host is reachable first: an
+# unreachable or mismatched host is never contacted again.
+#
+# Shared by the collector's e2e (observe identity) and the rollout's canary
+# waves (apply identity, #193): one definition, so a smoke check means the
+# same thing whichever job ran it.
+ops_smoke_host() {
+  local host="${1:?usage: ops_smoke_host <host> <default_user> <scratch_dir>}"
+  local default_user="${2:?usage: ops_smoke_host <host> <default_user> <scratch_dir>}"
+  local scratch="${3:?usage: ops_smoke_host <host> <default_user> <scratch_dir>}"
+  local user ssh_opts check rc stderr_text
+  local failed=0
+  user="$(ops_ssh_user "${host}" "${default_user}")"
+  ssh_opts="$(ops_ssh_opts -i "${OPS_KEY_FILE}")"
+  while IFS= read -r check; do
+    [ -n "${check}" ] || continue
+    case "${check}" in
+      http://* | https://*)
+        if curl -fsS -m 10 -o /dev/null "${check}" > /dev/null 2>&1; then
+          echo "smoke: ${host} PASS: ${check}"
+        else
+          echo "smoke: ${host} FAIL: ${check}"
+          failed=1
+        fi
+        ;;
+      *)
+        rc=0
+        # shellcheck disable=SC2086 # ops_ssh_opts is a string of ssh options meant to word-split
+        # shellcheck disable=SC2029 # inventory command: it MUST reach the host unexpanded by the runner
+        ssh ${ssh_opts} "${user}@${host}" "${check}" > /dev/null 2> "${scratch}/smoke.err" || rc=$?
+        if [ "${rc}" -eq 0 ]; then
+          echo "smoke: ${host} PASS: ${check}"
+        else
+          stderr_text="$(head -c 1000 "${scratch}/smoke.err" 2> /dev/null || true)"
+          if [ -n "${stderr_text}" ] && ops_ssh_is_host_key_failure "${stderr_text}"; then
+            echo "[boucle] ops: HOST KEY MISMATCH host=${host} presented=$(ops_host_fingerprint "${host}" 2> /dev/null || echo unknown) — refusing (fail closed)." >&2
+          fi
+          echo "smoke: ${host} FAIL: ${check}"
+          failed=1
+        fi
+        ;;
+    esac
+  done < <(ops_inventory_hostvar "${host}" ops_smoke 2> /dev/null || true)
+  return "${failed}"
+}
+
 # ops_host_fingerprint <host> — the ed25519 fingerprint a host presents NOW
 # (ssh-keyscan), for the fail-closed message. Prints nothing when unreachable.
 ops_host_fingerprint() {

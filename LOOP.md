@@ -1198,6 +1198,10 @@ release-tag pattern guard. The variables of this lane:
 | `BOUCLE_OPS_APPLY_USER` | `boucle-ops` | Login of the apply identity (an inventory `ansible_user` wins). It is the `become` user of the playbook, so it holds the sudo the playbook needs. |
 | `BOUCLE_OPS_SSH_TIMEOUT` | `10` | SSH connection timeout, seconds. |
 | `BOUCLE_OPS_DATA_GLOBS` | `group_vars/**,host_vars/**,**/compose*.y*ml` | Comma-separated globs of the data-only paths: an MR touching ONLY matching paths is labelled `ops:data`, anything else `ops:code` (#192). |
+| `BOUCLE_OPS_PLAN_BRANCH` | `boucle/ops-plans` | Orphan branch holding `plans/<sha>.json`. The release gate reads it to prove a plan exists for exactly the tag's commit (#193). |
+| `BOUCLE_OPS_PLAN_DIFF_LINES` | `400` | How many `--diff` lines ride the plan note. The full diff is always the job artifact; both forges cap a comment body (#193). |
+| `BOUCLE_OPS_PLAN_GATE` | `1` | `0` lets a production rollout proceed without a plan for its commit. For a consumer that has not run a plan yet — leaving it off means releasing blind (#193). |
+| `BOUCLE_OPS_PLAN_TARGET` | `production` | Inventory group the `ops-plan` job dry-runs (#193). |
 | `BOUCLE_RELEASE_TAG_PATTERN` | `v*` | Glob of the release tags; MUST NOT match `boucle/*/discarded-*`. |
 | `BOUCLE_OPS_SSH_KEY` | secret | Private key of the identity, scoped to the environment `ops-observe`, `ops-apply-staging` or `ops-apply-production`. |
 
@@ -1504,6 +1508,64 @@ command-mode verdict path.
 The inventory shape, the observer's account and sudoers rule are defined in
 [Ops consumer (fleet over SSH)](#ops-consumer-fleet-over-ssh); the apply side
 is [Apply on release: `ops-apply`](#apply-on-release-ops-apply-205).
+
+### Plan on merge: `ops-plan` (#193)
+
+`ops-plan` runs on every push to the default branch of an ops consumer and
+answers one question before a human creates a release: **what would the next
+release change on the real hosts?** MR approval was given on a diff of code,
+and `ops-verify` (#192) verifies on containers, which miss host drift —
+manual edits, packages installed outside the playbook. Only a dry-run against
+the fleet itself closes that gap.
+
+The stage runs `ansible-playbook --check --diff` of the default-branch HEAD
+against the `production` group, one process per host. It **CHANGES NOTHING**:
+`--check` is the contract, and `test/ops-plan.bats` asserts that every
+invocation carries both `--check` and `--diff`.
+
+- **It holds the apply credential.** Check mode still needs `become`, so the
+  job declares the `ops-apply-production` environment and is as agent-free as
+  `ops-apply`: it never invokes `bin/jc`. It may therefore only dry-run code
+  a human already approved — the default branch after merge. **Never on a
+  tag**: on a release tag the planning belongs to the release gate below.
+- **An unreachable host is data, not a job failure.** The remaining hosts are
+  still planned — one dead host must not blind the human to the rest — and
+  the plan is marked `incomplete`. A host-key mismatch is recorded as
+  `host_key_mismatch`, never as a plain unreachable.
+- **Publication.** One note per issue merged since the last release tag,
+  updated in place, marker
+  `<!-- boucle:plan v=1 sha=<hex> env=<group> -->`: per-host changed / ok /
+  failed counts, the collapsed `--diff` (bounded by
+  `BOUCLE_OPS_PLAN_DIFF_LINES`, default 400 — the full diff is the job
+  artifact, since both forges cap a comment body), and the issues the release
+  ships. The plan JSON is stored as `plans/<sha>.json` on an orphan branch
+  (`BOUCLE_OPS_PLAN_BRANCH`, default `boucle/ops-plans`), so the release gate
+  proves a plan exists for exactly a commit with a pure git read. The board
+  gets one stored line (`BOUCLE_OPS_PLAN_SUMMARY`) — the renderer only
+  prints it, it never re-plans.
+
+**Release = apply gate.** `ops-apply` on a release tag refuses to contact a
+host unless a successful plan exists for **exactly** the tag's commit:
+
+- No plan for that commit → nothing is applied. The job plans now, posts the
+  plan, and exits non-zero; the human reads it and re-creates the release (or
+  pushes a new tag) on the same commit.
+- An `incomplete` plan → refused, unless the **release description** names
+  every unplanned host on its own line, `ops-skip: <host>`. A partial list
+  still refuses: accepting one unplanned host is not accepting the others.
+  The accepted skip is printed in the job log.
+- `staging` is not gated: the staging apply is itself the dry-run.
+- `BOUCLE_OPS_PLAN_GATE=0` disables the gate. It exists for a consumer that
+  has not yet run a plan; leaving it off means releasing blind.
+
+**Canary waves.** With `BOUCLE_OPS_SERIAL=1` the rollout order is the
+inventory's `ops_wave` host var (ascending, inventory order preserved inside a
+wave, default `1` — a missing or non-numeric value is wave 1, never the end of
+the queue). A wave is an ORDER, never a filter: every host of the group is
+still applied. After each host its `ops_smoke` checks run **with the apply
+identity**; the first failure stops the rollout, so no host of a later wave is
+contacted. That escalation is distinct from a task failure: it says the host
+**was changed** and that rolling back is a human decision, not a retry.
 
 ### Apply on release: `ops-apply` (#205)
 

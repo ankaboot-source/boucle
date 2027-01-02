@@ -754,6 +754,44 @@ boucle_board_cost_line() {
     "$month" "$issues" "$s" "$token_txt" "$cost_txt" "$flag"
 }
 
+# boucle_board_ops_plan_line <summary>
+#
+# The board's "next release" line (#193), or nothing. <summary> is the value
+# of the forge variable BOUCLE_OPS_PLAN_SUMMARY, written by the agent-free
+# ops-plan job (ops_plan_publish_board):
+#
+#   "<short-sha>|<changed_hosts>|<total_hosts>|<status>|<issues>"
+#
+# where <status> is `complete` or `incomplete`.
+#
+# Same contract as boucle_board_cost_line: the renderer only PRINTS. It never
+# reads a plan, never contacts a host, and never recomputes a count — a figure
+# computed here would edit the board on every label transition and re-wake the
+# doctor. Nothing is printed for an absent or malformed summary: an unplanned
+# fleet is not a fleet with zero changes.
+boucle_board_ops_plan_line() {
+  local summary="${1:-}" sha changed total status issues s="" warn=""
+  [ -n "$summary" ] || return 0
+  sha=$(printf '%s' "$summary" | cut -d'|' -f1)
+  changed=$(printf '%s' "$summary" | cut -d'|' -f2)
+  total=$(printf '%s' "$summary" | cut -d'|' -f3)
+  status=$(printf '%s' "$summary" | cut -d'|' -f4)
+  issues=$(printf '%s' "$summary" | cut -d'|' -f5)
+  case "$sha" in '' | *[!0-9a-f]*) return 0 ;; esac
+  case "$changed" in '' | *[!0-9]*) return 0 ;; esac
+  case "$total" in '' | *[!0-9]*) return 0 ;; esac
+  [ "$total" -gt 0 ] || return 0
+  case "$issues" in '' | *[!0-9]*) issues=0 ;; esac
+  case "$status" in
+    complete) ;;
+    incomplete) warn=" ⚠️ incomplete plan — the release is refused until every unplanned host is accepted in the release description" ;;
+    *) return 0 ;;
+  esac
+  [ "$issues" -ne 1 ] && s="s"
+  printf '🚀 Next release (plan at `%s`, %s issue%s): would change %s of %s host(s)%s\n' \
+    "$sha" "$issues" "$s" "$changed" "$total" "$warn"
+}
+
 boucle_board_render() {
   local body=""
   body="<!-- boucle:board v=1 -->
@@ -795,6 +833,15 @@ _Maintained by boucle. Edited in place — do not reply here; act on the linked 
   cost_line=$(boucle_board_cost_line "$(forge_ci_var_get BOUCLE_COST_SUMMARY 2> /dev/null || true)")
   if [ -n "$cost_line" ]; then
     body+="${cost_line}
+"
+  fi
+  # Next-release plan (#193, ops profile only): the agent-free ops-plan job
+  # stores BOUCLE_OPS_PLAN_SUMMARY, and this only prints the stored value —
+  # see boucle_board_ops_plan_line for why nothing is recomputed on a render.
+  local ops_plan_line
+  ops_plan_line=$(boucle_board_ops_plan_line "$(forge_ci_var_get BOUCLE_OPS_PLAN_SUMMARY 2> /dev/null || true)")
+  if [ -n "$ops_plan_line" ]; then
+    body+="${ops_plan_line}
 "
   fi
   local -a groups=(

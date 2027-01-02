@@ -790,6 +790,17 @@ forge_mr_changed_paths() {
     | jq -r '.[].new_path // empty' 2> /dev/null || true
 }
 
+# forge_release_body <tag> — the description of the release at <tag>, or
+# nothing. Consumed by the ops release gate (#193) to read `ops-skip: <host>`
+# lines. Fail-open to empty: no release, no skip granted (the stricter answer).
+forge_release_body() {
+  local tag="${1:-}"
+  [ -n "$tag" ] || return 0
+  glab api --hostname "$BOUCLE_FORGE_HOST" \
+    "/projects/$BOUCLE_PROJECT_ID/releases/$tag" 2> /dev/null \
+    | jq -r '.description // empty' 2> /dev/null || true
+}
+
 # forge_mr_labels_get <mr_iid> — CSV of the MR's labels.
 forge_mr_labels_get() {
   local mr_iid="$1"

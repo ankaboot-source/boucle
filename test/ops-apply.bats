@@ -151,6 +151,12 @@ reset_env() {
   export OPS_CREATE_FAIL=""
   export OPS_NOTE_RC="0"
   export OPS_LABEL_RC="0"
+  # The release gate (#193) is a precondition of every production rollout:
+  # the default fixture is a COMPLETE plan for the commit under test, so the
+  # rollout tests grade the rollout. The gate's own outcomes (no plan,
+  # incomplete plan, ops-skip) are tested explicitly below.
+  export OPS_PLAN_JSON='{"version":1,"sha":"abc123","env":"production","status":"complete","changed_hosts":1,"incomplete_hosts":[],"issues":[],"hosts":[]}'
+  export OPS_RELEASE_BODY=""
 }
 
 write_inventory() {
@@ -196,6 +202,8 @@ set -euo pipefail
 # shellcheck source=/dev/null
 source "$BOUCLE_HOME/lib/boucle-ci/ops-common.sh"
 # shellcheck source=/dev/null
+source "$BOUCLE_HOME/lib/boucle-ci/ops-plan.sh"
+# shellcheck source=/dev/null
 source "$BOUCLE_HOME/lib/boucle-ci/ops-apply.sh"
 
 forge_issue_create() {
@@ -215,6 +223,20 @@ forge_issue_note() {
 set_boucle_label() {
   printf 'LABEL\t%s\t%s\t%s\n' "$1" "$2" "$3" >> "$OPS_CAPTURE"
   [ "${OPS_LABEL_RC:-0}" -eq 0 ]
+}
+
+# The plan store is a git branch (#193). Stub the READ so the gate's decision
+# is driven by the fixture, not by a git stub's silence: OPS_PLAN_JSON empty
+# means "no plan for this commit", which is a distinct, tested outcome.
+ops_plan_store_get() {
+  printf 'PLAN-GET\t%s\n' "$1" >> "$OPS_CAPTURE"
+  [ -n "${OPS_PLAN_JSON:-}" ] || return 1
+  printf '%s\n' "$OPS_PLAN_JSON"
+}
+
+forge_release_body() {
+  printf 'RELEASE-BODY\t%s\n' "$1" >> "$OPS_CAPTURE"
+  printf '%s\n' "${OPS_RELEASE_BODY:-}"
 }
 
 boucle_ci_ops_apply
@@ -728,13 +750,15 @@ for name, job in doc["jobs"].items():
     if "github.ref_type != 'tag'" not in cond:
         bad.append(name)
 assert not bad, "jobs that can start on a tag push: %s" % ", ".join(sorted(bad))
-# The two ops jobs are the only ones that hold an ops environment (#191); no
-# agent job (triage, worker, reviewer, e2e, …) may ever declare one.
+# The three credential-holding ops jobs are the only ones that hold an ops
+# environment (#191, #193); no agent job (triage, worker, reviewer, e2e, …)
+# may ever declare one. ops-verify is deliberately absent: it verifies an
+# unmerged MR and must stay credential-free (#192).
 ops_env = sorted(
     name for name, job in doc["jobs"].items()
     if "ops-" in str(job.get("environment") or "")
 )
-assert ops_env == ["ops-apply", "ops-observe"], "jobs with an ops environment: %s" % ", ".join(ops_env)
+assert ops_env == ["ops-apply", "ops-observe", "ops-plan"], "jobs with an ops environment: %s" % ", ".join(ops_env)
 print("ok")
 PY
   assert_success
@@ -861,14 +885,14 @@ for name, job in ci.items():
     if not isinstance(job, dict) or name in {"stages", "variables", "default", "workflow", "include"}:
         continue
     env = job.get("environment")
-    if env is not None and "ops-" in str(env) and name not in {"ops-apply", "ops-observe"}:
+    if env is not None and "ops-" in str(env) and name not in {"ops-apply", "ops-observe", "ops-plan"}:
         bad.append(name)
 assert not bad, "agent jobs declaring an ops environment: %s" % ", ".join(sorted(bad))
 ops_env = sorted(
     name for name, job in ci.items()
     if isinstance(job, dict) and "ops-" in str(job.get("environment") or "")
 )
-assert ops_env == ["ops-apply", "ops-observe"], "jobs with an ops environment: %s" % ", ".join(ops_env)
+assert ops_env == ["ops-apply", "ops-observe", "ops-plan"], "jobs with an ops environment: %s" % ", ".join(ops_env)
 print("ok")
 PY
   assert_success

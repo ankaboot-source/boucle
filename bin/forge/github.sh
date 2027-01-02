@@ -861,6 +861,16 @@ forge_mr_changed_paths() {
     | jq -r '.[].filename // empty' 2> /dev/null || true
 }
 
+# forge_release_body <tag> — the description of the release at <tag>, or
+# nothing. Consumed by the ops release gate (#193) to read `ops-skip: <host>`
+# lines. Fail-open to empty: no release, no skip granted (the stricter answer).
+forge_release_body() {
+  local tag="${1:-}"
+  [ -n "$tag" ] || return 0
+  _gh_api "/repos/$BOUCLE_PROJECT_ID/releases/tags/$tag" 2> /dev/null \
+    | jq -r '.body // empty' 2> /dev/null || true
+}
+
 # forge_mr_labels_get <mr_iid> — CSV of the MR's labels. On GitHub a PR is an
 # issue, so the issues labels endpoint answers for PRs too.
 forge_mr_labels_get() {
